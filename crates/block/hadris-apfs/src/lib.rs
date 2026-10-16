@@ -4,7 +4,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(clippy::duplicate_mod)]
 
-//! An experimental, read-only APFS container and volume reader.
+//! An experimental APFS container reader and filesystem driver.
 //!
 //! The API is outside the Hadris 3.x stability promise and may change in a
 //! minor release. See the README for the supported formats and limits.
@@ -44,6 +44,11 @@
 //! unified asynchronous APIs with local or Send devices. Without `alloc`, the
 //! native container header and block reader remains usable. `encryption`
 //! implies `alloc` and adds optional crypto dependencies.
+//! With `write`, `ApfsFs::mount_writable` and `mount_volume_writable` explicitly
+//! enable experimental mutations of a restricted single-volume, unencrypted
+//! layout. Ordinary mounts remain read-only. Mutations use copy-on-write
+//! metadata and ordered checkpoint publication, retaining old allocations
+//! without reclaiming them. Unsupported layouts are rejected before writes.
 //!
 //! ```rust,no_run
 //! use std::fs::File;
@@ -78,6 +83,9 @@ extern crate std;
 mod crypto;
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 mod decmpfs;
+
+#[cfg(all(feature = "write", any(feature = "sync", feature = "async")))]
+mod write;
 
 /// Error types returned by APFS readers and writers.
 pub mod error;

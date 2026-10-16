@@ -1,7 +1,7 @@
 [package]
 name = "hadris-apfs"
 version = "3.0.0-rc.4"
-description = "An experimental, read-only APFS container and filesystem reader"
+description = "An experimental APFS container reader and filesystem driver"
 readme = "README.md"
 keywords = ["apfs", "filesystem", "apple", "disk"]
 categories = ["filesystem", "no-std"]
@@ -13,7 +13,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [package.metadata.docs.rs]
-features = ["std", "sync", "async", "encryption", "compression", "lzfse", "tracing"]
+features = ["std", "sync", "async", "encryption", "compression", "lzfse", "tracing", "write"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -23,6 +23,7 @@ alloc = ["hadris-fs/alloc", "hadris-storage/alloc", "dep:crc", "dep:icu_casemap"
 encryption = ["alloc", "dep:aes", "dep:aes-kw", "dep:xts-mode", "dep:pbkdf2", "dep:sha2", "dep:hmac", "dep:zeroize"]
 compression = ["alloc", "dep:miniz_oxide"]
 lzfse = ["compression", "std", "dep:lzfse_rust"]
+write = ["alloc"]
 sync = ["hadris-io/sync", "hadris-storage/sync", "hadris-fs/sync"]
 async = ["hadris-io/async", "hadris-storage/async", "hadris-fs/async"]
 
