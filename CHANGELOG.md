@@ -246,6 +246,8 @@ The fourth release candidate of the 3.0 API. The 3.x packages move to
 - **hadris-iso:** `Session::write` with `SessionMode::Rewrite` grows MBR-only
   hybrid partitions when the image grows, preserving existing disk capacity
   when an extended partition ends past the new image.
+  Contributed by Daniel Pedigo (@dpedigo) in
+  [#356](https://github.com/hxyulin/hadris/pull/356).
 
 - **hadris-storage, hadris-cpio:** `StreamDeviceError` and `FinishError`
   include the failure context in their display messages, including the
