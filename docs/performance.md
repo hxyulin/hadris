@@ -204,11 +204,10 @@ with colliding identifiers, relocated directories, symlinks, hard links and
 three namespaces is byte-for-byte identical before and after the writer
 change; raw path-table tests and the independent ISO oracle remain the gates.
 
-Reading without `with_cache` requires no allocator, even when the feature is
-enabled. With the feature enabled, the mount stores optional cache state;
-sector/record storage is allocated only when configured and the link map grows
-on demand up to its key limit. Target stack/flash and host driver state should
-be measured separately before using caching on constrained devices.
+With `alloc`, Rock Ridge mounts cache up to 128 directory relocation results
+and lazily index up to 512 hard-link keys. Custom cache options control
+sector, parsed-record and link capacities. A build without `alloc` uses the
+ordinary scan.
 
 ## Function tracing
 

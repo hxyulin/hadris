@@ -20,6 +20,8 @@ const DOMAIN: &str = "hadris-cpio";
 /// [`PathError`] is available through [`error`](Self::error) and
 /// [`source`](core::error::Error::source). Conversion into [`PathError`] or,
 /// with `std`, `std::io::Error` preserves that context and drops the output.
+/// When discarding the output and reporting the full error chain, use
+/// `.map_err(FinishError::into_error)` to show the path and operation once.
 #[cfg(feature = "write")]
 pub struct FinishError<W> {
     error: PathError,

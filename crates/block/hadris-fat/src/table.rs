@@ -57,6 +57,7 @@ impl<V> Table<V> {
         self.nodes.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }

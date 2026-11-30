@@ -4,6 +4,9 @@ use alloc::vec::Vec;
 
 use hadris_iso_raw::{DirectoryRecord, SECTOR_SIZE};
 
+pub(crate) const DEFAULT_LINK_KEYS: usize = 512;
+const RELOCATION_ENTRIES: usize = 128;
+
 /// Limits for the optional reader metadata cache.
 ///
 /// The cache never stores file payloads. Cached images must remain unchanged;
@@ -37,8 +40,8 @@ impl CacheOptions {
     }
     /// Sets the number of canonical hard-link keys indexed on the first link lookup.
     ///
-    /// Zero (the default) disables indexing. Each record can contribute a
-    /// serial and an extent key. Keys beyond the bound use the ordinary scan.
+    /// Zero disables indexing when these options are applied. Each record can
+    /// contribute a serial and an extent key. Keys beyond the bound use the ordinary scan.
     #[must_use]
     pub const fn with_links(mut self, capacity: usize) -> Self {
         self.links = capacity;
@@ -67,7 +70,7 @@ impl<T: Copy> Entries<T> {
         Self {
             limit,
             clock: 0,
-            entries: Vec::with_capacity(limit),
+            entries: Vec::new(),
         }
     }
     fn tick(&mut self) -> u64 {
@@ -109,6 +112,7 @@ impl<T: Copy> Entries<T> {
 pub(crate) struct ReaderCache {
     pub(crate) blocks: Entries<[u8; SECTOR_SIZE]>,
     pub(crate) records: Entries<DirectoryRecord>,
+    pub(crate) relocations: Entries<(u32, bool)>,
     pub(crate) links: BTreeMap<LinkKey, u64>,
     pub(crate) link_capacity: usize,
     pub(crate) links_attempted: bool,
@@ -118,6 +122,7 @@ impl ReaderCache {
         Self {
             blocks: Entries::new(options.blocks),
             records: Entries::new(options.records),
+            relocations: Entries::new(RELOCATION_ENTRIES),
             links: BTreeMap::new(),
             link_capacity: options.links,
             links_attempted: false,
@@ -126,6 +131,7 @@ impl ReaderCache {
     pub(crate) fn clear(&mut self) {
         self.blocks.clear();
         self.records.clear();
+        self.relocations.clear();
         self.links.clear();
         self.links_attempted = false;
     }

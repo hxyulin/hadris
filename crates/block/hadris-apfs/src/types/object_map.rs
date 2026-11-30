@@ -30,6 +30,12 @@ pub struct ObjectMapBlock {
 }
 
 impl ObjectMapBlock {
+    #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
+    pub(crate) fn pending_revert(&self) -> Option<core::ops::RangeInclusive<u64>> {
+        let min = self.pending_revert_minimum_identifier;
+        (min != 0).then_some(min..=self.pending_revert_maximum_identifier)
+    }
+
     /// Parses an object map block from bytes.
     ///
     /// # Errors

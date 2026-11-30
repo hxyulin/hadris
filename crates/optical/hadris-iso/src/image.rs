@@ -182,6 +182,8 @@ struct View {
     versions: Option<(Dir, bool)>,
     #[cfg(feature = "alloc")]
     cache: Option<crate::cache::ReaderCache>,
+    #[cfg(feature = "alloc")]
+    read_resume: Option<(NodeId, u64, RecordChain)>,
 }
 
 /// A directory: where its records are.
@@ -192,12 +194,13 @@ struct Dir {
 }
 
 /// A record found while walking a directory.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Found {
     offset: u64,
     record: DirectoryRecord,
 }
 
+#[derive(Debug, Clone, Copy)]
 struct RecordChain {
     current: Found,
     count: usize,
@@ -292,6 +295,8 @@ impl View {
             versions: None,
             #[cfg(feature = "alloc")]
             cache: None,
+            #[cfg(feature = "alloc")]
+            read_resume: None,
         }
     }
 
@@ -337,9 +342,13 @@ impl View {
     }
 
     async fn record_at<D: BlockDevice>(&mut self, dev: &mut D, offset: u64) -> Result<DirectoryRecord, Error<D::Error>> {
+        self.record_or_padding_at(dev, offset).await?.ok_or(Detail::DirectoryRecord.corrupt())
+    }
+
+    async fn record_or_padding_at<D: BlockDevice>(&mut self, dev: &mut D, offset: u64) -> Result<Option<DirectoryRecord>, Error<D::Error>> {
         #[cfg(feature = "alloc")]
         if let Some(record) = self.cache.as_mut().and_then(|cache|cache.records.get(offset)) {
-            return Ok(record);
+            return Ok(Some(record));
         }
         let bs = self.bs();
         if offset == 0 {
@@ -353,9 +362,10 @@ impl View {
             Ok(Some(record)) => {
                 #[cfg(feature = "alloc")]
                 if let Some(cache) = &mut self.cache { cache.records.insert(offset, record); }
-                Ok(record)
+                Ok(Some(record))
             },
-            _ => Err(Detail::DirectoryRecord.corrupt()),
+            Ok(None) => Ok(None),
+            Err(_) => Err(Detail::DirectoryRecord.corrupt()),
         }
     }
 
@@ -561,9 +571,9 @@ impl View {
         {
             let build = self.cache.as_ref().is_some_and(|cache|cache.link_capacity>0 && !cache.links_attempted);
             if build {
-                if let Some(cache) = &mut self.cache { cache.links_attempted=true; }
                 // An optional index must not fail a lookup on an unrelated record.
                 let _ = self.scan_links(dev, None, skip).await;
+                if let Some(cache) = &mut self.cache { cache.links_attempted = true; }
             }
             if let Some(offset) = self.cache.as_ref().and_then(|cache|cache.links.get(&key)).copied() {
                 return Ok(Some(offset));
@@ -791,6 +801,10 @@ impl View {
             start: self.extent_start(record).ok_or(Detail::DirectoryRecord.corrupt())?,
             size: record.header().data_len.get(),
         };
+        #[cfg(feature = "alloc")]
+        if let Some((size, relocated)) = self.cache.as_mut().and_then(|cache| cache.relocations.get(dir.start)) {
+            if size == dir.size { return Ok(relocated); }
+        }
         let mut pos = 0;
         let mut block = Block::new();
         let mut relocated = false;
@@ -798,9 +812,14 @@ impl View {
             if found.record.is_dot() { continue; }
             let mut scan = Scan::new();
             self.scan(dev, &found.record, skip, &mut scan).await?;
-            if !scan.info.is_relocated() { return Ok(false); }
+            if !scan.info.is_relocated() {
+                relocated = false;
+                break;
+            }
             relocated = true;
         }
+        #[cfg(feature = "alloc")]
+        if let Some(cache) = &mut self.cache { cache.relocations.insert(dir.start, (dir.size, relocated)); }
         Ok(relocated)
     }
 
@@ -985,10 +1004,8 @@ impl View {
         let bs = self.bs();
         let next = offset + record.len() as u64;
         if next % bs != 0 {
-            let mut len = [0u8; 1];
-            read_bytes(dev, self.len, next, &mut len).await?;
-            if len[0] != 0 {
-                return Ok((next, self.record_at(dev, next).await?));
+            if let Some(record) = self.record_or_padding_at(dev, next).await? {
+                return Ok((next, record));
             }
         }
         let next = (offset / bs + 1) * bs;
@@ -996,14 +1013,23 @@ impl View {
     }
 
     async fn read<D: BlockDevice>(&mut self, dev: &mut D, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
-        let record = self.record_at(dev, node.get()).await.map_err(|err| handle(err, node, self))?;
-        if record.header().is_directory() {
-            return Err(ErrorKind::IsADirectory.into());
-        }
-        let mut chain = RecordChain::new(node.get(), record);
-        let mut start = 0u64;
-        while let Some(found) = chain.next(self, dev).await? {
-            let header = *found.record.header();
+        #[cfg(feature = "alloc")]
+        let resume = self.read_resume.filter(|(cached, start, _)| *cached == node && *start <= offset);
+        #[cfg(not(feature = "alloc"))]
+        let resume: Option<(NodeId, u64, RecordChain)> = None;
+        let (mut start, mut chain, mut found) = if let Some((_, start, chain)) = resume {
+            (start, chain, Some(chain.current))
+        } else {
+            let record = self.record_at(dev, node.get()).await.map_err(|err| handle(err, node, self))?;
+            if record.header().is_directory() {
+                return Err(ErrorKind::IsADirectory.into());
+            }
+            let mut chain = RecordChain::new(node.get(), record);
+            let found = chain.next(self, dev).await?;
+            (0, chain, found)
+        };
+        while let Some(current) = found {
+            let header = *current.record.header();
             if header.file_unit_size != 0 || header.interleave_gap_size != 0 || header.volume_sequence_number.get() > 1 {
                 return Err(Detail::Interleaved.error(ErrorKind::Unsupported));
             }
@@ -1011,11 +1037,14 @@ impl View {
             if offset < start + len {
                 let within = offset - start;
                 let take = usize::try_from(len - within).unwrap_or(usize::MAX).min(buf.len());
-                let base = self.extent_start(&found.record).ok_or(ErrorKind::Corrupt)?;
+                let base = self.extent_start(&current.record).ok_or(ErrorKind::Corrupt)?;
                 read_bytes(dev, self.len, base + within, &mut buf[..take]).await?;
+                #[cfg(feature = "alloc")]
+                { self.read_resume = Some((node, start, chain)); }
                 return Ok(take);
             }
             start += len;
+            found = chain.next(self, dev).await?;
         }
         Ok(0)
     }
@@ -1106,6 +1135,9 @@ impl<D: BlockDevice> IsoFs<D> {
     /// tree for Rock Ridge. ISO 9660 has no backup structures, so
     /// [`MountOptions::backup_boot`] changes nothing, and the mount is
     /// read-only whatever `options` say.
+    /// With `alloc`, mounts cache recently read metadata on demand.
+    /// Rock Ridge mounts also cache relocation results and lazily index
+    /// up to 512 hard-link keys.
     ///
     /// # Errors
     ///
@@ -1147,25 +1179,31 @@ impl<D: BlockDevice> IsoFs<D> {
         let mount_warning = (namespace == Namespace::Preferred && detected.is_err())
             .then_some(MountWarning::MalformedRockRidge);
         match info.tree(namespace) {
-            Some((namespace, root)) => Ok(Self {
-                dev,
-                view: View::new(info, namespace, root, len),
-                mount_warning,
-            }),
+            Some((namespace, root)) => {
+                let view = View::new(info, namespace, root, len);
+                #[cfg(feature = "alloc")]
+                let view = {
+                    let links = if namespace == Namespace::RockRidge { crate::cache::DEFAULT_LINK_KEYS } else { 0 };
+                    let options = CacheOptions::new().with_blocks(2).with_records(2).with_links(links);
+                    View { cache: Some(crate::cache::ReaderCache::new(options)), ..view }
+                };
+                Ok(Self { dev, view, mount_warning })
+            }
             None => Err(MountError::new(Detail::NoNamespace.error(ErrorKind::NotFound), dev)),
         }
     }
 
     /// Enables bounded caches for metadata sectors and parsed directory records.
     ///
-    /// Payload reads remain direct. This allocates storage for the configured
-    /// capacities; mounting without this method still uses no allocator.
-    /// The image must remain unchanged while cached data is retained.
+    /// Payload reads remain direct. The cache grows on demand up to the
+    /// configured capacities. The image must remain unchanged while cached
+    /// data is retained.
     #[cfg(feature = "alloc")]
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     #[must_use]
     pub fn with_cache(mut self, options: CacheOptions) -> Self {
         self.view.cache = Some(crate::cache::ReaderCache::new(options));
+        self.view.read_resume = None;
         self
     }
 
@@ -1174,6 +1212,7 @@ impl<D: BlockDevice> IsoFs<D> {
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     pub fn clear_cache(&mut self) {
         self.view.versions = None;
+        self.view.read_resume = None;
         if let Some(cache) = &mut self.view.cache { cache.clear(); }
     }
 
@@ -1500,6 +1539,10 @@ impl<D: BlockDevice> FileSystem for IsoFs<D> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::iso", level = "trace", skip_all, fields(node = ?node)))]
     async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
         let _ = node;
+        #[cfg(feature = "alloc")]
+        if self.view.read_resume.as_ref().is_some_and(|(cached, _, _)| *cached == node) {
+            self.view.read_resume = None;
+        }
         Ok(())
     }
 

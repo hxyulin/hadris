@@ -8,8 +8,35 @@ Each published package owns its version and may be released independently.
 
 ## [Unreleased]
 
+### Changed
+
+- **hadris-apfs:** Adjacent file extents with compatible mappings share a device
+  read, including encrypted extents with consecutive tweaks.
+- **hadris-fat:** Mounted FAT volumes use bounded append planning for dense
+  short-name directories. exFAT indexes the current offsets of moved pinned
+  entries.
+- **hadris-iso:** With `alloc`, mounts cache recent directory records and
+  resume a file's multi-extent read. Rock Ridge caches relocation results and
+  builds a bounded hard-link index on demand.
+- **hadris-udf:** With `alloc`, repeated reads reuse the last file entry.
+  Report-only layout discards encoded metadata after validation.
+
 ### Fixed
 
+- **hadris-apfs:** Snapshot mounts reject dataless, encrypted, deleted, and
+  reverted snapshots. Object-map reads skip mappings pending revert. Extended
+  attribute listings report duplicates, and inline decompression reports
+  allocation failures.
+- **hadris-ntfs:** Tree exports can skip unsupported Windows links even when
+  their targets exceed the buffer limit. LZNT1 reads accept one trailing
+  padding byte, validate compression flags and extent VCNs, and reject
+  truncated chunks. Index lookup can find an exact match in another tied
+  branch when a branch is damaged.
+- **hadris-udf:** Write-once volumes report clean when a valid VAT ends the
+  recorded image, or unknown when the recording end cannot be established.
+- The partition-list example reports stream sizing context once when printing
+  the error chain. cpio and storage document how to pass their underlying
+  errors to chain formatters.
 - **hadris-iso:** Session rewrites update the isohybrid or GRUB2 MBR boot
   address when the default BIOS boot image moves. An unrecognized bootstrap
   prevents the rewrite before any data is written. Rewrites place new data

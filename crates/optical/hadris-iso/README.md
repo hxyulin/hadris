@@ -311,20 +311,23 @@ subscriber, with or without `std`. It is disabled by default. See the
 
 ## Optional reader cache
 
-With `alloc`, call `IsoFs::with_cache(CacheOptions::new())` after mounting
-to cache up to eight logical metadata sectors and 32 parsed directory records.
+With `alloc`, mounts cache up to two logical metadata sectors and two parsed
+directory records, and retain the last file extent read. Call
+`IsoFs::with_cache(CacheOptions::new())` to cache up to eight logical
+metadata sectors and 32 parsed directory records.
 `with_blocks` and `with_records` set independent capacities; zero disables that
-part. The cache allocates those capacities and never caches file payloads.
+part. The caches grow on demand and never store file payloads.
 The image must remain unchanged while cached metadata is retained.
 `clear_cache` discards retained metadata; remount if volume descriptors change.
-Without `with_cache`, reading remains allocation-free. The cache works with
-both sync and async APIs without requiring `std`.
+The cache works with both sync and async APIs without requiring `std`.
 
-`CacheOptions::with_links` additionally bounds a lazy canonical hard-link
-index, disabled by default. Its first hard-link lookup scans directory records
-in path-table order, storing the earliest serial and extent keys up to that
-bound. Unindexed keys use the normal scan. A cancelled or failed build publishes
-no partial index; subsequent lookups use the normal scan until `clear_cache`.
+With `alloc`, Rock Ridge mounts cache up to 128 directory relocation results
+and lazily index up to 512 hard-link keys. The first hard-link lookup scans
+directory records in path-table order and stores the earliest serial and
+extent keys. Unindexed keys use the normal scan.
+`CacheOptions::with_links` sets the bound when applying custom cache options.
+A failed build falls back to scanning until `clear_cache`. A cancelled build
+can be retried by the next lookup.
 
 ### Performance measurements
 

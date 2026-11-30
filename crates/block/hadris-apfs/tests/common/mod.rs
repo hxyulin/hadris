@@ -465,10 +465,13 @@ fn xattr_entry(inode: u64, name: &str, flags: u16, payload: &[u8]) -> Entry {
 }
 
 #[allow(dead_code)]
-pub fn xattr_image() -> Vec<u8> {
+pub fn xattr_image(duplicate: bool) -> Vec<u8> {
     let mut entries = vec![inode_entry(2, 2, 0o040755, 0)];
     entries.extend(file_records(Variant::Plain, 0..FILE_COUNT));
     entries.push(xattr_entry(16, "user.inline", 2, b"inline"));
+    if duplicate {
+        entries.push(xattr_entry(16, "user.inline", 2, b"other"));
+    }
     let mut stream = [0u8; 48];
     put(&mut stream, 0, &107u64.to_le_bytes());
     put(
@@ -502,21 +505,77 @@ pub fn duplicate_symlink_image() -> Vec<u8> {
 }
 
 #[allow(dead_code)]
-pub fn snapshot_image() -> Vec<u8> {
+pub enum SnapshotState {
+    DataBearing,
+    Dataless,
+    Encrypted,
+    Deleted,
+    Reverted,
+    PendingRevert,
+    NewerRevert,
+}
+
+#[allow(dead_code)]
+pub fn snapshot_image(state: SnapshotState) -> Vec<u8> {
+    use hadris_apfs::types::object_map::BTREE_PHYSICAL;
+    use hadris_apfs::types::volume::{
+        APFS_FS_ONEKEY, APFS_FS_UNENCRYPTED, APFS_INCOMPAT_DATALESS_SNAPS,
+    };
+
+    const EXTENT_REFERENCE_TREE: u64 = 23;
+    const EXTENT_REFERENCE_TREE_TYPE: u32 = 0x4000_0002;
+    const OBJECT_MAP_SNAPSHOT_TREE: u64 = 19;
     let mut image = build_image();
     let mut live = image[3 * BLOCK..4 * BLOCK].to_vec();
     let mut snapshot = live.clone();
     put(&mut snapshot, 8, &22u64.to_le_bytes());
     put(&mut snapshot, 24, &0x4000_000Du32.to_le_bytes());
+    put(
+        &mut snapshot,
+        120,
+        &EXTENT_REFERENCE_TREE_TYPE.to_le_bytes(),
+    );
     put(&mut snapshot, 128, &0u64.to_le_bytes());
+    put(&mut snapshot, 144, &EXTENT_REFERENCE_TREE.to_le_bytes());
+    let snapshot_flags = if matches!(state, SnapshotState::Encrypted) {
+        APFS_FS_ONEKEY
+    } else {
+        APFS_FS_UNENCRYPTED
+    };
+    put(&mut snapshot, 264, &snapshot_flags.to_le_bytes());
     put(&mut image, 22 * BLOCK, &seal(snapshot));
     put(&mut live, 16, &5u64.to_le_bytes());
     put(&mut live, 152, &21u64.to_le_bytes());
     put(&mut live, 216, &1u64.to_le_bytes());
+    put(&mut live, 264, &APFS_FS_UNENCRYPTED.to_le_bytes());
+    let mut metadata = vec![0; 50];
+    if matches!(state, SnapshotState::Dataless) {
+        let incompat = DEFAULT_VOLUME_INCOMPAT | APFS_INCOMPAT_DATALESS_SNAPS;
+        put(&mut live, 56, &incompat.to_le_bytes());
+    } else {
+        put(&mut metadata, 0, &EXTENT_REFERENCE_TREE.to_le_bytes());
+        let mut tree = btree_node(
+            EXTENT_REFERENCE_TREE,
+            true,
+            true,
+            0,
+            Some((8, 20)),
+            BTREE_PHYSICAL,
+            false,
+            &[],
+        );
+        put(&mut tree, 24, &EXTENT_REFERENCE_TREE_TYPE.to_le_bytes());
+        put(&mut tree, 28, &0xFu32.to_le_bytes());
+        put(
+            &mut image,
+            EXTENT_REFERENCE_TREE as usize * BLOCK,
+            &seal(tree),
+        );
+    }
     put(&mut image, 3 * BLOCK, &seal(live));
 
-    let mut metadata = vec![0; 50];
     put(&mut metadata, 8, &22u64.to_le_bytes());
+    put(&mut metadata, 40, &EXTENT_REFERENCE_TREE_TYPE.to_le_bytes());
     put(&mut metadata, 48, &7u16.to_le_bytes());
     metadata.extend_from_slice(b"before\0");
     let mut key = fs_key((1 << 60) - 1, 11);
@@ -563,6 +622,48 @@ pub fn snapshot_image() -> Vec<u8> {
         ),
     );
     put(&mut image, 96, &6u64.to_le_bytes());
+    put(&mut image, 1264, &4u64.to_le_bytes());
+    let map = &mut image[4 * BLOCK..5 * BLOCK];
+    put(map, 36, &1u32.to_le_bytes());
+    put(map, 44, &0x4000_0002u32.to_le_bytes());
+    put(map, 56, &OBJECT_MAP_SNAPSHOT_TREE.to_le_bytes());
+    put(map, 64, &1u64.to_le_bytes());
+    if matches!(
+        state,
+        SnapshotState::PendingRevert | SnapshotState::NewerRevert
+    ) {
+        let min = if matches!(state, SnapshotState::PendingRevert) {
+            1u64
+        } else {
+            2
+        };
+        put(map, 72, &min.to_le_bytes());
+        put(map, 80, &5u64.to_le_bytes());
+    }
+    let mut value = vec![0; 16];
+    value[0] = match state {
+        SnapshotState::Deleted => 1,
+        SnapshotState::Reverted => 3,
+        _ => 0,
+    };
+    let entries = [(1u64.to_le_bytes().to_vec(), value)];
+    let mut tree = btree_node(
+        OBJECT_MAP_SNAPSHOT_TREE,
+        true,
+        true,
+        0,
+        Some((8, 16)),
+        BTREE_PHYSICAL,
+        false,
+        &entries,
+    );
+    put(&mut tree, 24, &0x4000_0002u32.to_le_bytes());
+    put(&mut tree, 28, &0x13u32.to_le_bytes());
+    put(
+        &mut image,
+        OBJECT_MAP_SNAPSHOT_TREE as usize * BLOCK,
+        &seal(tree),
+    );
     for block in [0, 1, 2, 4, 5, 20, 21] {
         let mut bytes = image[block * BLOCK..(block + 1) * BLOCK].to_vec();
         put(&mut bytes, 16, &5u64.to_le_bytes());

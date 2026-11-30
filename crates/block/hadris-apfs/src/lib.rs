@@ -7,8 +7,7 @@
 //! An experimental, read-only APFS container and volume reader.
 //!
 //! The API is outside the Hadris 3.x stability promise and may change in a
-//! minor release. Compressed files, hardware/per-file encryption, snapshots and writes are not
-//! supported; see the README for the full scope.
+//! minor release. See the README for the supported formats and limits.
 //!
 //! On-disk structures live in [`types`]. The readers in the `sync` and
 //! `async` modules walk them over a `hadris-storage` block device.
@@ -26,6 +25,8 @@
 //! Native container inspection remains available independently of mounting.
 //! The `compression` feature enables stored and zlib `decmpfs` files.
 //! The `lzfse` feature adds LZVN and LZFSE decoding.
+//! `ApfsFs::mount_snapshot` selects a data-bearing, unencrypted snapshot by
+//! name or transaction identifier.
 //! With `encryption`, password mounts unlock software-encrypted single-key
 //! volumes. `ApfsFs::mount_with_password` and `mount_volume_with_password` borrow
 //! credentials independently of volume selection. Native encrypted reads require

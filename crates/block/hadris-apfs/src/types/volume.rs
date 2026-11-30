@@ -33,8 +33,8 @@ pub const APFS_SUPPORTED_INCOMPAT_MASK: u64 = APFS_INCOMPAT_CASE_INSENSITIVE
     | APFS_INCOMPAT_RESERVED_40;
 /// Volume incompatible features this reader can mount.
 ///
-/// Dataless snapshots only affect snapshots, which are not read, and
-/// encryption rolling leaves the record formats unchanged.
+/// A volume can mount with dataless snapshots. Selecting one of those
+/// snapshots returns an error. Encryption rolling leaves the record formats unchanged.
 pub const APFS_READABLE_INCOMPAT_MASK: u64 = APFS_INCOMPAT_CASE_INSENSITIVE
     | APFS_INCOMPAT_DATALESS_SNAPS
     | APFS_INCOMPAT_ENC_ROLLED
@@ -50,8 +50,8 @@ pub const VOLUME_NAME_LENGTH: usize = 256;
 /// Parsed APFS volume superblock (`apfs_superblock_t`).
 // @hadris-spec Apple-APFS:apfs_superblock_t
 // @hadris-compliance partial
-// @hadris-note Parses the volume superblock fields needed by the read-only driver; snapshots, writable volume operations and hardware encryption are unsupported.
-// @hadris-tests driver::generic_driver_contract_and_sealed_tree, driver::multi_volume_mount_requires_an_explicit_selection_and_returns_the_device
+// @hadris-note Parses live and data-bearing unencrypted snapshot superblocks for read-only mounts. Writes and hardware encryption are unsupported.
+// @hadris-tests driver::generic_driver_contract_and_sealed_tree, driver::multi_volume_mount_requires_an_explicit_selection_and_returns_the_device, driver::snapshots_select_the_frozen_filesystem_by_name_and_xid
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VolumeSuperblock {

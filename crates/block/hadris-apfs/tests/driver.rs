@@ -33,7 +33,7 @@ fn generic_driver_contract_and_sealed_tree() {
 
 #[test]
 fn native_xattrs_read_inline_and_stream_values_at_offsets() {
-    let mut fs = mount(xattr_image());
+    let mut fs = mount(xattr_image(false));
     let file = fs.lookup(fs.root(), Name::new("file0.txt")).unwrap();
     let payload = file_contents(0);
     let mut attributes = Vec::new();
@@ -83,6 +83,26 @@ fn malformed_duplicate_symlink_target_is_corrupt() {
     let mut fs = mount(duplicate_symlink_image());
     let link = fs.lookup(fs.root(), Name::new("link")).unwrap();
     assert_eq!(fs.stat(link).unwrap_err().kind(), ErrorKind::Corrupt);
+}
+
+#[test]
+fn duplicate_xattrs_fail_enumeration_and_named_reads() {
+    let mut fs = mount(xattr_image(true));
+    let file = fs.lookup(fs.root(), Name::new("file0.txt")).unwrap();
+    let mut names = Vec::new();
+    assert_eq!(
+        fs.xattrs(file, |name, _| names.push(name.to_owned()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(names, ["user.inline"]);
+    assert_eq!(
+        fs.read_xattr(file, "user.inline", 0, &mut [0; 32])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
 }
 
 #[test]
@@ -140,7 +160,7 @@ fn oversized_inline_compression_fails_preflight_in_both_read_apis() {
 fn snapshots_select_the_frozen_filesystem_by_name_and_xid() {
     use hadris_apfs::SnapshotSelector;
 
-    let image = snapshot_image();
+    let image = snapshot_image(SnapshotState::DataBearing);
     let mut live = mount(image.clone());
     let root = live.root();
     assert_eq!(
@@ -173,6 +193,81 @@ fn snapshots_select_the_frozen_filesystem_by_name_and_xid() {
     .unwrap_err();
     assert_eq!(error.error().kind(), ErrorKind::NotFound);
     assert_eq!(error.into_device().into_inner(), image);
+}
+
+#[test]
+fn completed_dataless_snapshots_are_rejected() {
+    use hadris_apfs::SnapshotSelector;
+
+    let image = snapshot_image(SnapshotState::Dataless);
+    let mut live = mount(image.clone());
+    live.lookup(live.root(), Name::new("file1.txt")).unwrap();
+    for selector in [SnapshotSelector::Name("before"), SnapshotSelector::Xid(1)] {
+        let Err(error) =
+            ApfsFs::mount_snapshot(device(image.clone()), MountOptions::new(), None, selector)
+        else {
+            panic!("completed dataless snapshot mounted");
+        };
+        assert_eq!(error.error().kind(), ErrorKind::Unsupported);
+        assert_eq!(error.error().message(), "dataless APFS snapshot");
+        assert_eq!(error.into_device().into_inner(), image);
+    }
+}
+
+#[test]
+fn encrypted_snapshot_of_unencrypted_live_volume_is_rejected() {
+    let image = snapshot_image(SnapshotState::Encrypted);
+    let mut live = mount(image.clone());
+    live.lookup(live.root(), Name::new("file1.txt")).unwrap();
+    let Err(error) = ApfsFs::mount_snapshot(
+        device(image.clone()),
+        MountOptions::new(),
+        None,
+        hadris_apfs::SnapshotSelector::Xid(1),
+    ) else {
+        panic!("encrypted snapshot mounted");
+    };
+    assert_eq!(error.error().kind(), ErrorKind::Unsupported);
+    assert_eq!(error.error().message(), "encrypted APFS snapshot");
+    assert_eq!(error.into_device().into_inner(), image);
+}
+
+#[test]
+fn object_map_hides_deleted_and_reverted_snapshots_during_cleanup() {
+    use hadris_apfs::SnapshotSelector;
+
+    for state in [
+        SnapshotState::Deleted,
+        SnapshotState::Reverted,
+        SnapshotState::PendingRevert,
+    ] {
+        let image = snapshot_image(state);
+        for selector in [SnapshotSelector::Name("before"), SnapshotSelector::Xid(1)] {
+            let Err(error) =
+                ApfsFs::mount_snapshot(device(image.clone()), MountOptions::new(), None, selector)
+            else {
+                panic!("deleted or reverted snapshot mounted");
+            };
+            assert_eq!(error.error().kind(), ErrorKind::NotFound);
+        }
+    }
+}
+
+#[test]
+fn object_map_ignores_reverted_mappings_and_keeps_older_snapshots() {
+    let image = snapshot_image(SnapshotState::NewerRevert);
+    let mut live = mount(image.clone());
+    live.lookup(live.root(), Name::new("file0.txt")).unwrap();
+    let mut snapshot = ApfsFs::mount_snapshot(
+        device(image),
+        MountOptions::new(),
+        None,
+        hadris_apfs::SnapshotSelector::Xid(1),
+    )
+    .unwrap();
+    snapshot
+        .lookup(snapshot.root(), Name::new("file0.txt"))
+        .unwrap();
 }
 
 #[cfg(feature = "compression")]
@@ -582,6 +677,38 @@ impl hadris_storage::sync::BlockDevice for ObservedDevice {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         panic!("read-only APFS attempted a device write")
     }
+}
+
+#[test]
+fn adjacent_apfs_extents_share_a_device_read() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+
+    let mut image = build_image();
+    image[14 * BLOCK..15 * BLOCK].fill(41);
+    image[15 * BLOCK..16 * BLOCK].fill(87);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut container = hadris_apfs::sync::Container::open(ObservedDevice {
+        inner: device(image),
+        reads: reads.clone(),
+        writes: Arc::default(),
+        fail: Arc::default(),
+    })
+    .unwrap();
+    let extents = [block_extent(0, 1, 14), block_extent(BLOCK as u64, 1, 15)];
+    let mut out = vec![0; 2 * BLOCK];
+    let before = reads.load(SeqCst);
+    assert_eq!(
+        container
+            .read_extents_at(&extents, out.len() as u64, 0, &mut out)
+            .unwrap(),
+        out.len()
+    );
+    assert_eq!(reads.load(SeqCst) - before, 1);
+    assert!(out[..BLOCK].iter().all(|&byte| byte == 41));
+    assert!(out[BLOCK..].iter().all(|&byte| byte == 87));
 }
 
 #[test]

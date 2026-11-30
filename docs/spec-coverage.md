@@ -138,7 +138,7 @@ committed seeds; longer fuzzing runs locally.
 |------|------|------------|-------|------|-------|
 | Apple-APFS:nx_superblock_t | `ContainerSuperblock` | partial | | | Parses checkpoint geometry and the software keylocker range; Fusion and other container extensions remain unsupported. |
 | Apple-APFS:Encryption | `Keybag` | partial | | | Validates software keybags and unwraps single-key password records; hardware and per-file keys are unsupported. |
-| Apple-APFS:apfs_superblock_t | `VolumeSuperblock` | partial | `driver::generic_driver_contract_and_sealed_tree`, `driver::multi_volume_mount_requires_an_explicit_selection_and_returns_the_device` | | Parses the volume superblock fields needed by the read-only driver; snapshots, writable volume operations and hardware encryption are unsupported. |
+| Apple-APFS:apfs_superblock_t | `VolumeSuperblock` | partial | `driver::generic_driver_contract_and_sealed_tree`, `driver::multi_volume_mount_requires_an_explicit_selection_and_returns_the_device`, `driver::snapshots_select_the_frozen_filesystem_by_name_and_xid` | | Parses live and data-bearing unencrypted snapshot superblocks for read-only mounts. Writes and hardware encryption are unsupported. |
 
 ## hadris-cpio
 

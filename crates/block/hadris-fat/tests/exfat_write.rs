@@ -712,6 +712,47 @@ fn rename_replaces_or_refuses_existing_targets() {
 }
 
 #[test]
+fn replacing_a_moved_pinned_exfat_entry_keeps_the_source_id() {
+    let mut fs = common::small(8 << 20, 4096);
+    let root = fs.root();
+    let from_dir = create(&mut fs, root, "from", FileType::Dir);
+    let to_dir = create(&mut fs, root, "to", FileType::Dir);
+    let source = common::write(&mut fs, root, "old-source", b"source");
+    let target = common::write(&mut fs, root, "old-target", b"target");
+    fs.rename(
+        root,
+        name("old-source"),
+        from_dir,
+        name("source"),
+        RenameMode::NoReplace,
+    )
+    .unwrap();
+    fs.rename(
+        root,
+        name("old-target"),
+        to_dir,
+        name("target"),
+        RenameMode::NoReplace,
+    )
+    .unwrap();
+    fs.rename(
+        from_dir,
+        name("source"),
+        to_dir,
+        name("target"),
+        RenameMode::Replace,
+    )
+    .unwrap();
+    assert_eq!(fs.stat(target).unwrap_err().kind(), ErrorKind::NotFound);
+    fs.forget(target, 1);
+    let found = fs.lookup(to_dir, name("target")).unwrap();
+    assert_eq!(found, source);
+    assert_eq!(read_all(&mut fs, found), b"source");
+    fs.forget(found, 2);
+    assert_ne!(fs.lookup(to_dir, name("target")).unwrap(), source);
+}
+
+#[test]
 fn rename_keeps_benign_secondary_entries() {
     let mut fs = common::small(4 << 20, 4096);
     let root = fs.root();

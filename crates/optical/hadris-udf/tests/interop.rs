@@ -156,6 +156,43 @@ fn mkudffs_volumes_read_back() {
     }
 }
 
+#[test]
+fn mkudffs_closed_write_once_volumes_are_clean() {
+    let Some(mkudffs) = tool(&["mkudffs"], "--help") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (medium, revision) in [
+        ("cdr", "1.50"),
+        ("cdr", "2.01"),
+        ("bdr", "2.50"),
+        ("bdr", "2.60"),
+    ] {
+        let path = dir.path().join(format!("{medium}-{revision}.udf"));
+        let out = Command::new(mkudffs)
+            .args(["--new-file", "--vat", "--closed", "--blocksize=2048"])
+            .arg(format!("--media-type={medium}"))
+            .arg(format!("--udfrev={revision}"))
+            .arg(&path)
+            .arg("4096")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{medium}/{revision}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut udf = UdfFs::mount(
+            hadris_storage::host::FileDevice::open(&path).unwrap(),
+            MountOptions::new(),
+        )
+        .unwrap_or_else(|err| panic!("{medium}/{revision}: {err}"));
+        assert_eq!(udf.info().revision().to_string(), revision);
+        assert_eq!(udf.was_dirty(), Some(false), "{medium}/{revision}");
+        assert!(udf.names("/").unwrap().is_empty(), "{medium}/{revision}");
+    }
+}
+
 /// Opens each image with pycdlib, failing on any warning it logs, and
 /// prints `/readme.txt` read through the UDF namespace.
 const PYCDLIB: &str = r#"

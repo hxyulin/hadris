@@ -604,13 +604,14 @@ async fn integrity<D: BlockDevice>(
 }
 
 #[cfg(feature = "alloc")]
-async fn load_maps<D: BlockDevice>(info: &mut Info, dev: &mut D, specs: &[MapSpec]) -> FsResult<(), D::Error> {
+async fn load_maps<D: BlockDevice>(info: &mut Info, dev: &mut D, specs: &[MapSpec]) -> FsResult<bool, D::Error> {
     for (index, spec) in specs.iter().copied().enumerate() {
         if let MapSpec::Sparable { packet, size, tables, count } = spec {
             let part = info.partitions()[index];
             info.maps[index].main = sparing_spans(info, dev, part, packet, size, &tables[..usize::from(count)]).await?;
         }
     }
+    let mut vats_at_media_end = true;
     for (index, spec) in specs.iter().copied().enumerate() {
         let part = info.partitions()[index];
         if matches!(spec, MapSpec::Physical | MapSpec::Sparable { .. }) { continue; }
@@ -622,7 +623,8 @@ async fn load_maps<D: BlockDevice>(info: &mut Info, dev: &mut D, specs: &[MapSpe
         let (len, map) = match spec {
             MapSpec::Metadata { file, mirror } => metadata_map(info, dev, backing, file, mirror).await?,
             MapSpec::Virtual { v2 } => {
-                let (len, main) = virtual_spans(info, dev, backing, v2).await?;
+                let (len, main, at_media_end) = virtual_spans(info, dev, backing, v2).await?;
+                vats_at_media_end &= at_media_end;
                 (len, PartitionMap { main, mirror: alloc::vec::Vec::new() })
             }
             _ => continue,
@@ -630,7 +632,7 @@ async fn load_maps<D: BlockDevice>(info: &mut Info, dev: &mut D, specs: &[MapSpe
         info.volume.partitions[index].set_map(spec.kind(), len);
         info.maps[index] = map;
     }
-    Ok(())
+    Ok(vats_at_media_end)
 }
 
 #[cfg(feature = "alloc")]
@@ -743,11 +745,11 @@ async fn metadata_spans<D: BlockDevice>(
 #[cfg(feature = "alloc")]
 async fn virtual_spans<D: BlockDevice>(
     info: &Info, dev: &mut D, backing: u16, v2: bool,
-) -> FsResult<(u32, alloc::vec::Vec<PartitionSpan>), D::Error> {
+) -> FsResult<(u32, alloc::vec::Vec<PartitionSpan>, bool), D::Error> {
     let part = info.partitions()[usize::from(backing)];
-    let media_end = (info.len / u64::from(info.block_size)).saturating_sub(u64::from(part.start()));
-    let media_end = u32::try_from(media_end).unwrap_or(u32::MAX);
-    let end = media_end.min(part.len());
+    let block_size = u64::from(info.block_size);
+    let media_end = (info.len / block_size).saturating_sub(u64::from(part.start()));
+    let end = media_end.min(u64::from(part.len())) as u32;
     let bad = || Detail::PartitionMap.corrupt();
     let mut failure = None;
     for block in (end.saturating_sub(4)..end).rev() {
@@ -758,7 +760,10 @@ async fn virtual_spans<D: BlockDevice>(
             Err(error) => Err(error),
         };
         match result {
-            Ok(vat) => return Ok(vat),
+            Ok((len, spans)) => {
+                let at_media_end = u64::from(block) + 1 == media_end && info.len % block_size == 0;
+                return Ok((len, spans, at_media_end));
+            }
             Err(error) if error.kind() == ErrorKind::Io => { failure.get_or_insert(error); }
             Err(_) => {}
         }
@@ -917,7 +922,7 @@ async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<
         },
     };
     #[cfg(feature = "alloc")]
-    load_maps(&mut info, dev, &specs[..count]).await?;
+    let vats_at_media_end = load_maps(&mut info, dev, &specs[..count]).await?;
 
     let fsd_at: LongAd = bytemuck::pod_read_unaligned(&lvd.contents_use);
     let fsd_at = Location::from_long(&fsd_at);
@@ -937,7 +942,16 @@ async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<
     }
     let integrity = integrity(dev, len, block_size, lvd.integrity_sequence, info.partitions()).await;
     info.free_blocks = integrity.free;
-    info.volume.was_dirty = integrity.open;
+    #[cfg(feature = "alloc")]
+    let dirty = if info.partitions().iter().any(|p| p.kind() == PartitionKind::Virtual) {
+        // UDF 2.60 §6.11.2.1 uses the last recorded VAT, even with an Open LVID.
+        vats_at_media_end.then_some(false)
+    } else {
+        integrity.open
+    };
+    #[cfg(not(feature = "alloc"))]
+    let dirty = integrity.open;
+    info.volume.was_dirty = dirty;
     info.volume.integrity_recorded = integrity.recorded;
     Ok(info)
 }
@@ -1397,6 +1411,8 @@ pub struct UdfFs<D> {
     dir_walk: Resume,
     /// The walk of the file read last.
     file_walk: Resume,
+    #[cfg(feature = "alloc")]
+    file_icb: Option<alloc::boxed::Box<Icb>>,
     directory_window: DirectoryWindow,
 }
 
@@ -1419,7 +1435,12 @@ impl<D: BlockDevice> UdfFs<D> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all))]
     pub async fn mount(mut dev: D, options: MountOptions) -> Result<Self, MountError<D, D::Error>> {
         match mount(&mut dev, options.is_backup_boot()).await {
-            Ok(info) => Ok(Self { dev, info, dir_walk: Resume::default(), file_walk: Resume::default(), directory_window: DirectoryWindow::new() }),
+            Ok(info) => Ok(Self {
+                dev, info, dir_walk: Resume::default(), file_walk: Resume::default(),
+                #[cfg(feature = "alloc")]
+                file_icb: None,
+                directory_window: DirectoryWindow::new(),
+            }),
             Err(err) => Err(MountError::new(err, dev)),
         }
     }
@@ -1441,10 +1462,13 @@ impl<D: BlockDevice> UdfFs<D> {
         &self.info.volume
     }
 
-    /// Whether the logical volume integrity descriptor was open at mount:
-    /// the volume was not cleanly closed. `None` when the integrity
-    /// sequence is empty, damaged, cannot be read or records an unknown
-    /// integrity type, so the state is unknown.
+    /// Whether the volume was left open at mount. On ordinary volumes this
+    /// comes from the logical volume integrity descriptor, or is unknown
+    /// (`None`) if the descriptor is missing, damaged, or unreadable.
+    ///
+    /// A virtual partition is clean when its VAT ICB is at the last sector
+    /// exposed by the device. An earlier VAT can still be used to mount,
+    /// but the recording end and dirty state are unknown.
     pub fn was_dirty(&self) -> Option<bool> {
         self.info.volume.was_dirty
     }
@@ -1471,10 +1495,14 @@ impl<D: BlockDevice> UdfFs<D> {
         self.dev
     }
 
-    async fn icb(&mut self, node: NodeId) -> FsResult<Icb, D::Error> {
-        let at = Location::of(node)
+    fn icb_location(&self, node: NodeId) -> FsResult<Location, D::Error> {
+        Location::of(node)
             .filter(|at| self.info.check_range::<D::Error>(*at, 1).is_ok())
-            .ok_or(ErrorKind::InvalidHandle)?;
+            .ok_or_else(|| ErrorKind::InvalidHandle.into())
+    }
+
+    async fn icb(&mut self, node: NodeId) -> FsResult<Icb, D::Error> {
+        let at = self.icb_location(node)?;
         icb_at(&self.info, &mut self.dev, at).await
     }
 
@@ -1725,7 +1753,13 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all, fields(node = ?node)))]
     async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
-        let _ = node;
+        if self.file_walk.icb.is_some_and(|at| at.id() == node) {
+            self.file_walk = Resume::default();
+        }
+        #[cfg(feature = "alloc")]
+        if self.file_icb.as_ref().is_some_and(|icb| icb.at.id() == node) {
+            self.file_icb = None;
+        }
         Ok(())
     }
 
@@ -1733,14 +1767,23 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
     /// Transformed content returns [`ErrorKind::Unsupported`].
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all, fields(node = ?node, offset = offset, bytes = buf.len())))]
     async fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
-        let icb = self.icb(node).await?;
+        #[cfg(not(feature = "alloc"))]
+        let icb = &self.icb(node).await?;
+        #[cfg(feature = "alloc")]
+        let icb = {
+            let at = self.icb_location(node)?;
+            match &mut self.file_icb {
+                Some(icb) if icb.at == at => &**icb,
+                slot => &**slot.insert(alloc::boxed::Box::new(icb_at(&self.info, &mut self.dev, at).await?)),
+            }
+        };
         match icb.fs_type() {
             Some(FileType::Dir) => return Err(ErrorKind::IsADirectory.into()),
             Some(FileType::Symlink) => return Err(ErrorKind::Symlink.into()),
             None => return Err(Detail::Icb.corrupt()),
             _ => {}
         }
-        read_stream(&self.info, &mut self.dev, &icb, &mut self.file_walk, offset, buf).await
+        read_stream(&self.info, &mut self.dev, icb, &mut self.file_walk, offset, buf).await
     }
 }
 

@@ -326,6 +326,32 @@ fn bulk_short_name_creation_avoids_quadratic_directory_reads() {
 }
 
 #[test]
+fn mounted_fat_limits_reads_when_appending_short_names() {
+    use hadris_fat::sync::{FatFs, format};
+    use hadris_fat::{FatKind, FatOptions};
+    use hadris_fs::{MountOptions, Name, SetAttr};
+
+    let counts = Cell::new(IoCounts::default());
+    let dev = Counted {
+        inner: MemDevice::new(vec![0; 2 << 20], BlockSize::new(512).unwrap()),
+        counts: &counts,
+        written_blocks: None,
+    };
+    let mut dev = dev;
+    format(&mut dev, &FatOptions::new().with_kind(FatKind::Fat12)).unwrap();
+    let mut fs = FatFs::mount(dev, MountOptions::new()).unwrap();
+    let root = fs.root();
+    counts.set(IoCounts::default());
+    for i in 0..256 {
+        let name = format!("F{i:07}.TXT");
+        let node = fs.create(root, Name::new(&name), &SetAttr::new()).unwrap();
+        fs.forget(node, 1);
+    }
+    assert!(counts.get().read_calls < 1024, "{:?}", counts.get());
+    fs.unmount().unwrap();
+}
+
+#[test]
 fn first_small_writes_skip_reads_only_for_exclusive_device_blocks() {
     use hadris_fat::sync::{FatFs, format};
     use hadris_fat::{FatKind, FatOptions};

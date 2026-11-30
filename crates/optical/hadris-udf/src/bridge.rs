@@ -84,6 +84,7 @@ pub(crate) fn plan_both<'tree>(
         &plan::measure(tree, true, false)?,
         false,
         Some(descriptors),
+        plan::Layout::Report,
     )?;
     let iso = iso
         .clone()
@@ -106,6 +107,7 @@ pub(crate) fn plan_both<'tree>(
         &contents,
         true,
         Some(descriptors),
+        plan::Layout::Write,
     )?;
     Ok(BridgePlan { iso, udf })
 }

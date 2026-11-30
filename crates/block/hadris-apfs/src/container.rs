@@ -76,6 +76,7 @@ struct ObjectMapTree {
     root: BTreeRoot,
     /// Only mappings at or below this transaction identifier are used.
     max_xid: u64,
+    pending_revert: Option<core::ops::RangeInclusive<u64>>,
 }
 
 #[cfg(feature = "alloc")]
@@ -746,7 +747,8 @@ where
     /// contain multiple versions of the same virtual OID (e.g. across
     /// snapshots), and resolving unconditionally to the newest one can return
     /// an object from a later filesystem state than the one being read.
-    /// Deleted mappings return `None` without falling back to older versions.
+    /// Mappings pending revert are skipped. A deleted mapping outside that
+    /// range returns `None` without falling back to an older version.
     ///
     /// # Errors
     ///
@@ -906,6 +908,7 @@ where
                 oid: 0,
             },
             max_xid,
+            pending_revert: object_map.pending_revert(),
         })
     }
 
@@ -922,6 +925,9 @@ where
         let mut newest: Option<(u64, ObjectMapValue)> = None;
         for entry in entries {
             let xid = crate::types::le_u64(&entry.key, 8)?;
+            if map.pending_revert.as_ref().is_some_and(|range| range.contains(&xid)) {
+                continue;
+            }
             if newest.is_none_or(|(best, _)| xid >= best) {
                 newest = Some((xid, ObjectMapValue::parse(&entry.value)?));
             }
@@ -1176,6 +1182,7 @@ where
     ) -> FsResult<VolumeSuperblock, D::Error> {
         use core::cmp::Ordering;
         use crate::SnapshotSelector;
+        use crate::types::volume::APFS_FS_UNENCRYPTED;
 
         const SNAP_META: u8 = 1;
         const SNAP_NAME: u8 = 11;
@@ -1215,8 +1222,14 @@ where
             [] => return Err(ErrorKind::NotFound.into()),
             _ => return Err(ApfsError::InvalidValue("duplicate snapshot metadata").into()),
         };
+        self.check_object_map_snapshot(volume.object_map_oid, xid).await?;
         if crate::types::le_u32(&entry.value, 44)? != 0 {
             return Err(ApfsError::Unsupported("APFS snapshot being changed").into());
+        }
+        // Dataless conversion clears this OID while retaining the saved superblock.
+        let extent_reference_tree_oid = crate::types::le_u64(&entry.value, 0)?;
+        if extent_reference_tree_oid == 0 {
+            return Err(ApfsError::Unsupported("dataless APFS snapshot").into());
         }
         let address = crate::types::le_u64(&entry.value, 8)?;
         let bytes = self.read_apfs_block_vec(address).await?;
@@ -1230,8 +1243,37 @@ where
             return Err(ApfsError::InvalidValue("snapshot volume superblock identity").into());
         }
         snapshot.check_incompatible_features()?;
+        if snapshot.flags & APFS_FS_UNENCRYPTED == 0 {
+            return Err(ApfsError::Unsupported("encrypted APFS snapshot").into());
+        }
         snapshot.object_map_oid = volume.object_map_oid;
         Ok(snapshot)
+    }
+
+    #[cfg(feature = "alloc")]
+    async fn check_object_map_snapshot(&mut self, oid: u64, xid: u64) -> FsResult<(), D::Error> {
+        const DELETED: u32 = 1;
+        const REVERTED: u32 = 2;
+        let map = self.object_map_at(oid).await?;
+        let block = map.snapshot_tree_oid;
+        if block == 0 || map.pending_revert().is_some_and(|range| range.contains(&xid)) {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let node = self.read_btree_node(block).await?;
+        let root = BTreeRoot { info: node.tree_info()?, node, block, oid: 0 };
+        let records = self.btree_range(&root, None, None, |key| {
+            Ok(crate::types::le_u64(key, 0)?.cmp(&xid))
+        }).await?;
+        let entry = match records.as_slice() {
+            [entry] => entry,
+            [] => return Err(ErrorKind::NotFound.into()),
+            _ => return Err(ApfsError::InvalidValue("duplicate object map snapshot").into()),
+        };
+        let flags = crate::types::le_u32(&entry.value, 0)?;
+        if flags & (DELETED | REVERTED) != 0 {
+            return Err(ErrorKind::NotFound.into());
+        }
+        Ok(())
     }
 
     /// Returns, in key order, the filesystem-tree records of one object and
@@ -1623,10 +1665,15 @@ where
         if layout == Layout::Attribute {
             let attr = XattrRecord::parse(&entry.key, &entry.value)?;
             let encoded_size = Self::inline_compression_size(header, &attr)?;
-            let mut encoded = alloc::vec![0; encoded_size];
+            let mut encoded = alloc::vec::Vec::new();
+            encoded.try_reserve_exact(encoded_size).map_err(|_| ErrorKind::LimitExceeded)?;
+            encoded.resize(encoded_size, 0);
             let data = self.open_xattr(volume, &attr).await?;
             self.read_compression_bytes(&data, decmpfs::HEADER_SIZE as u64, &mut encoded).await?;
-            let mut decoded = alloc::vec![0; header.size as usize];
+            let size = header.size as usize;
+            let mut decoded = alloc::vec::Vec::new();
+            decoded.try_reserve_exact(size).map_err(|_| ErrorKind::LimitExceeded)?;
+            decoded.resize(size, 0);
             codec.decode(&encoded, &mut decoded)?;
             buf[..len].copy_from_slice(&decoded[offset as usize..offset as usize + len]);
             return Ok(len);
@@ -1939,30 +1986,42 @@ where
         let first = extents.partition_point(|extent| {
             extent.logical_address.saturating_add(extent.length) <= offset
         });
+        let block_size = u64::from(self.info.superblock.block_size);
         let mut scratch = alloc::vec::Vec::new();
-        for extent in &extents[first..] {
+        let mut extents = extents[first..].iter().peekable();
+        while let Some(mut extent) = extents.next().copied() {
             if extent.logical_address >= end {
                 break;
             }
             let pos = extent.logical_address.max(offset);
-            let stop = extent.logical_address.saturating_add(extent.length).min(end);
+            let mut stop = extent.logical_address.saturating_add(extent.length).min(end);
             if extent.physical_block == 0 || pos >= stop {
                 continue;
             }
             if extent.cryptography_id != 0 && !self.has_volume_key() {
                 return Err(ApfsError::Unsupported("encrypted file extents").into());
             }
-            #[cfg(feature = "encryption")]
-            if extent.cryptography_id != 0 {
-                self.read_encrypted_extent_range(extent, pos, stop, offset, buf).await?;
-                continue;
+            while stop < end {
+                let blocks = extent.length / block_size;
+                let Some(next) = extents.next_if(|next| {
+                    next.logical_address == stop && extent.length % block_size == 0
+                        && extent.physical_block.checked_add(blocks) == Some(next.physical_block)
+                        && next.flags == extent.flags
+                        && if extent.cryptography_id == 0 {
+                            next.cryptography_id == 0
+                        } else {
+                            extent.cryptography_id.checked_add(blocks) == Some(next.cryptography_id)
+                        }
+                }) else { break };
+                extent.length += next.length;
+                stop = extent.logical_address.saturating_add(extent.length).min(end);
             }
-            self.read_extent_range(extent, pos, stop, offset, buf, &mut scratch).await?;
+            self.read_extent_range(&extent, pos, stop, offset, buf, &mut scratch).await?;
         }
         Ok(want)
     }
 
-    /// Reads `[pos, stop)` of one unencrypted extent, whole blocks at a time
+    /// Reads `[pos, stop)` of one extent, whole blocks at a time
     /// and straight into `buf` when the range starts block-aligned. `scratch`
     /// holds partial blocks and is allocated on first use.
     #[cfg(feature = "alloc")]
@@ -1988,7 +2047,10 @@ where
             let blocks = (stop - pos) / block_size;
             if within == 0 && blocks != 0 {
                 let len = (blocks * block_size) as usize;
-                self.read_apfs_blocks(physical, &mut buf[out..out + len]).await?;
+                let data = &mut buf[out..out + len];
+                self.read_apfs_blocks(physical, data).await?;
+                #[cfg(feature = "encryption")]
+                self.decrypt_extent_blocks(extent, relative / block_size, block_size, data)?;
                 pos += len as u64;
                 continue;
             }
@@ -1996,6 +2058,8 @@ where
                 scratch.resize(block_size as usize, 0);
             }
             self.read_apfs_block(physical, scratch).await?;
+            #[cfg(feature = "encryption")]
+            self.decrypt_extent_blocks(extent, relative / block_size, block_size, scratch)?;
             let n = (block_size - within as u64).min(stop - pos) as usize;
             buf[out..out + n].copy_from_slice(&scratch[within..within + n]);
             pos += n as u64;
@@ -2003,37 +2067,21 @@ where
         Ok(())
     }
 
-    /// Reads `[pos, stop)` of one encrypted extent, decrypting each block with
-    /// the tweak its position implies.
     #[cfg(all(feature = "alloc", feature = "encryption"))]
-    async fn read_encrypted_extent_range(
-        &mut self,
+    fn decrypt_extent_blocks(
+        &self,
         extent: &FileExtentRecord,
-        pos: u64,
-        stop: u64,
-        offset: u64,
-        buf: &mut [u8],
+        block: u64,
+        block_size: u64,
+        data: &mut [u8],
     ) -> FsResult<(), D::Error> {
-        let block_size = u64::from(self.info.superblock.block_size);
-        let mut block = alloc::vec![0_u8; block_size as usize];
-        let mut pos = pos;
-        while pos < stop {
-            let relative = pos - extent.logical_address;
-            let physical = extent
-                .physical_block
-                .checked_add(relative / block_size)
-                .ok_or(ApfsError::AddressOverflow)?;
-            self.read_apfs_block(physical, &mut block).await?;
-            let tweak = extent.cryptography_id.checked_add(relative / block_size)
-                .and_then(|block| block.checked_mul(block_size / 512))
-                .ok_or(ApfsError::AddressOverflow)?;
-            self.unlocked.as_ref().ok_or(ErrorKind::InvalidInput)?.key.decrypt(&mut block, tweak)?;
-            let within = (relative % block_size) as usize;
-            let n = (block_size - within as u64).min(stop - pos) as usize;
-            let out = (pos - offset) as usize;
-            buf[out..out + n].copy_from_slice(&block[within..within + n]);
-            pos += n as u64;
+        if extent.cryptography_id == 0 {
+            return Ok(());
         }
+        let tweak = extent.cryptography_id.checked_add(block)
+            .and_then(|block| block.checked_mul(block_size / 512))
+            .ok_or(ApfsError::AddressOverflow)?;
+        self.unlocked.as_ref().ok_or(ErrorKind::InvalidInput)?.key.decrypt(data, tweak)?;
         Ok(())
     }
 

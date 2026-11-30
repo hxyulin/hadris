@@ -97,6 +97,29 @@ macro_rules! cases {
                     assert_eq!(*entry.metadata(), fs.stat(entry.node()).await.unwrap());
                     cursor = entry.next_cursor();
                 }
+                let indexed_reads = reads.load(Ordering::Relaxed);
+                let dev = Counted {
+                    inner: common::image(&linked(), &IsoOptions::new().with_rock_ridge()),
+                    reads: reads.clone(),
+                };
+                let mut scanning = IsoFs::mount(dev, MountOptions::new())
+                    .await
+                    .unwrap()
+                    .with_cache(
+                        hadris_iso::CacheOptions::new()
+                            .with_blocks(2)
+                            .with_records(2),
+                    );
+                reads.store(0, Ordering::Relaxed);
+                let mut cursor = hadris_fs::DirCursor::START;
+                while let Some(entry) = scanning.readdir(scanning.root(), cursor).await.unwrap() {
+                    assert_eq!(
+                        *entry.metadata(),
+                        scanning.stat(entry.node()).await.unwrap()
+                    );
+                    cursor = entry.next_cursor();
+                }
+                assert!(reads.load(Ordering::Relaxed) > indexed_reads * 2);
                 for i in [0, 63, 127] {
                     let original = fs
                         .lookup(root, Name::new(format!("f{i:04}.txt").as_bytes()))

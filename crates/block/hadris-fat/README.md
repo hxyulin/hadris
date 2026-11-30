@@ -119,13 +119,13 @@ long names and short aliases. Switching directories replaces the prefix and
 mutations discard it. Entries beyond the bound remain accessible by scanning.
 The index retains each cached long name (up to 255 UTF-16 units) and its short
 entry; choose its bound separately from the metadata-block budget.
-With directory indexing enabled, consecutive 8.3 creations also retain a
-sorted set of short names and an insertion position for one dense directory.
-This set uses at most `min(capacity, 2048) * 11` bytes of name storage. Long
+Consecutive 8.3 creations retain a sorted set of short names and an insertion
+position for one dense directory. The default bound is 2048 names. With an
+explicit directory cache, it uses at most `min(capacity, 2048) * 11` bytes
+of name storage. Long
 names, non-ASCII short names, deleted slots and capacity overflow use the
 normal planner. Namespace changes and recovery discard the set; file content
-and metadata updates preserve it. The bulk `write` helper enables this
-planning set internally with a 2048-name bound, without enabling read caches.
+and metadata updates preserve it.
 External writers require a remount.
 This works with `alloc` and `no_std` in both sync and async modes. It helps
 backward seeks; sequential readers can keep indexing disabled.
@@ -476,7 +476,9 @@ only the items this crate's own API uses are available here: `FatKind`,
 
 ## Caching
 
-`FatFs` mounts without caches. `FatFs::with_cache` takes a `CacheOptions`.
+`FatFs` mounts with short-name insertion planning enabled.
+`FatFs::with_cache` takes a `CacheOptions` for read caching and insertion
+planning bounds.
 For sequential traversal, `CacheOptions::sequential()` retains only the most
 recently listed entry. A matching lookup reuses its parsed short entry and
 long name; other names or directories follow the normal lookup path. The hint

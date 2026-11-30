@@ -102,10 +102,10 @@ the original device error, and retry after clearing the injected failure works.
 Strict external interoperability with 7-Zip, `mkudffs` and `udfinfo` passes.
 
 The follow-up measurements below cover fragmented allocation, CRC and name
-decoding. Writer allocation/copy reduction remains a separate investigation. An internal ICB cache
-would duplicate some existing cache benefits and add reader state; these results
-do not justify enabling one by default. Read-ahead and whole-directory loading
-remain unimplemented.
+decoding. With `alloc`, the reader now retains the last file ICB until the file
+is closed or another file is read. Report-only planning discards each encoded
+metadata region after validation. Writing still retains the metadata regions
+until they are emitted.
 
 ## Data
 

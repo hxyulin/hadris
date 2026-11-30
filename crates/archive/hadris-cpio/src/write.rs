@@ -23,13 +23,13 @@ const CHUNK: usize = 64 * 1024;
 /// ```rust,no_run
 /// # #[cfg(all(feature = "sync", feature = "std"))]
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use hadris_cpio::{CpioOptions, sync::Writer};
+/// use hadris_cpio::{CpioOptions, FinishError, sync::Writer};
 /// use hadris_fs::{Content, Node, Permissions, SetAttr};
 /// # let out = hadris_io::StdIo::new(Vec::new());
 /// # let content = Content::bytes(b"init".to_vec());
 /// let mut writer = Writer::new(out, &CpioOptions::new());
 /// writer.append("init", &Node::file(content).with_attrs(SetAttr::new().with_permissions(Permissions::new(0o755))))?;
-/// let (out, report) = writer.finish()?;
+/// let (out, report) = writer.finish().map_err(FinishError::into_error)?;
 /// # Ok(())
 /// # }
 /// # #[cfg(not(all(feature = "sync", feature = "std")))]

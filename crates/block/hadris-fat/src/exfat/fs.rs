@@ -1,3 +1,4 @@
+use alloc::collections::BTreeMap;
 use core::fmt;
 
 use hadris_fs::Extent as FileExtent;
@@ -640,9 +641,8 @@ pub struct ExFatFs<D> {
     /// The UTC offset new timestamps record, and old ones without an
     /// offset are read in; `None` for UTC.
     zone: Option<i16>,
-    /// Some pinned node is not at the slot its id names, because it was
-    /// renamed or removed. Until the table empties, `pinned_at` searches it.
-    moved: bool,
+    /// Current offsets of pinned nodes moved from the slot their id names.
+    moved: BTreeMap<u64, NodeId>,
     /// A known `(index, cluster)` of the root directory's chain.
     root_hint: ChainPos,
     /// The low bits of a node id that hold its tag.
@@ -738,7 +738,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             allocations_checked: None,
             clock: options.clock(),
             zone: options.utc_offset(),
-            moved: false,
+            moved: BTreeMap::new(),
             root_hint: ChainPos::NONE,
             tag_bits: tag_bits(heap_end),
             freed_dirs: alloc::vec::Vec::new(),
@@ -1399,7 +1399,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             return Ok(false);
         }
         if let Some(id) = self.pinned_at(offset) {
-            self.nodes.clean(id);
+            self.clean_node(id);
             if let Some(node) = self.nodes.get_mut(id) {
                 node.len = len;
                 node.valid = set.valid_len().min(len);
@@ -1441,7 +1441,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         }
         let stale = self.nodes.get(id).is_some_and(|node| node.first != set.first());
         if stale {
-            self.nodes.clean(id);
+            self.clean_node(id);
             if let Some(node) = self.nodes.get_mut(id) {
                 node.first = set.first();
                 node.contiguous = set.flags() & raw::NO_FAT_CHAIN != 0;
@@ -1481,12 +1481,28 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// callers still pin stays, marked unlinked, so its id answers
     /// `NotFound` until the last `forget`.
     fn mark_unlinked(&mut self, id: NodeId) {
+        if let Some(entry) = self.nodes.get(id).map(|node| node.entry) {
+            self.unindex_moved(entry, id);
+        }
         if let Some(node) = self.nodes.mark_unlinked(id) {
             node.entry = u64::MAX;
             node.first = 0;
             node.len = 0;
             node.valid = 0;
-            self.moved = true;
+        }
+    }
+
+    fn clean_node(&mut self, id: NodeId) {
+        let entry = self.nodes.get(id).map(|node| node.entry);
+        self.nodes.clean(id);
+        if let Some(entry) = entry && self.nodes.get(id).is_none() {
+            self.unindex_moved(entry, id);
+        }
+    }
+
+    fn unindex_moved(&mut self, offset: u64, id: NodeId) {
+        if self.moved.get(&offset) == Some(&id) {
+            self.moved.remove(&offset);
         }
     }
 
@@ -1574,7 +1590,7 @@ impl<D: BlockDevice> ExFatFs<D> {
                 node.valid = valid;
                 node.hint = hint;
             }
-            self.nodes.clean(id);
+            self.clean_node(id);
         }
         Ok(())
     }
@@ -1712,13 +1728,12 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// The pinned node whose File entry is at `offset`. Unless a pinned
     /// node has moved, its id is among the ids of the slot.
     fn pinned_at(&self, offset: u64) -> Option<NodeId> {
-        if !self.moved {
-            let base = self.slot_base(offset);
-            return self
-                .nodes
-                .find_in(node_id(base), node_id(base | self.tag_mask()), |_, node| node.entry == offset);
+        if let Some(&id) = self.moved.get(&offset) {
+            return Some(id);
         }
-        self.nodes.find(|_, node| node.entry == offset)
+        let base = self.slot_base(offset);
+        self.nodes
+            .find_in(node_id(base), node_id(base | self.tag_mask()), |_, node| node.entry == offset)
     }
 
     /// The first id for a set with `tag` at `offset` that no node in the
@@ -2459,7 +2474,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         }
         self.write_set(&new, count, SetWrite::Update).await?;
         if let Some(id) = id {
-            self.nodes.clean(id);
+            self.clean_node(id);
         }
         Ok(())
     }
@@ -2486,7 +2501,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         let offset = self.insert(to, to_entry, plan, &raw[..count], SetWrite::Clear).await?;
         self.repoint(id, set.offset, offset, to_entry);
         if let Some(id) = id {
-            self.nodes.clean(id);
+            self.clean_node(id);
         }
         Ok(())
     }
@@ -2513,9 +2528,12 @@ impl<D: BlockDevice> ExFatFs<D> {
         if let Some(id) = id
             && let Some(state) = self.nodes.get_mut(id)
         {
+            self.moved.remove(&from);
             state.entry = to;
             state.parent = parent;
-            self.moved = true;
+            if id.get() >> self.tag_bits != to / ENTRY_SIZE as u64 {
+                self.moved.insert(to, id);
+            }
         }
     }
 
@@ -2944,9 +2962,10 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// `close`, `fsync` or `sync`; a removed node leaves the table with its
     /// last pin.
     pub fn forget(&mut self, node: NodeId, count: u64) {
+        let entry = self.nodes.get(node).map(|node| node.entry);
         self.nodes.forget(node, count);
-        if self.nodes.is_empty() {
-            self.moved = false;
+        if let Some(entry) = entry && self.nodes.get(node).is_none() {
+            self.unindex_moved(entry, node);
         }
     }
 
@@ -3189,7 +3208,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         raw::seal(&mut set.raw[..set.count]);
         self.write_set(&set, 2, SetWrite::Update).await?;
         if let Some(id) = id {
-            self.nodes.clean(id);
+            self.clean_node(id);
         }
         Ok(())
     }
@@ -3495,7 +3514,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         while let Some(id) = self.nodes.first_dirty() {
             match self.flush_node(id).await {
                 Err(err) if err.kind() == ErrorKind::Corrupt => {
-                    self.nodes.clean(id);
+                    self.clean_node(id);
                     corrupt = Some(err);
                 }
                 other => other?,
