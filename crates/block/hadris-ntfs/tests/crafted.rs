@@ -362,19 +362,23 @@ fn keyed_lookup_descends_only_the_relevant_index_blocks() {
     assert_eq!(fs.lookup(dir, name("m.txt")).unwrap().get(), reference(21));
     assert_eq!(fs.lookup(dir, name("M.Txt")).unwrap().get(), reference(21));
 
-    image[INDX_LCN * SECTOR + REC] ^= 1;
-    let mut tied = image.clone();
     let mut left = index_entry(19, "M.Txt", false, raw::FILE_NAME_POSIX);
     left.extend(last_entry());
-    tied[INDX_LCN * SECTOR..INDX_LCN * SECTOR + REC].copy_from_slice(&indx(&left));
-    let mut fs = open(tied);
-    let dir = fs.lookup(fs.root(), name("SUBDIR")).unwrap();
-    assert_eq!(fs.lookup(dir, name("M.Txt")).unwrap().get(), reference(19));
-    assert_eq!(
-        fs.lookup(dir, name("m.txt")).unwrap_err().kind(),
-        ErrorKind::Corrupt
-    );
+    let right_at = INDX_LCN * SECTOR + REC;
+    for damaged_offset in [0, 0x18, 0x48] {
+        let mut tied = image.clone();
+        tied[right_at + damaged_offset] = 0;
+        tied[INDX_LCN * SECTOR..right_at].copy_from_slice(&indx(&left));
+        let mut fs = open(tied);
+        let dir = fs.lookup(fs.root(), name("SUBDIR")).unwrap();
+        assert_eq!(fs.lookup(dir, name("M.Txt")).unwrap().get(), reference(19));
+        assert_eq!(
+            fs.lookup(dir, name("m.txt")).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
+    }
 
+    image[right_at] ^= 1;
     let mut fs = open(image);
     let dir = fs.lookup(fs.root(), name("SUBDIR")).unwrap();
     assert_eq!(
@@ -933,15 +937,95 @@ fn lznt1_units_can_span_attribute_list_extents() {
         18,
         &file_record(FILE, &[list, with_id(named(5, "BIN.DAT", false), 2), first]),
     );
-    put(&mut image, 22, &file_record(FILE, &[second]));
+    put(
+        &mut image,
+        22,
+        &file_record(FILE, std::slice::from_ref(&second)),
+    );
     let packed = [
         0x03, 0xB0, 0x02, b'A', 0xFC, 0x0F, 0x03, 0xB0, 0x02, b'B', 0xFC, 0x0F,
     ];
     image[130 * SECTOR..130 * SECTOR + packed.len()].copy_from_slice(&packed);
-    let mut fs = open(image);
+    let mut fs = open(image.clone());
     let bytes = fs.read_to_vec("/BIN.DAT").unwrap();
     assert_eq!(&bytes[..4096], &[b'A'; 4096]);
     assert_eq!(&bytes[4096..], &[b'B'; 4096]);
+
+    let mut wrong_flags = second.clone();
+    wrong_flags[0x0C] = 3;
+    for (attr, detail) in [
+        (wrong_flags, Detail::Compressed),
+        (starting_at(second, 2), Detail::AttributeList),
+    ] {
+        put(&mut image, 22, &file_record(FILE, &[attr]));
+        let mut fs = open(image.clone());
+        let error = fs.read_to_vec("/BIN.DAT").unwrap_err();
+        assert_eq!(Detail::of(&error), Some(detail));
+    }
+}
+
+#[test]
+fn lznt1_accepts_single_byte_end_padding_and_rejects_truncated_chunks() {
+    let mut image = base_image();
+    let lcn = 130;
+    let data_at = lcn * SECTOR;
+    let size = 8192;
+    let attr = compressed_attribute(
+        non_resident(
+            raw::ATTR_DATA,
+            &[],
+            15,
+            size,
+            size,
+            &[0x21, 1, lcn as u8, 0, 0x01, 15, 0],
+        ),
+        size,
+    );
+    put(
+        &mut image,
+        18,
+        &file_record(FILE, &[named(5, "BIN.DAT", false), attr]),
+    );
+    image[data_at..data_at + 2].copy_from_slice(&0xB1FCu16.to_le_bytes());
+    image[data_at + 3] = b'A';
+    image[data_at + SECTOR - 1] = 0xFF;
+    let mut fs = open(image.clone());
+    let bytes = fs.read_to_vec("/BIN.DAT").unwrap();
+    assert_eq!(bytes[0], b'A');
+    assert!(bytes[1..].iter().all(|&byte| byte == 0));
+
+    image[data_at..data_at + 2].copy_from_slice(&0xB1FEu16.to_le_bytes());
+    let mut fs = open(image);
+    assert_eq!(
+        Detail::of(&fs.read_to_vec("/BIN.DAT").unwrap_err()),
+        Some(Detail::CompressionData)
+    );
+}
+
+#[test]
+fn unknown_compression_formats_are_rejected_with_and_without_an_open_cache() {
+    for format in [2, 3] {
+        let mut image = base_image();
+        let mut attr = non_resident(raw::ATTR_DATA, &[], 0, 3, 3, &[0x11, 1, BIN_LCN as u8, 0]);
+        attr[0x0C] = format;
+        put(
+            &mut image,
+            18,
+            &file_record(FILE, &[named(5, "BIN.DAT", false), attr]),
+        );
+        let mut fs = open(image);
+        let file = fs.lookup(fs.root(), name("BIN.DAT")).unwrap();
+        let mut data = [0; 3];
+        assert_eq!(
+            Detail::of(&fs.read(file, 0, &mut data).unwrap_err()),
+            Some(Detail::Compressed)
+        );
+        fs.open(file, hadris_fs::OpenMode::Read).unwrap();
+        assert_eq!(
+            Detail::of(&fs.read(file, 0, &mut data).unwrap_err()),
+            Some(Detail::Compressed)
+        );
+    }
 }
 
 #[test]
@@ -981,6 +1065,14 @@ fn wof_and_dedup_reparse_points_are_unsupported() {
 }
 
 fn reparse_link(tag: u32, relative: bool, target: &str) -> Vec<u8> {
+    resident(
+        raw::ATTR_REPARSE_POINT,
+        &[],
+        &reparse_value(tag, relative, target),
+    )
+}
+
+fn reparse_value(tag: u32, relative: bool, target: &str) -> Vec<u8> {
     let target = utf16(target);
     let mut value = vec![
         0;
@@ -998,7 +1090,56 @@ fn reparse_link(tag: u32, relative: bool, target: &str) -> Vec<u8> {
         value[16] = 1;
     }
     value.extend(target);
-    resident(raw::ATTR_REPARSE_POINT, &[], &value)
+    value
+}
+
+#[test]
+fn oversized_windows_links_can_be_skipped_during_export() {
+    let mut image = base_image();
+    put(
+        &mut image,
+        18,
+        &file_record(
+            FILE,
+            &[
+                named(5, "BIN.DAT", false),
+                reparse_link(raw::IO_REPARSE_TAG_SYMLINK, false, r"D:\docs"),
+            ],
+        ),
+    );
+    let target = format!(r"\??\D:\{}", "a".repeat(4200));
+    let reparse = reparse_value(raw::IO_REPARSE_TAG_MOUNT_POINT, false, &target);
+    let lcn = 130;
+    let at = lcn * SECTOR;
+    image[at..at + reparse.len()].copy_from_slice(&reparse);
+    let clusters = reparse.len().div_ceil(SECTOR);
+    let attr = non_resident(
+        raw::ATTR_REPARSE_POINT,
+        &[],
+        (clusters - 1) as u64,
+        reparse.len() as u64,
+        reparse.len() as u64,
+        &[0x21, clusters as u8, lcn as u8, 0, 0],
+    );
+    put(
+        &mut image,
+        17,
+        &file_record(DIR, &[named(5, "SUBDIR", true), attr]),
+    );
+    let mut fs = open(image);
+    let file = fs.lookup(fs.root(), name("BIN.DAT")).unwrap();
+    let junction = fs.lookup(fs.root(), name("SUBDIR")).unwrap();
+    assert_eq!(
+        fs.readlink(file, &mut []).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(fs.stat(junction).unwrap().len(), target.len() as u64);
+    let vol = hadris_fs::sync::Volume::new(fs);
+    let options = hadris_fs::ReadTreeOptions::new().with_skip_unsupported_symlinks(true);
+    let tree = hadris_fs::sync::read_tree_with_options(&vol, "/", options).unwrap();
+    assert!(tree.get("BIN.DAT").is_none());
+    assert!(tree.get("SUBDIR").is_none());
+    assert!(tree.get("HELLO.TXT").is_some());
 }
 
 #[test]

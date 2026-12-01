@@ -74,7 +74,7 @@ io_transform! {
 pub async fn write<D: BlockDevice>(mut out: D, tree: &Tree, opts: &UdfOptions) -> Result<Report, PathError> {
     check_block_size(&out)?;
     let contents = plan::measure(tree, false, true)?;
-    let plan = plan::lay_out(tree, opts, &contents, true, None)?;
+    let plan = plan::lay_out(tree, opts, &contents, true, None, plan::Layout::Write)?;
     check_output(&out, plan.total_blocks)?;
     check_contents(tree, &plan)?;
     emit(&mut out, tree, &plan).await?;

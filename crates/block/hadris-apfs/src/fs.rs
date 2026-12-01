@@ -3,7 +3,7 @@ use super::{Container, FileSystem};
 use crate::types::filesystem::{self, DirectoryEntryRecord, FileExtentRecord, XattrRecord};
 use crate::types::{ContainerSuperblock, InodeRecord, VolumeSuperblock};
 use crate::{Detail, VolumeSelector};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use hadris_fs::{
     Capabilities, CaseRule, Charset, DateTime, DirCursor, DirEntry, Error, ErrorKind, Field,
@@ -273,8 +273,9 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::NotFound`] for a missing volume or snapshot,
-    /// [`ErrorKind::InvalidInput`] for ambiguous volume selection, or an
-    /// error for unsupported features, damaged metadata, or device failures.
+    /// [`ErrorKind::InvalidInput`] for ambiguous volume selection, or
+    /// [`ErrorKind::Unsupported`] for dataless or encrypted snapshots.
+    /// Damaged metadata and device failures also return errors.
     /// All failures retain the device in [`MountError`].
     pub async fn mount_snapshot(
         device: D, options: MountOptions, selector: Option<VolumeSelector<'_>>, snapshot: crate::SnapshotSelector<'_>,
@@ -842,13 +843,17 @@ impl<D: BlockDevice> ApfsFs<D> {
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid node, malformed attribute records,
-    /// or a device failure. Previously visited attributes remain reported.
+    /// Returns an error for an invalid node, malformed or duplicate attribute
+    /// records, or a device failure. Previously visited attributes remain reported.
     pub async fn xattrs(&mut self, node: NodeId, mut visit: impl FnMut(&str, u64)) -> FsResult<(), D::Error> {
         self.inode(node).await?;
         let entries = self.container.filesystem_records(&self.volume, node.get(), filesystem::FS_TYPE_XATTR).await?;
+        let mut names = BTreeSet::new();
         for entry in &entries {
             let attr = XattrRecord::parse(&entry.key, &entry.value)?;
+            if !names.insert(attr.name) {
+                return Err(crate::ApfsError::InvalidValue("duplicate extended attribute").into());
+            }
             visit(attr.name, attr.len());
         }
         Ok(())
@@ -859,8 +864,9 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::NotFound`] if the node has no attribute with
-    /// this exact name. Invalid nodes, malformed values, and device
-    /// failures also return errors.
+    /// this exact name. Unreadable keys and values belonging to other names
+    /// are skipped. A malformed value or duplicate record for the requested
+    /// name, an invalid node, or a device failure returns an error.
     pub async fn read_xattr(&mut self, node: NodeId, name: &str, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
         self.inode(node).await?;
         let entry = self.container.xattr_entry(&self.volume, node.get(), name).await?.ok_or(ErrorKind::NotFound)?;

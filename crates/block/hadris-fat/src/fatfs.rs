@@ -677,7 +677,7 @@ impl<D: BlockDevice> FatFs<D> {
             chain_cache: ChainCache::new(0),
             directory_index: None,
             append_index: None,
-            append_limit: 0,
+            append_limit: AppendIndex::LIMIT,
             directory_hint: false,
             listed_entry: None,
         })
@@ -699,12 +699,6 @@ impl<D: BlockDevice> FatFs<D> {
         self.dev.blocks = Blocks::new(options.blocks);
         self.directory_index = (options.directory_entries != 0)
             .then(|| alloc::boxed::Box::new(DirectoryIndex::new(options.directory_entries)));
-        self
-    }
-
-    #[cfg(feature = "write")]
-    pub(crate) fn with_append_planning(mut self) -> Self {
-        self.append_limit = AppendIndex::LIMIT;
         self
     }
 

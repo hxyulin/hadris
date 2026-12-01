@@ -33,6 +33,7 @@ pub struct MemFs {
     closes: u32,
     writable: bool,
     fail_next: Option<MemError>,
+    fail_readlink: Option<MemError>,
     stall_next: bool,
     stall_in: Option<u32>,
     fail_truncate: bool,
@@ -69,6 +70,7 @@ impl MemFs {
             closes: 0,
             writable: true,
             fail_next: None,
+            fail_readlink: None,
             stall_next: false,
             stall_in: None,
             fail_truncate: false,
@@ -202,6 +204,10 @@ impl MemFs {
     /// Makes the next device access fail with `err`.
     pub fn fail_next(&mut self, err: MemError) {
         self.fail_next = Some(err);
+    }
+
+    pub fn fail_readlink(&mut self, err: MemError) {
+        self.fail_readlink = Some(err);
     }
 
     fn device(&mut self) -> FsResult<(), MemError> {
@@ -450,6 +456,9 @@ impl FileSystem for MemFs {
 
     async fn readlink<'b>(&mut self, node: NodeId, buf: &'b mut [u8]) -> FsResult<&'b [u8], MemError> {
         self.tick().await;
+        if let Some(err) = self.fail_readlink.take() {
+            return Err(hadris_fs::Error::device(err, "readlink failed"));
+        }
         let Kind::Link(target) = &self.node(node)?.kind else {
             return Err(ErrorKind::InvalidInput.into());
         };

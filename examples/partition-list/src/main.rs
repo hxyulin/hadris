@@ -7,13 +7,14 @@ use anyhow::{Context, Result, bail};
 use hadris::io::StdIo;
 use hadris::part::PartitionKind;
 use hadris::storage::sync::StreamDevice;
-use hadris::storage::{BlockSize, ReadOnly};
+use hadris::storage::{BlockSize, ReadOnly, StreamDeviceError};
 
 fn main() -> Result<()> {
     let (image_path, block_size) = arguments()?;
     let image = File::open(&image_path)
         .with_context(|| format!("failed to open {}", image_path.display()))?;
     let mut device = StreamDevice::new(ReadOnly::new(StdIo::new(image)), block_size)
+        .map_err(StreamDeviceError::into_error)
         .with_context(|| format!("failed to size {}", image_path.display()))?;
     let disk = hadris::part::sync::read(&mut device)
         .with_context(|| format!("failed to read partitions from {}", image_path.display()))?;

@@ -12,6 +12,8 @@ use hadris_io::Error;
 ///
 /// Converting into [`Error`] or, with `std`, `std::io::Error` drops the
 /// stream and preserves the failure's context and device error.
+/// When discarding the stream and reporting the full error chain, use
+/// `.map_err(StreamDeviceError::into_error)` to show the seek context once.
 pub struct StreamDeviceError<T, E> {
     error: Error<E>,
     stream: T,

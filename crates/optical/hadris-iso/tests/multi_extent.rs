@@ -236,7 +236,14 @@ macro_rules! chain_use_cases {
                 assert_eq!(&buf[..3], b"abc");
                 assert_eq!(iso.read(node, 3, &mut buf).await.unwrap(), 5);
                 assert_eq!(&buf[..5], b"defgh");
+                assert_eq!(iso.read(node, 6, &mut buf).await.unwrap(), 2);
+                assert_eq!(&buf[..2], b"gh");
                 assert_eq!(iso.read(node, 8, &mut buf).await.unwrap(), 0);
+                assert_eq!(iso.read(node, 1, &mut buf).await.unwrap(), 2);
+                assert_eq!(&buf[..2], b"bc");
+                iso.close(node).await.unwrap();
+                assert_eq!(iso.read(node, 4, &mut buf).await.unwrap(), 4);
+                assert_eq!(&buf[..4], b"efgh");
 
                 let mut extents = [Extent::new(0, 0); 3];
                 assert_eq!(iso.extents(node, 0, &mut extents).await.unwrap(), 2);

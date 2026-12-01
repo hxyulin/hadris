@@ -213,7 +213,7 @@ async fn read_tree_of<F: Lazy>(vol: &Volume<F>, path: &[u8], options: ReadTreeOp
                     return Err(PathError::from(err).with_path(path));
                 }
             };
-            let node = node_of(&mut *fs, vol, top, &meta).await.map_err(|err| err.with_path(path))?;
+            let node = node_of(&mut *fs, vol, top, &meta, false).await.map_err(|err| err.with_path(path))?;
             tree.insert(&name, node)?;
             return Ok(tree);
         }
@@ -321,7 +321,7 @@ async fn walk<F: Lazy>(
             }
             seen.push((child.node(), path.clone()));
         }
-        let node = match node_of(fs, vol, child, &meta).await {
+        let node = match node_of(fs, vol, child, &meta, options.skip_unsupported_symlinks).await {
             Ok(node) => node,
             Err(err) if options.skip_unsupported_symlinks
                 && meta.file_type() == FileType::Symlink && err.kind() == ErrorKind::Unsupported => continue,
@@ -340,6 +340,7 @@ async fn node_of<F: Lazy>(
     vol: &Volume<F>,
     node: Held<'_>,
     meta: &Metadata,
+    skip_unsupported_symlinks: bool,
 ) -> Result<Node, PathError> {
     let attrs = attrs_of(meta);
     let made = match meta.file_type() {
@@ -352,6 +353,12 @@ async fn node_of<F: Lazy>(
                 Ok(target) => Ok(Node::symlink(target)),
                 Err(err) => Err(PathError::from(err)),
             },
+            Err(kind) if skip_unsupported_symlinks => {
+                match fs.readlink(node.node(), &mut []).await {
+                    Err(err) if err.kind() != ErrorKind::LimitExceeded => Err(PathError::from(err)),
+                    _ => Err(PathError::from(kind)),
+                }
+            }
             Err(kind) => Err(PathError::from(kind)),
         },
         _ => Ok(special(meta)),

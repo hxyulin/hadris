@@ -390,6 +390,16 @@ pub(crate) struct Icb {
     pub(crate) block: [u8; MAX_BLOCK],
 }
 
+#[cfg(feature = "alloc")]
+impl core::fmt::Debug for Icb {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Icb")
+            .field("at", &self.at)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Icb {
     /// Decodes the entry in `block`, the logical block at `at`.
     pub(crate) fn parse<E>(

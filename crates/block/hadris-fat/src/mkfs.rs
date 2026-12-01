@@ -441,7 +441,7 @@ mod tree {
             max_dir_entries: u64::from(hadris_fat_raw::MAX_DIR_ENTRIES), max_file: u64::from(u32::MAX),
         }, |name| crate::names::NewName::new(name, MountOptions::new().code_page(), hadris_fat_raw::fold_unicode).map(|name| name.slots()))?;
         let (_, volume) = format_prepared(&mut out, &options, prepared).await?;
-        let fs = FatFs::mount(out, MountOptions::new()).await?.with_append_planning();
+        let fs = FatFs::mount(out, MountOptions::new()).await?;
         let root = fs.root();
         sync_only! { let mut fs = fs; let mut report = copy_tree(&tree, &mut fs, root).await?; }
         async_only! {

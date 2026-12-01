@@ -73,6 +73,12 @@ impl Region {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Layout {
+    Report,
+    Write,
+}
+
 pub(crate) struct Plan {
     pub(crate) regions: Vec<Region>,
     pub(crate) total_blocks: u64,
@@ -785,7 +791,7 @@ pub(crate) fn measure(
 )]
 pub fn plan(tree: &Tree, opts: &UdfOptions) -> Result<Report, PathError> {
     let contents = measure(tree, false, false)?;
-    Ok(lay_out(tree, opts, &contents, true, None)?.report)
+    Ok(lay_out(tree, opts, &contents, true, None, Layout::Report)?.report)
 }
 
 /// The identifiers of `opts` with their defaults, checked against their
@@ -830,6 +836,7 @@ pub(crate) fn lay_out(
     contents: &BTreeMap<usize, ContentInfo>,
     measured: bool,
     bridge: Option<u32>,
+    layout: Layout,
 ) -> PlanResult<Plan> {
     if matches!(opts.revision(), UdfRevision::V2_50 | UdfRevision::V2_60) {
         return Err(Detail::PartitionMap.error(ErrorKind::Unsupported));
@@ -892,6 +899,11 @@ pub(crate) fn lay_out(
     let partition_len = anchor - PARTITION_START;
 
     let mut regions = Vec::new();
+    let mut push = |region| {
+        if matches!(layout, Layout::Write) {
+            regions.push(region);
+        }
+    };
     let recognition = u64::from(bridge.unwrap_or(0));
     let nsr = if opts.revision().is_nsr03() {
         raw::vsd::NSR03
@@ -902,30 +914,30 @@ pub(crate) fn lay_out(
     for id in [raw::vsd::BEA01, nsr, raw::vsd::TEA01] {
         vrs.extend_from_slice(bytemuck::bytes_of(&raw::VolumeStructureDescriptor::new(id)));
     }
-    regions.push(Region::Bytes {
+    push(Region::Bytes {
         block: raw::VRS_START + recognition,
         data: vrs,
     });
-    regions.push(Region::Bytes {
+    push(Region::Bytes {
         block: u64::from(raw::ANCHOR_BLOCK),
         data: planner.anchor(raw::ANCHOR_BLOCK),
     });
-    regions.push(Region::Bytes {
+    push(Region::Bytes {
         block: u64::from(MAIN_SEQUENCE),
         data: planner.sequence(MAIN_SEQUENCE, partition_len),
     });
-    regions.push(Region::Bytes {
+    push(Region::Bytes {
         block: u64::from(RESERVE_SEQUENCE),
         data: planner.sequence(RESERVE_SEQUENCE, partition_len),
     });
-    regions.push(Region::Bytes {
+    push(Region::Bytes {
         block: u64::from(INTEGRITY),
         data: planner.integrity(partition_len),
     });
     let root_icb = planner.dirs[0].icb;
     let mut file_set = planner.file_set(root_icb);
     file_set.extend(planner.terminating(1));
-    regions.push(Region::Bytes {
+    push(Region::Bytes {
         block: u64::from(PARTITION_START),
         data: file_set,
     });
@@ -933,11 +945,11 @@ pub(crate) fn lay_out(
     let base = u64::from(PARTITION_START);
     for dir in &planner.dirs {
         let (entry, fids) = planner.directory(dir)?;
-        regions.push(Region::Bytes {
+        push(Region::Bytes {
             block: base + u64::from(dir.icb),
             data: entry,
         });
-        regions.push(Region::Bytes {
+        push(Region::Bytes {
             block: base + u64::from(dir.fid_block),
             data: fids,
         });
@@ -949,7 +961,7 @@ pub(crate) fn lay_out(
             Data::None => 0,
             Data::Written { block, len } => {
                 short_ads(*block, *len, &mut ads)?;
-                regions.push(Region::File {
+                push(Region::File {
                     block: base + u64::from(*block),
                     path: node.path.clone(),
                     len: *len,
@@ -974,7 +986,7 @@ pub(crate) fn lay_out(
             }
             Data::Symlink { block, bytes } => {
                 short_ads(*block, bytes.len() as u64, &mut ads)?;
-                regions.push(Region::Bytes {
+                push(Region::Bytes {
                     block: base + u64::from(*block),
                     data: bytes.clone(),
                 });
@@ -990,12 +1002,12 @@ pub(crate) fn lay_out(
             &ads,
             node.unique,
         )?;
-        regions.push(Region::Bytes {
+        push(Region::Bytes {
             block: base + u64::from(node.icb),
             data: entry,
         });
     }
-    regions.push(Region::Bytes {
+    push(Region::Bytes {
         block: u64::from(anchor),
         data: planner.anchor(anchor),
     });
@@ -1100,7 +1112,15 @@ mod tests {
                 stored: Some(fragments),
             },
         );
-        let plan = lay_out(&tree, &UdfOptions::default(), &contents, false, Some(3)).unwrap();
+        let plan = lay_out(
+            &tree,
+            &UdfOptions::default(),
+            &contents,
+            false,
+            Some(3),
+            Layout::Write,
+        )
+        .unwrap();
 
         let mut seen = BTreeMap::new();
         for region in &plan.regions {
@@ -1136,6 +1156,7 @@ mod tests {
                 &BTreeMap::new(),
                 false,
                 bridge,
+                Layout::Write,
             )
             .unwrap();
             let bytes_at = |block: u32| {
@@ -1167,5 +1188,20 @@ mod tests {
                 "the root follows the terminator"
             );
         }
+    }
+
+    #[test]
+    fn report_layout_matches_the_writer_without_retaining_regions() {
+        let mut tree = Tree::new();
+        tree.insert("nested/a.txt", Node::file(Content::bytes("udf")))
+            .unwrap();
+        let options = UdfOptions::default();
+        let contents = measure(&tree, false, false).unwrap();
+        let report = lay_out(&tree, &options, &contents, true, None, Layout::Report).unwrap();
+        let write = lay_out(&tree, &options, &contents, true, None, Layout::Write).unwrap();
+        assert_eq!(report.report, write.report);
+        assert_eq!(report.allocated_end, write.allocated_end);
+        assert!(report.regions.is_empty());
+        assert!(!write.regions.is_empty());
     }
 }

@@ -24,6 +24,7 @@ const CURSOR_END: u64 = 1 << 56;
 const CURSOR_SHIFT: u32 = 16;
 /// Bytes of a UTF-16 attribute name.
 const NAME_BYTES: usize = 510;
+const COMPRESSION_FORMAT_MASK: u16 = 0x00FF;
 const MAX_KEYED_NODES: usize = 64;
 #[cfg(feature = "alloc")]
 const MAX_CACHED_RUNS: usize = 128;
@@ -138,7 +139,7 @@ struct OpenData {
 impl OpenData {
     fn new(head: Head, record: &[u8]) -> Self {
         let runs = (matches!(head.place, Place::Base)
-            && head.flags & (raw::ATTR_FLAG_COMPRESSED | raw::ATTR_FLAG_ENCRYPTED) == 0)
+            && head.flags & (COMPRESSION_FORMAT_MASK | raw::ATTR_FLAG_ENCRYPTED) == 0)
             .then(|| Self::base_runs(record))
             .flatten();
         Self { head, runs }
@@ -657,7 +658,15 @@ async fn load<'a, D: BlockDevice>(
         Slot::Ordinal(i) => record::Attrs::new(source)?.nth(i).transpose()?.filter(|attr| attr.kind == kind),
         Slot::Id(id) => record::find_id(source, kind, id)?,
     };
-    attr.ok_or(Detail::AttributeList.into())
+    let attr = attr.ok_or(Detail::AttributeList)?;
+    let start_vcn = match attr.body {
+        Body::Resident(_) => 0,
+        Body::NonResident(nr) => nr.start_vcn,
+    };
+    if start_vcn != found.start_vcn {
+        return Err(Detail::AttributeList.into());
+    }
+    Ok(attr)
 }
 
 /// Finds the value of the attribute of `kind` named `name` (UTF-16LE, empty
@@ -735,14 +744,18 @@ async fn stream_read<D: BlockDevice>(
     if head.flags & raw::ATTR_FLAG_ENCRYPTED != 0 {
         return Err(Detail::Encrypted.into());
     }
-    if head.flags & raw::ATTR_FLAG_COMPRESSED != 0 && !matches!(head.place, Place::Resident(..)) {
-        if kind != raw::ATTR_DATA { return Err(Detail::Compressed.into()); }
-        let compressed = read_compressed(dev, info, rec, base, name, head, offset, buf);
-        async_only! {
-            #[cfg(feature = "alloc")]
-            let compressed = alloc::boxed::Box::pin(compressed);
+    match head.flags & COMPRESSION_FORMAT_MASK {
+        0 => {}
+        raw::ATTR_FLAG_COMPRESSED if matches!(head.place, Place::Resident(..)) => {}
+        raw::ATTR_FLAG_COMPRESSED if kind == raw::ATTR_DATA && !matches!(head.place, Place::Resident(..)) => {
+            let compressed = read_compressed(dev, info, rec, base, name, head, offset, buf);
+            async_only! {
+                #[cfg(feature = "alloc")]
+                let compressed = alloc::boxed::Box::pin(compressed);
+            }
+            return compressed.await;
         }
-        return compressed.await;
+        _ => return Err(Detail::Compressed.into()),
     }
     stream_payload(dev, info, rec, base, kind, name, head, offset, buf).await
 }
@@ -786,7 +799,7 @@ async fn stream_payload<D: BlockDevice>(
             let n = (head.size - offset).min(buf.len() as u64) as usize;
             let stored = head.initialized.saturating_sub(offset).min(n as u64) as usize;
             if stored > 0 {
-                let read = read_listed(dev, info, rec, base, kind, name, offset, &mut buf[..stored]);
+                let read = read_listed(dev, info, rec, base, kind, name, head.flags, offset, &mut buf[..stored]);
                 async_only! {
                     #[cfg(feature = "alloc")]
                     let read = alloc::boxed::Box::pin(read);
@@ -872,6 +885,7 @@ async fn compressed_runs<D: BlockDevice>(
             }
             if limit > unit.seen {
                 let attr = load(dev, info, rec, &mut ext, kind, &current).await?;
+                check_extent_flags::<D::Error>(attr.flags, raw::ATTR_FLAG_COMPRESSED)?;
                 let Body::NonResident(nr) = attr.body else { return Err(Detail::AttributeList.into()) };
                 unit.add(&nr, &info.geo, limit)?;
             }
@@ -898,8 +912,7 @@ async fn read_lznt1_unit<D: BlockDevice>(
     let mut window_start = input;
     let mut window_end = input;
     out.fill(0);
-    while logical < end && input < stored_end {
-        if stored_end - input < 2 { return Err(Detail::CompressionData.into()); }
+    while logical < end && stored_end - input >= 2 {
         if input + 2 > window_end {
             let len = (width - input % width).max(2).min(stored_end - input) as usize;
             let read = stream_payload(dev, info, rec, base, kind, name, payload, input, &mut window[..len]).await?;
@@ -951,7 +964,7 @@ async fn stored_range<D: BlockDevice>(
     offset: u64,
     end: u64,
 ) -> Result<Option<(u64, u64)>, Error<D::Error>> {
-    if head.flags & raw::ATTR_FLAG_COMPRESSED != 0 {
+    if head.flags & COMPRESSION_FORMAT_MASK != 0 {
         return Err(Detail::Compressed.into());
     }
     if head.flags & raw::ATTR_FLAG_ENCRYPTED != 0 {
@@ -1022,6 +1035,7 @@ async fn read_listed<D: BlockDevice>(
     base: u64,
     kind: u32,
     name: &[u8],
+    flags: u16,
     offset: u64,
     buf: &mut [u8],
 ) -> Result<(), Error<D::Error>> {
@@ -1055,6 +1069,7 @@ async fn read_listed<D: BlockDevice>(
                     return Err(Detail::DataRun.into());
                 }
                 let attr = load(dev, info, rec, &mut ext, kind, &current).await?;
+                check_extent_flags::<D::Error>(attr.flags, flags)?;
                 let Body::NonResident(nr) = attr.body else {
                     return Err(Detail::AttributeList.into());
                 };
@@ -1070,6 +1085,16 @@ async fn read_listed<D: BlockDevice>(
     }
     if done < end {
         return Err(Detail::DataRun.into());
+    }
+    Ok(())
+}
+
+fn check_extent_flags<E>(flags: u16, expected: u16) -> FsResult<(), E> {
+    if flags & raw::ATTR_FLAG_ENCRYPTED != 0 {
+        return Err(Detail::Encrypted.into());
+    }
+    if (flags ^ expected) & COMPRESSION_FORMAT_MASK != 0 {
+        return Err(Detail::Compressed.into());
     }
     Ok(())
 }
@@ -1446,8 +1471,9 @@ impl<D: BlockDevice> NtfsFs<D> {
     }
 
     async fn link_chars(
-        &mut self, node: NodeId, rec: &[u8], tag: u32, head: &Head, mut visit: impl FnMut(char) -> FsResult<(), D::Error>,
-    ) -> FsResult<bool, D::Error> {
+        &mut self, node: NodeId, rec: &[u8], tag: u32, head: &Head, relative_only: bool,
+        mut visit: impl FnMut(char) -> FsResult<(), D::Error>,
+    ) -> FsResult<(), D::Error> {
         if head.size > record::MAX_REPARSE as u64 || head.size > head.initialized {
             return Err(Detail::ReparseLink.into());
         }
@@ -1456,6 +1482,9 @@ impl<D: BlockDevice> NtfsFs<D> {
         let mut value = [0; 512];
         let n = stream_read(&mut self.dev, &self.info, rec, base, kind, &[], head, 0, &mut value[..20]).await?;
         let link = record::ReparseLink::parse(&value[..n], head.size as usize, tag)?;
+        if relative_only && !link.relative {
+            return Err(ErrorKind::Unsupported.into());
+        }
         let mut at = link.target.start;
         while at < link.target.end {
             let count = (link.target.end - at).min(value.len());
@@ -1471,7 +1500,7 @@ impl<D: BlockDevice> NtfsFs<D> {
             }
             at += n;
         }
-        Ok(link.relative)
+        Ok(())
     }
 
     /// The index root, allocation and bitmap of the directory whose record
@@ -1596,49 +1625,66 @@ impl<D: BlockDevice> NtfsFs<D> {
             } else {
                 (&block[..index.root.block_size], 0x18)
             };
-            let area = record::index_node(buf, header)?;
-            let internal = buf[header + 12] & 1 != 0;
-            let mut pos = area.first;
-            loop {
-                let entry = record::index_entry(buf, area, pos)?;
-                pos = entry.next;
-                if internal != entry.child_vcn.is_some() {
-                    return Err(Detail::Index.into());
-                }
-                let order = if let Some((reference, name)) = entry.entry {
-                    let Info { geo, upcase, .. } = &mut self.info;
-                    let Ok(order) = folded_order(&mut self.dev, geo, upcase, name.name, query).await else {
-                        return Ok(KeyLookup::Scan);
+            let (saved_queued, saved_best) = (queued, best);
+            let parse_error = 'entries: {
+                let area = match record::index_node(buf, header) {
+                    Ok(area) => area,
+                    Err(error) => break 'entries Some(error),
+                };
+                let internal = buf[header + 12] & 1 != 0;
+                let mut pos = area.first;
+                loop {
+                    let entry = match record::index_entry(buf, area, pos) {
+                        Ok(entry) => entry,
+                        Err(error) => break 'entries Some(error),
                     };
-                    if order == Ordering::Equal {
-                        let fold = name.namespace != raw::FILE_NAME_POSIX;
-                        let Ok(found) = name_match(&mut self.dev, geo, upcase, name.name, query, fold).await else {
+                    pos = entry.next;
+                    if internal != entry.child_vcn.is_some() {
+                        break 'entries Some(Detail::Index);
+                    }
+                    let order = if let Some((reference, name)) = entry.entry {
+                        let Info { geo, upcase, .. } = &mut self.info;
+                        let Ok(order) = folded_order(&mut self.dev, geo, upcase, name.name, query).await else {
                             return Ok(KeyLookup::Scan);
                         };
-                        let rank = match found {
-                            Match::Exact if !hidden(reference, &name) => return Ok(KeyLookup::Found(reference)),
-                            Match::Exact => Some(1),
-                            Match::Folded => Some(2 + u8::from(hidden(reference, &name))),
-                            Match::No => None,
-                        };
-                        if let Some(rank) = rank {
-                            if best.is_none_or(|(held, node, _)| (rank, ordinal) < (held, node)) {
-                                best = Some((rank, ordinal, reference));
+                        if order == Ordering::Equal {
+                            let fold = name.namespace != raw::FILE_NAME_POSIX;
+                            let Ok(found) = name_match(&mut self.dev, geo, upcase, name.name, query, fold).await else {
+                                return Ok(KeyLookup::Scan);
+                            };
+                            let rank = match found {
+                                Match::Exact if !hidden(reference, &name) => return Ok(KeyLookup::Found(reference)),
+                                Match::Exact => Some(1),
+                                Match::Folded => Some(2 + u8::from(hidden(reference, &name))),
+                                Match::No => None,
+                            };
+                            if let Some(rank) = rank {
+                                if best.is_none_or(|(held, node, _)| (rank, ordinal) < (held, node)) {
+                                    best = Some((rank, ordinal, reference));
+                                }
                             }
                         }
+                        order
+                    } else {
+                        Ordering::Greater
+                    };
+                    if order != Ordering::Less {
+                        if let Some(vcn) = entry.child_vcn {
+                            let Some(next) = pending.get_mut(queued) else { return Ok(KeyLookup::Scan) };
+                            *next = vcn;
+                            queued += 1;
+                        }
                     }
-                    order
-                } else {
-                    Ordering::Greater
-                };
-                if order != Ordering::Less {
-                    if let Some(vcn) = entry.child_vcn {
-                        let Some(next) = pending.get_mut(queued) else { return Ok(KeyLookup::Scan) };
-                        *next = vcn;
-                        queued += 1;
-                    }
+                    if order == Ordering::Greater { break 'entries None; }
                 }
-                if order == Ordering::Greater { break; }
+            };
+            if let Some(error) = parse_error {
+                if ordinal == 0 {
+                    return Err(error.into());
+                }
+                queued = saved_queued;
+                best = saved_best;
+                failure.get_or_insert_with(|| error.into());
             }
             loop {
                 if queued == 0 {
@@ -2039,7 +2085,7 @@ impl<D: BlockDevice> NtfsFs<D> {
         }
         if let Some((tag, head)) = link {
             let mut len = 0;
-            self.link_chars(node, rec, tag, &head, |c| {
+            self.link_chars(node, rec, tag, &head, false, |c| {
                 len += c.len_utf8();
                 Ok(())
             }).await?;
@@ -2267,20 +2313,22 @@ impl<D: BlockDevice> NtfsFs<D> {
         let rec = &rec[..self.info.geo.mft_record_size];
         let (tag, head) = self.reparse(node, rec).await?.filter(|(tag, _)| is_link_tag(*tag)).ok_or(ErrorKind::InvalidInput)?;
         let mut len = 0;
-        let relative = self.link_chars(node, rec, tag, &head, |c| {
+        self.link_chars(node, rec, tag, &head, normalize, |c| {
             if normalize && ((len == 0 && matches!(c, '\\' | '/')) || (len == 1 && c == ':')) {
                 return Err(ErrorKind::Unsupported.into());
             }
             let c = if normalize && c == '\\' { '/' } else { c };
             let end = len + c.len_utf8();
-            c.encode_utf8(buf.get_mut(len..end).ok_or(ErrorKind::LimitExceeded)?);
+            if let Some(slot) = buf.get_mut(len..end) {
+                c.encode_utf8(slot);
+            } else if !normalize {
+                return Err(ErrorKind::LimitExceeded.into());
+            }
             len = end;
             Ok(())
         }).await?;
-        if normalize && !relative {
-            return Err(ErrorKind::Unsupported.into());
-        }
-        core::str::from_utf8(&buf[..len]).map_err(|_| Detail::ReparseLink.into())
+        let target = buf.get(..len).ok_or(ErrorKind::LimitExceeded)?;
+        core::str::from_utf8(target).map_err(|_| Detail::ReparseLink.into())
     }
 }
 hadris_fs::__forward_filesystem! {

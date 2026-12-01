@@ -307,12 +307,24 @@ fn virtual_partition_maps_read_udf_15_and_20_vats() {
             vat.extend_from_slice(&u32::MAX.to_le_bytes());
         }
         write_special(&mut bytes, free + 2, file, kind, 3, vat.len() as u64, &vat);
-        let mut udf = open(bytes);
-        assert_eq!(
-            udf.info().partitions()[1].kind(),
-            hadris_udf::PartitionKind::Virtual
-        );
-        assert_eq!(udf.read_to_vec("/f.bin").unwrap(), pattern(5000, 7));
+        let integrity = sector(&mut bytes, PARTITION - 1);
+        integrity[28..32].copy_from_slice(&0u32.to_le_bytes());
+        let crc_len = u16::from_le_bytes(integrity[10..12].try_into().unwrap());
+        reseal(&mut bytes, PARTITION - 1, usize::from(crc_len));
+        for (extra_sectors, dirty) in [(0, Some(false)), (1, None)] {
+            let end = (free + 3 + extra_sectors) as usize * 2048;
+            let mut udf = open(bytes[..end].to_vec());
+            assert_eq!(
+                udf.info().partitions()[1].kind(),
+                hadris_udf::PartitionKind::Virtual
+            );
+            assert_eq!(
+                udf.was_dirty(),
+                dirty,
+                "UDF {revision:x} with {extra_sectors} extra sectors"
+            );
+            assert_eq!(udf.read_to_vec("/f.bin").unwrap(), pattern(5000, 7));
+        }
     }
 }
 
@@ -555,6 +567,31 @@ impl hadris_storage::sync::BlockDevice for Counting {
         self.reads += 1;
         self.inner.read_blocks(first, buf)
     }
+}
+
+#[test]
+fn repeated_file_reads_reuse_the_last_icb_until_close() {
+    use hadris_fs::sync::FileSystem;
+
+    let (bytes, _, _, _) = volume();
+    let dev = Counting {
+        inner: hadris_storage::MemDevice::new(bytes, common::SECTOR),
+        reads: 0,
+    };
+    let mut udf = hadris_udf::sync::UdfFs::mount(dev, hadris_fs::MountOptions::new()).unwrap();
+    let node = udf.resolve_path("/f.bin").unwrap();
+    let expected = pattern(5000, 7);
+    let mut out = [0; 4];
+    assert_eq!(udf.read(node, 0, &mut out).unwrap(), out.len());
+    let before = udf.device().reads;
+    assert_eq!(udf.read(node, 2048, &mut out).unwrap(), out.len());
+    assert_eq!(out, expected[2048..2052]);
+    assert_eq!(udf.device().reads - before, 1);
+    udf.close(node).unwrap();
+    let before = udf.device().reads;
+    assert_eq!(udf.read(node, 2048, &mut out).unwrap(), out.len());
+    assert_eq!(out, expected[2048..2052]);
+    assert_eq!(udf.device().reads - before, 2);
 }
 
 #[test]
