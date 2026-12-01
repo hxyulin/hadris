@@ -17,6 +17,8 @@ Each published package owns its version and may be released independently.
 
 - **hadris-apfs:** The default mount limits retained unpinned metadata and keeps
   nodes pinned by lookups or open handles.
+- **hadris-apfs:** `Container::directory_owned_entry_by_key` can look up a
+  directory name using the B-tree's on-disk name or hash ordering.
 - **hadris-fat:** FAT and exFAT reuse slot and name information when appending
   to dense directories, including FAT long names and hashed short aliases.
 - **hadris-fat:** FAT and exFAT remember runs of deleted directory slots to
@@ -41,6 +43,9 @@ Each published package owns its version and may be released independently.
 - **hadris-fs:** `FsStats::known_free_blocks` distinguishes an unknown free
   block count from a known zero. Write-once UDF mounts can take a verified
   free block count from the caller's optical drive.
+- **hadris-cpio, hadris-storage:** `FinishError` and `StreamDeviceError`
+  display the failed operation. The standard source chain reports the
+  original context and cause once. Use `error()` for the underlying message.
 
 ### Fixed
 

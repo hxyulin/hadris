@@ -63,6 +63,43 @@ For write-once media, pass the drive's verified available capacity to
 `Some(0)` when the drive confirms the recording has no writable space.
 Block devices that expose only the recorded image leave capacity unknown.
 
+### Qualifying the Linux optical drive probe
+
+Use a Linux `hadris` build that provides `udf info --recording-space`, a drive
+that supports the media, and `sg3_utils`. Collect results from single-track,
+single-session CD-R and sequential BD-R UDF recordings in both appendable and
+finalized states. Use already prepared media. The commands below read the drive.
+
+```sh
+drive=/dev/sr0
+lsblk -bd -o NAME,TYPE,VENDOR,MODEL,REV,SIZE,LOG-SEC "$drive"
+hadris udf info "$drive" --recording-space
+sg_get_config --readonly --rt=2 --starting=0x21 "$drive"
+sg_get_config --readonly --rt=2 --starting=0x38 "$drive" # BD-R only
+sg_raw --readonly --request=36 "$drive" 51 00 00 00 00 00 00 00 24 00
+sg_raw --readonly --request=36 "$drive" 52 01 00 00 00 01 00 00 24 00
+```
+
+Record the Hadris revision, Linux version, drive and firmware, medium and
+recording state, and command output and errors. The last two commands read
+standard disc information and track 1 information. Compare each outcome with
+the drive response. See [MMC-6, sections 6.21 and 6.26](https://www.13thmonkey.org/documentation/SCSI/mmc6r02g.pdf).
+
+- On a supported appendable recording, check that the valid next writable
+  address aligns with the UDF logical block size. Convert the track's
+  `Free Blocks` (bytes 16–19, big-endian) from 2048-byte MMC blocks to UDF
+  logical blocks, rounding down. Compare that number with `Recording space`.
+- On a supported finalized recording, check that the disc status confirms
+  finalization and the track has no valid next writable address. Expect zero.
+  Record `unknown` if the drive cannot establish support or the recording is
+  outside the prototype's scope.
+- If mounting fails, keep the reported device extent and compare it with the
+  track's last recorded address when valid. Record whether the same volume
+  opens with the Linux UDF driver in read-only mode. Linux UDF can use the
+  last written block during volume discovery. The next writable address and
+  free space describe recording, so use the readable extent to look for the VAT.
+  See [Linux UDF device discovery](https://github.com/torvalds/linux/blob/master/fs/udf/lowlevel.c).
+
 ### Optional block caching
 
 With `hadris-storage`'s `alloc` feature, wrap the device in its shared cache

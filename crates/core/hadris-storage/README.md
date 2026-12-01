@@ -54,6 +54,8 @@ the stream. Use `error()` to inspect the failure, `into_stream()` to recover
 the stream, or `into_parts()` to recover both. Its position may have changed
 before the seek failed. Async cancellation cancels the seek and drops the
 owned stream; it does not return a construction error.
+The wrapper displays the construction context. The seek context and its cause
+are available through `error()` and the standard error chain.
 
 Code that intentionally discards the stream can use
 `.map_err(StreamDeviceError::into_error)?` to propagate `hadris_io::Error<E>`.

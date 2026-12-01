@@ -16,12 +16,10 @@ const DOMAIN: &str = "hadris-cpio";
 /// have emitted part of the trailer. The output is not a retryable writer;
 /// appending another trailer can produce an invalid archive.
 ///
-/// `Display` includes the failure's context and path, if present. The original
-/// [`PathError`] is available through [`error`](Self::error) and
+/// `Display` reports the failed finish. The original [`PathError`] supplies
+/// the operation and path through [`error`](Self::error) and
 /// [`source`](core::error::Error::source). Conversion into [`PathError`] or,
-/// with `std`, `std::io::Error` preserves that context and drops the output.
-/// When discarding the output and reporting the full error chain, use
-/// `.map_err(FinishError::into_error)` to show the path and operation once.
+/// with `std`, `std::io::Error` preserves the original failure and drops the output.
 #[cfg(feature = "write")]
 pub struct FinishError<W> {
     error: PathError,
@@ -72,7 +70,7 @@ impl<W> fmt::Debug for FinishError<W> {
 #[cfg(feature = "write")]
 impl<W> fmt::Display for FinishError<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "finishing the cpio archive failed: {}", self.error)
+        f.write_str("finishing the cpio archive failed")
     }
 }
 

@@ -68,6 +68,22 @@ pub enum DirectoryKeyLayout {
     Plain,
 }
 
+impl DirectoryKeyLayout {
+    pub(crate) fn name(self, key: &[u8]) -> crate::Result<&[u8]> {
+        let (len, start) = match self {
+            Self::Hashed => {
+                let name_len_and_hash = u32::from_le_bytes(crate::types::take(key, 8)?);
+                ((name_len_and_hash & 0x3ff) as usize, 12)
+            }
+            Self::Plain => (u16::from_le_bytes(crate::types::take(key, 8)?) as usize, 10),
+        };
+        let name = key
+            .get(start..start + len)
+            .ok_or(crate::ApfsError::InputTooSmall)?;
+        Ok(name.strip_suffix(&[0]).unwrap_or(name))
+    }
+}
+
 /// Parsed directory entry record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -100,24 +116,12 @@ impl<'a> DirectoryEntryRecord<'a> {
         if header.record_type != FS_TYPE_DIRECTORY_RECORD {
             return Err(crate::ApfsError::InvalidValue("directory record key type"));
         }
-        let (name_len, name_start) = match layout {
-            DirectoryKeyLayout::Hashed => {
-                let name_len_and_hash = u32::from_le_bytes(crate::types::take(key, 8)?);
-                ((name_len_and_hash & 0x3ff) as usize, 12)
-            }
-            DirectoryKeyLayout::Plain => {
-                (u16::from_le_bytes(crate::types::take(key, 8)?) as usize, 10)
-            }
-        };
-        let name_bytes = key
-            .get(name_start..name_start + name_len)
-            .ok_or(crate::ApfsError::InputTooSmall)?;
-        let name_bytes = name_bytes.strip_suffix(&[0]).unwrap_or(name_bytes);
+        let name = layout.name(key)?;
         Ok(Self {
             parent_id: header.id,
             file_id: le_u64(value, 0)?,
             flags: u16::from_le_bytes(crate::types::take(value, 16)?),
-            name: name_bytes,
+            name,
         })
     }
 

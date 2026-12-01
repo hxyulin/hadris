@@ -90,6 +90,9 @@ pub mod read;
 #[cfg(feature = "sync")]
 pub mod sync;
 
+#[cfg(all(test, feature = "std", feature = "sync"))]
+mod snapshot_qualification;
+
 pub use error::{ApfsError, Detail, Result};
 
 /// Selects the volume to mount within an APFS container.

@@ -9,7 +9,7 @@ use crate::types::container::ContainerSuperblock;
 #[cfg(feature = "alloc")]
 use crate::types::container::{CheckpointMapBlock, CheckpointMapping};
 #[cfg(feature = "alloc")]
-use crate::types::filesystem::{self, SYMLINK_XATTR_NAME, XATTR_DATA_EMBEDDED};
+use crate::types::filesystem::{self, DirectoryKeyLayout, NameComparison, SYMLINK_XATTR_NAME, XATTR_DATA_EMBEDDED};
 #[cfg(feature = "alloc")]
 use crate::types::object_map::{
     BTREE_HASHED, BTREE_PHYSICAL, OMAP_VAL_DELETED, OMAP_VAL_ENCRYPTED, OMAP_VAL_NOHEADER, ObjectMapBlock,
@@ -140,6 +140,62 @@ where
 fn fs_key_order(key: &[u8], id: u64, record_type: u8) -> crate::Result<core::cmp::Ordering> {
     let key = FileSystemKey::parse(key)?;
     Ok((key.id, key.record_type).cmp(&(id, record_type)))
+}
+
+#[cfg(feature = "alloc")]
+enum DirectorySearchKey<'a> {
+    Plain(&'a [u8]),
+    Hash(u32),
+}
+
+#[cfg(feature = "alloc")]
+impl DirectorySearchKey<'_> {
+    fn order(&self, key: &[u8], directory_id: u64) -> crate::Result<core::cmp::Ordering> {
+        use core::cmp::Ordering;
+        let prefix = fs_key_order(key, directory_id, filesystem::FS_TYPE_DIRECTORY_RECORD)?;
+        if prefix != Ordering::Equal {
+            return Ok(prefix);
+        }
+        Ok(match self {
+            Self::Plain(name) => DirectoryKeyLayout::Plain.name(key)?.cmp(name),
+            Self::Hash(hash) => (crate::types::le_u32(key, 8)? >> 10).cmp(hash),
+        })
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn ascii_directory_hash(name: &str, case_insensitive: bool) -> u32 {
+    // APFS keeps the low 22 bits of the uncomplemented CRC-32C of the UTF-32LE name without its terminator.
+    let mut crc = u32::MAX;
+    for byte in name.bytes() {
+        let ascii = if case_insensitive { byte.to_ascii_lowercase() } else { byte };
+        for byte in u32::from(ascii).to_le_bytes() {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+            }
+        }
+    }
+    crc & 0x003f_ffff
+}
+
+#[cfg(feature = "alloc")]
+fn matching_directory_entry(
+    entries: impl IntoIterator<Item = OwnedDirectoryEntryRecord>,
+    name: &str,
+    comparison: NameComparison,
+) -> Option<OwnedDirectoryEntryRecord> {
+    let mut equivalent = None;
+    for entry in entries {
+        if entry.name == name {
+            return Some(entry);
+        }
+        if equivalent.is_none() && comparison.matches(&entry.name, name) {
+            equivalent = Some(entry);
+        }
+    }
+    equivalent
 }
 
 /// Orders a file-extent-tree key (`fext_tree_key_t`) by its data stream id.
@@ -1432,6 +1488,53 @@ where
             .await?
             .into_iter()
             .find(|entry| comparison.matches(&entry.name, name)))
+    }
+
+    /// Searches the filesystem tree for a name, giving an exact spelling
+    /// precedence over a case- or normalization-equivalent spelling.
+    ///
+    /// Plain directory keys are searched by name. For hashed keys, an ASCII
+    /// name selects the whole hash bucket before names are compared. Non-ASCII
+    /// names on hashed trees and keyed misses use a directory scan.
+    /// Successful keyed searches parse only candidate directory records. Use
+    /// [`Self::directory_owned_entries`] to inspect the whole directory.
+    ///
+    /// # Errors
+    /// Propagates tree traversal, checksum, encryption, device, and directory
+    /// record parsing errors along the search path. A missing name returns
+    /// `Ok(None)`.
+    #[cfg(feature = "alloc")]
+    pub async fn directory_owned_entry_by_key(
+        &mut self,
+        volume: &VolumeSuperblock,
+        directory_id: u64,
+        name: &str,
+    ) -> FsResult<Option<OwnedDirectoryEntryRecord>, D::Error> {
+        let layout = volume.directory_key_layout();
+        let comparison = volume.name_comparison();
+        let key = match layout {
+            DirectoryKeyLayout::Plain => Some(DirectorySearchKey::Plain(name.as_bytes())),
+            DirectoryKeyLayout::Hashed if name.is_ascii() && name.len() < 1023 => {
+                Some(DirectorySearchKey::Hash(ascii_directory_hash(name, volume.is_case_insensitive())))
+            }
+            DirectoryKeyLayout::Hashed => None,
+        };
+        if let Some(key) = key {
+            let trees = self.take_volume_trees(volume).await?;
+            let entries = self
+                .btree_range(&trees.fs, Some(&trees.map), Some(volume), |raw| key.order(raw, directory_id))
+                .await;
+            self.trees = Some(trees);
+            let records = entries?
+                .into_iter()
+                .map(|entry| OwnedDirectoryEntryRecord::parse(&entry.key, &entry.value, layout))
+                .collect::<crate::Result<alloc::vec::Vec<_>>>()?;
+            if let Some(found) = matching_directory_entry(records, name, comparison) {
+                return Ok(Some(found));
+            }
+        }
+        let entries = self.directory_owned_entries(volume, directory_id).await?;
+        Ok(matching_directory_entry(entries, name, comparison))
     }
 
     /// Resolves a slash-separated path from the volume root directory.
