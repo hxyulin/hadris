@@ -57,6 +57,12 @@ or N-1 for logical blocks of 512 to 4096 bytes, uses the prevailing
 descriptors and falls back to the reserve sequence. `hadris_fs::sync::Volume`
 gives it paths, shared access and `File` handles.
 
+For write-once media, pass the drive's verified available capacity to
+`UdfFs::with_recording_free_blocks` in UDF logical blocks.
+`FsStats::known_free_blocks()` reports `None` when capacity is unavailable and
+`Some(0)` when the drive confirms the recording has no writable space.
+Block devices that expose only the recorded image leave capacity unknown.
+
 ### Optional block caching
 
 With `hadris-storage`'s `alloc` feature, wrap the device in its shared cache
@@ -78,11 +84,12 @@ device, plus cache bookkeeping. Cache slots allocate as they are used.
 Large reads bypass the cache; small reads can cache file data as well as
 metadata. Too few slots can increase I/O through eviction, and LRU maintenance
 can cost CPU on memory devices. UDF performs no writes through the adapter.
-The default `UdfFs::mount(dev, ...)` remains allocation-free. Each reader keeps
-a fixed 4 KiB buffer for one directory sector, reading the larger of a UDF
-logical block and a device block. It reuses file-identifier header, name and
-padding bytes across calls; file contents and file entries bypass this buffer.
-This does not build a name index, so lookup still scans directory records.
+The reader works without an allocator. Each mount keeps a fixed 4 KiB buffer
+for one directory sector, reusing file-identifier header, name and padding
+bytes across calls. Name lookup scans directory records. With `alloc`, the
+reader also retains the file entry and up to four allocation checkpoints
+each for eight recently read files. Closing a file discards its entry and
+checkpoints.
 See the [UDF benchmark](../../../docs/performance.md#udf-benchmark) for measured
 tradeoffs and commands.
 
@@ -113,7 +120,8 @@ modification and access times, permissions and owners. Creation times, DOS
 attributes and special files are reported as warnings. Output is
 reproducible: the writer reads no clock, and `with_time` dates the volume,
 1980-01-01 by default. `plan` returns the report without I/O, to size a
-device first.
+device first. The writers validate the layout before writing and encode one
+metadata region at a time.
 
 With the `bridge` feature, `write_bridge` writes an ISO 9660 image, then a UDF volume over the same
 file data, from one tree and the `IsoOptions` and `UdfOptions` of the two

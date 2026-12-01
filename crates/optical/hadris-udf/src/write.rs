@@ -12,7 +12,7 @@ use super::storage::BlockDevice;
 use crate::bridge;
 use crate::error::{Detail, Error};
 use crate::options::UdfOptions;
-use crate::plan::{self, Plan, Region, SECTOR};
+use crate::plan::{self, Plan, RegionKind, SECTOR};
 
 /// Bytes read from a content per request.
 const CHUNK: usize = 64 * 1024;
@@ -40,12 +40,13 @@ fn check_output<D: BlockDevice>(out: &D, blocks: u64) -> Result<(), PathError> {
 }
 
 /// Checks that this mode can read every file the plan writes.
-fn check_contents(tree: &Tree, plan: &Plan) -> Result<(), PathError> {
+fn check_contents(tree: &Tree, plan: &Plan<'_>) -> Result<(), PathError> {
     for region in &plan.regions {
-        if let Region::File { path, .. } = region
-            && let Some(content) = tree.get(path).and_then(|node| node.content())
-        {
-            ContentReader::check(content).map_err(|err| err.with_path(path))?;
+        if let RegionKind::File(index) = region.kind {
+            let (path, _) = plan.file(index);
+            if let Some(content) = tree.get(path).and_then(|node| node.content()) {
+                ContentReader::check(content).map_err(|err| err.with_path(path))?;
+            }
         }
     }
     Ok(())
@@ -102,7 +103,7 @@ pub async fn write<D: BlockDevice>(mut out: D, tree: &Tree, opts: &UdfOptions) -
 #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all))]
 pub async fn write_bridge<D: BlockDevice>(mut out: D, tree: &Tree, iso: &IsoOptions, udf: &UdfOptions) -> Result<Report, PathError> {
     check_block_size(&out)?;
-    let plan = bridge::plan_both(tree, iso, udf)?;
+    let plan = bridge::plan_both(tree, iso, udf, plan::Layout::Write)?;
     check_output(&out, plan.udf.total_blocks)?;
     let report = plan.report();
     super::iso::write_prepared(&mut out, plan.iso).await?;
@@ -130,28 +131,21 @@ async fn zero<D: BlockDevice>(out: &mut D, from: u64, to: u64, buf: &mut [u8]) -
 /// Writes the regions of `plan` in order, zero-filling the gaps when the
 /// plan asks for it, and flushes.
 #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all))]
-async fn emit<D: BlockDevice>(out: &mut D, tree: &Tree, plan: &Plan) -> Result<(), PathError> {
+async fn emit<D: BlockDevice>(out: &mut D, tree: &Tree, plan: &Plan<'_>) -> Result<(), PathError> {
     let mut next = 0;
     let mut buf = vec![0u8; CHUNK];
     for region in &plan.regions {
         if plan.fill_gaps {
-            zero(out, next, region.block(), &mut buf).await?;
+            zero(out, next, region.block, &mut buf).await?;
         }
-        match region {
-            Region::Bytes { block, data } => {
-                if data.len() % SECTOR == 0 {
-                    write_sectors(out, *block, data).await?;
-                } else {
-                    let mut padded = data.clone();
-                    padded.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);
-                    write_sectors(out, *block, &padded).await?;
-                }
-            }
-            Region::File { block, path, len } => {
-                file(out, tree, *block, path, *len, &mut buf).await?;
-            }
+        if let RegionKind::File(index) = region.kind {
+            let (path, len) = plan.file(index);
+            file(out, tree, region.block, path, len, &mut buf).await?;
+        } else {
+            let data = plan.encode(region)?;
+            write_sectors(out, region.block, &data).await?;
         }
-        next = region.block() + region.blocks();
+        next = region.block + region.blocks;
     }
     if plan.fill_gaps {
         zero(out, next, plan.total_blocks, &mut buf).await?;

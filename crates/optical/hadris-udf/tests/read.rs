@@ -208,6 +208,7 @@ fn metadata_partitions_read_the_mirror_when_descriptors_are_damaged() {
     assert_eq!(udf.info().partitions()[1].kind(), kind);
     let stats = hadris_fs::sync::FileSystem::statfs(&mut udf).unwrap();
     assert_eq!(stats.total_blocks(), end - PARTITION);
+    assert_eq!(stats.known_free_blocks(), Some(7));
     assert_eq!(stats.free_blocks(), 7);
     assert_eq!(udf.read_to_vec("/f.bin").unwrap(), pattern(5000, 7));
     let node = udf.resolve_path("/f.bin").unwrap();
@@ -278,6 +279,31 @@ fn sparable_partitions_choose_the_latest_table_and_split_extents() {
     let mut out = [hadris_fs::Extent::new(0, 0); 3];
     assert_eq!(udf.extents(node, 0, &mut out).unwrap(), 3);
     assert_eq!(out[1].offset(), (free + 3) * 2048);
+}
+
+#[test]
+fn write_once_free_space_comes_from_recording_information() {
+    use hadris_fs::sync::FileSystem;
+
+    let (mut bytes, _, _, _) = volume();
+    let mut ordinary = open(bytes.clone()).with_recording_free_blocks(Some(17));
+    assert_eq!(ordinary.statfs().unwrap().known_free_blocks(), Some(0));
+
+    for pd in [259, 275] {
+        sector(&mut bytes, pd)[184..188].copy_from_slice(&2u32.to_le_bytes());
+        reseal(&mut bytes, pd, 496);
+    }
+    let integrity = sector(&mut bytes, PARTITION - 1);
+    integrity[80..84].copy_from_slice(&99u32.to_le_bytes());
+    let crc_len = u16::from_le_bytes(integrity[10..12].try_into().unwrap());
+    reseal(&mut bytes, PARTITION - 1, usize::from(crc_len));
+
+    let mut udf = open(bytes);
+    assert_eq!(udf.statfs().unwrap().known_free_blocks(), None);
+    udf = udf.with_recording_free_blocks(Some(17));
+    assert_eq!(udf.statfs().unwrap().known_free_blocks(), Some(17));
+    udf = udf.with_recording_free_blocks(Some(0));
+    assert_eq!(udf.statfs().unwrap().known_free_blocks(), Some(0));
 }
 
 #[test]
@@ -570,7 +596,7 @@ impl hadris_storage::sync::BlockDevice for Counting {
 }
 
 #[test]
-fn repeated_file_reads_reuse_the_last_icb_until_close() {
+fn interleaved_file_reads_reuse_their_icbs_until_close() {
     use hadris_fs::sync::FileSystem;
 
     let (bytes, _, _, _) = volume();
@@ -583,6 +609,8 @@ fn repeated_file_reads_reuse_the_last_icb_until_close() {
     let expected = pattern(5000, 7);
     let mut out = [0; 4];
     assert_eq!(udf.read(node, 0, &mut out).unwrap(), out.len());
+    let other = udf.resolve_path("/many/file-000.txt").unwrap();
+    assert_eq!(udf.read(other, 0, &mut out).unwrap(), out.len());
     let before = udf.device().reads;
     assert_eq!(udf.read(node, 2048, &mut out).unwrap(), out.len());
     assert_eq!(out, expected[2048..2052]);
@@ -1138,7 +1166,11 @@ fn resumed_continuations_preserve_backward_and_cross_file_reads() {
         5000,
         &[ad(2048, 0, data), ad(2048, 3, free)].concat(),
     );
-    let mut udf = open(bytes.clone());
+    let dev = Counting {
+        inner: hadris_storage::MemDevice::new(bytes.clone(), common::SECTOR),
+        reads: 0,
+    };
+    let mut udf = hadris_udf::sync::UdfFs::mount(dev, hadris_fs::MountOptions::new()).unwrap();
     let file = udf.resolve_path("/f.bin").unwrap();
     let other = udf.resolve_path("/many/file-000.txt").unwrap();
     let mut out = [0; 300];
@@ -1156,6 +1188,22 @@ fn resumed_continuations_preserve_backward_and_cross_file_reads() {
             &expected[offset as usize..offset as usize + out.len()]
         );
     }
+    assert_eq!(udf.read(file, 4500, &mut out).unwrap(), out.len());
+    assert_eq!(udf.read(other, 0, &mut out).unwrap(), 6);
+    let before = udf.device().reads;
+    assert_eq!(udf.read(file, 2300, &mut out).unwrap(), out.len());
+    assert_eq!(
+        udf.device().reads - before,
+        2,
+        "the first continuation and payload"
+    );
+    let before = udf.device().reads;
+    assert_eq!(udf.read(file, 4500, &mut out).unwrap(), out.len());
+    assert_eq!(
+        udf.device().reads - before,
+        2,
+        "the second continuation and payload"
+    );
     assert_eq!(udf.read(file, 5000, &mut out).unwrap(), 0);
     #[cfg(feature = "async")]
     common::block_on(async {

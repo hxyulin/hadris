@@ -194,7 +194,7 @@ impl Capabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FsStats {
     total_blocks: u64,
-    free_blocks: u64,
+    free_blocks: Option<u64>,
     block_size: u32,
     file_count: Option<u64>,
 }
@@ -204,9 +204,18 @@ impl FsStats {
     pub const fn new(total_blocks: u64, free_blocks: u64, block_size: u32) -> Self {
         Self {
             total_blocks,
-            free_blocks,
+            free_blocks: Some(free_blocks),
             block_size,
             file_count: None,
+        }
+    }
+
+    /// Sets the free block count, or marks it unknown with `None`.
+    #[must_use]
+    pub const fn with_free_blocks(self, free_blocks: Option<u64>) -> Self {
+        Self {
+            free_blocks,
+            ..self
         }
     }
 
@@ -223,14 +232,22 @@ impl FsStats {
         self.total_blocks
     }
 
-    /// Returns the number of free blocks.
+    /// Returns the number of free blocks, or zero when unknown.
     pub const fn free_blocks(&self) -> u64 {
+        match self.free_blocks {
+            Some(blocks) => blocks,
+            None => 0,
+        }
+    }
+
+    /// Returns the number of free blocks when the filesystem knows it.
+    pub const fn known_free_blocks(&self) -> Option<u64> {
         self.free_blocks
     }
 
-    /// Returns the number of used blocks.
+    /// Returns total blocks minus the free block count, or total blocks when unknown.
     pub const fn used_blocks(&self) -> u64 {
-        self.total_blocks.saturating_sub(self.free_blocks)
+        self.total_blocks.saturating_sub(self.free_blocks())
     }
 
     /// Returns the block size in bytes.
@@ -243,9 +260,9 @@ impl FsStats {
         self.total_blocks.saturating_mul(self.block_size as u64)
     }
 
-    /// Returns the free space in bytes, saturating at `u64::MAX`.
+    /// Returns free space in bytes, or zero when unknown. Saturates at `u64::MAX`.
     pub const fn free_bytes(&self) -> u64 {
-        self.free_blocks.saturating_mul(self.block_size as u64)
+        self.free_blocks().saturating_mul(self.block_size as u64)
     }
 
     /// Returns the number of files and directories, if known.
