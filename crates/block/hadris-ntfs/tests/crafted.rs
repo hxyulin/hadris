@@ -1413,3 +1413,87 @@ fn initial_mft_record_must_fit_the_declared_volume() {
         assert_eq!(Detail::of(err.error()), Some(Detail::OutsideVolume));
     });
 }
+
+#[cfg(feature = "alloc")]
+struct CountingDevice {
+    inner: MemDevice<Vec<u8>>,
+    reads: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl hadris_io::ErrorType for CountingDevice {
+    type Error = core::convert::Infallible;
+}
+
+#[cfg(feature = "alloc")]
+impl hadris_storage::sync::BlockDevice for CountingDevice {
+    fn block_size(&self) -> BlockSize {
+        self.inner.block_size()
+    }
+
+    fn block_count(&self) -> u64 {
+        self.inner.block_count()
+    }
+
+    fn read_blocks(
+        &mut self,
+        first: hadris_storage::BlockIndex,
+        buf: &mut [u8],
+    ) -> Result<(), hadris_io::Error<Self::Error>> {
+        self.reads += 1;
+        self.inner.read_blocks(first, buf)
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn listing_reuses_the_directory_index_and_its_allocated_block() {
+    let dev = CountingDevice {
+        inner: device(allocation_image(1024, &[0x03], None)),
+        reads: 0,
+    };
+    let mut fs = NtfsFs::mount(dev, MountOptions::new()).unwrap();
+    let dir = fs.lookup(fs.root(), name("SUBDIR")).unwrap();
+    let first = fs.readdir(dir, DirCursor::START).unwrap().unwrap();
+    let before = fs.device().reads;
+    let second = fs.readdir(dir, first.next_cursor()).unwrap().unwrap();
+    let listing_reads = fs.device().reads - before;
+    assert_eq!(second.name().as_bytes(), b"B.TXT");
+    let before = fs.device().reads;
+    assert_eq!(second.metadata(), &fs.stat(second.node()).unwrap());
+    assert_eq!(listing_reads, fs.device().reads - before);
+    let before = fs.device().reads;
+    let repeated = fs.readdir(dir, first.next_cursor()).unwrap().unwrap();
+    assert_eq!(repeated.metadata(), second.metadata());
+    assert_eq!(fs.device().reads, before);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn interleaved_open_reads_reuse_extension_records_until_close() {
+    let (image, contents) = listed_image(2);
+    let dev = CountingDevice {
+        inner: device(image),
+        reads: 0,
+    };
+    let mut fs = NtfsFs::mount(dev, MountOptions::new()).unwrap();
+    let bin = fs.lookup(fs.root(), name("BIN.DAT")).unwrap();
+    let hello = fs.lookup(fs.root(), name("HELLO.TXT")).unwrap();
+    let mut buf = [0; 32];
+    fs.open(bin, hadris_fs::OpenMode::Read).unwrap();
+    assert_eq!(fs.read(bin, 1010, &mut buf).unwrap(), buf.len());
+    fs.open(hello, hadris_fs::OpenMode::Read).unwrap();
+    assert!(fs.read(hello, 0, &mut buf).unwrap() > 0);
+    let before = fs.device().reads;
+    assert_eq!(fs.read(bin, 1010, &mut buf).unwrap(), buf.len());
+    assert_eq!(buf, contents[1010..1042]);
+    let cached = fs.device().reads - before;
+    assert_eq!(
+        cached, 2,
+        "only the payload from each extent should be read"
+    );
+    fs.close(bin).unwrap();
+    let before = fs.device().reads;
+    assert_eq!(fs.read(bin, 1010, &mut buf).unwrap(), buf.len());
+    assert!(cached < fs.device().reads - before);
+}

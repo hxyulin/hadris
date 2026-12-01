@@ -28,6 +28,10 @@ const COMPRESSION_FORMAT_MASK: u16 = 0x00FF;
 const MAX_KEYED_NODES: usize = 64;
 #[cfg(feature = "alloc")]
 const MAX_CACHED_RUNS: usize = 128;
+#[cfg(feature = "alloc")]
+const CACHED_FILES: usize = 8;
+#[cfg(feature = "alloc")]
+const CACHED_DIRECTORIES: usize = 4;
 
 /// A node id the caller gave that names nothing valid is an invalid handle,
 /// unless the device failed or the volume is cut short. An id that names a
@@ -133,6 +137,7 @@ struct OpenRecord {
 struct OpenData {
     head: Head,
     runs: Option<alloc::boxed::Box<[Run]>>,
+    extensions: Option<alloc::boxed::Box<[ExtensionRecord; 2]>>,
 }
 
 #[cfg(feature = "alloc")]
@@ -142,7 +147,11 @@ impl OpenData {
             && head.flags & (COMPRESSION_FORMAT_MASK | raw::ATTR_FLAG_ENCRYPTED) == 0)
             .then(|| Self::base_runs(record))
             .flatten();
-        Self { head, runs }
+        Self {
+            head,
+            runs,
+            extensions: None,
+        }
     }
 
     fn base_runs(record: &[u8]) -> Option<alloc::boxed::Box<[Run]>> {
@@ -243,6 +252,42 @@ struct Index<'a> {
     allocation: Option<Head>,
     bitmap: Option<Head>,
     blocks: u64,
+}
+
+type IndexBlock = (u64, [u8; MAX_RECORD]);
+
+#[derive(Debug, Default)]
+struct ListingState {
+    block: Option<IndexBlock>,
+    metadata: [Option<(NodeId, Metadata)>; 16],
+    next_metadata: usize,
+}
+
+impl ListingState {
+    fn metadata(&self, node: NodeId) -> Option<Metadata> {
+        self.metadata
+            .iter()
+            .flatten()
+            .find_map(|&(id, meta)| (id == node).then_some(meta))
+    }
+
+    fn remember(&mut self, node: NodeId, meta: Metadata) {
+        self.metadata[self.next_metadata] = Some((node, meta));
+        self.next_metadata = (self.next_metadata + 1) % self.metadata.len();
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+struct DirectoryRead {
+    node: NodeId,
+    record: alloc::boxed::Box<[u8]>,
+    root: alloc::boxed::Box<[u8]>,
+    size: usize,
+    allocation: Option<Head>,
+    bitmap: Option<Head>,
+    blocks: u64,
+    state: ListingState,
 }
 
 enum KeyLookup {
@@ -637,6 +682,18 @@ async fn next_attr<D: BlockDevice>(
     }
 }
 
+#[derive(Debug)]
+struct ExtensionRecord {
+    reference: Option<u64>,
+    bytes: [u8; MAX_RECORD],
+}
+
+impl ExtensionRecord {
+    fn new() -> Self {
+        Self { reference: None, bytes: [0; MAX_RECORD] }
+    }
+}
+
 /// The attribute instance `found` names, from `rec` or read into `ext`.
 async fn load<'a, D: BlockDevice>(
     dev: &mut D,
@@ -654,6 +711,10 @@ async fn load<'a, D: BlockDevice>(
             &ext[..info.geo.mft_record_size]
         }
     };
+    attribute_from_record(source, kind, found)
+}
+
+fn attribute_from_record<'a, E>(source: &'a [u8], kind: u32, found: &Found) -> FsResult<Attr<'a>, E> {
     let attr = match found.slot {
         Slot::Ordinal(i) => record::Attrs::new(source)?.nth(i).transpose()?.filter(|attr| attr.kind == kind),
         Slot::Id(id) => record::find_id(source, kind, id)?,
@@ -792,24 +853,30 @@ async fn stream_payload<D: BlockDevice>(
             };
             read_stream(dev, &info.geo, Runs::new(nr.runs), head.size, head.initialized, offset, buf).await
         }
-        Place::Listed => {
-            if offset >= head.size {
-                return Ok(0);
-            }
-            let n = (head.size - offset).min(buf.len() as u64) as usize;
-            let stored = head.initialized.saturating_sub(offset).min(n as u64) as usize;
-            if stored > 0 {
-                let read = read_listed(dev, info, rec, base, kind, name, head.flags, offset, &mut buf[..stored]);
-                async_only! {
-                    #[cfg(feature = "alloc")]
-                    let read = alloc::boxed::Box::pin(read);
-                }
-                read.await?;
-            }
-            buf[stored..n].fill(0);
-            Ok(n)
-        }
+        Place::Listed => read_listed_payload(dev, info, rec, base, kind, name, head, offset, buf, &mut [ExtensionRecord::new()]).await,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_listed_payload<D: BlockDevice>(
+    dev: &mut D, info: &Info, rec: &[u8], base: u64, kind: u32, name: &[u8],
+    head: &Head, offset: u64, buf: &mut [u8], extensions: &mut [ExtensionRecord],
+) -> FsResult<usize, D::Error> {
+    if offset >= head.size {
+        return Ok(0);
+    }
+    let n = (head.size - offset).min(buf.len() as u64) as usize;
+    let stored = head.initialized.saturating_sub(offset).min(n as u64) as usize;
+    if stored > 0 {
+        let read = read_listed(dev, info, rec, base, kind, name, head.flags, offset, &mut buf[..stored], extensions);
+        async_only! {
+            #[cfg(feature = "alloc")]
+            let read = alloc::boxed::Box::pin(read);
+        }
+        read.await?;
+    }
+    buf[stored..n].fill(0);
+    Ok(n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1038,12 +1105,12 @@ async fn read_listed<D: BlockDevice>(
     flags: u16,
     offset: u64,
     buf: &mut [u8],
+    extensions: &mut [ExtensionRecord],
 ) -> Result<(), Error<D::Error>> {
     let cluster = info.geo.cluster_size;
     let end = offset.checked_add(buf.len() as u64).ok_or(Detail::DataRun)?;
     let mut pos = 0;
     let mut found_name = [0u8; NAME_BYTES];
-    let mut ext = [0u8; MAX_RECORD];
     let mut pending: Option<Found> = None;
     let mut done = offset;
     loop {
@@ -1068,7 +1135,22 @@ async fn read_listed<D: BlockDevice>(
                 if start > done {
                     return Err(Detail::DataRun.into());
                 }
-                let attr = load(dev, info, rec, &mut ext, kind, &current).await?;
+                let source = if let Some(reference) = current.record {
+                    let extension = if let Some(index) = extensions.iter().position(|record| record.reference == Some(reference)) {
+                        &extensions[index]
+                    } else {
+                        extensions.rotate_left(1);
+                        let extension = extensions.last_mut().ok_or(Detail::AttributeList)?;
+                        extension.reference = None;
+                        read_reference(dev, info, reference, &mut extension.bytes).await?;
+                        extension.reference = Some(reference);
+                        extension
+                    };
+                    &extension.bytes[..info.geo.mft_record_size]
+                } else {
+                    rec
+                };
+                let attr = attribute_from_record(source, kind, &current)?;
                 check_extent_flags::<D::Error>(attr.flags, flags)?;
                 let Body::NonResident(nr) = attr.body else {
                     return Err(Detail::AttributeList.into());
@@ -1275,7 +1357,9 @@ pub struct NtfsFs<D> {
     dev: D,
     info: Info,
     #[cfg(feature = "alloc")]
-    opened: Option<OpenRecord>,
+    opened: alloc::vec::Vec<OpenRecord>,
+    #[cfg(feature = "alloc")]
+    listings: alloc::collections::VecDeque<alloc::boxed::Box<DirectoryRead>>,
 }
 
 impl<D: BlockDevice> NtfsFs<D> {
@@ -1307,7 +1391,9 @@ impl<D: BlockDevice> NtfsFs<D> {
                     dev,
                     info,
                     #[cfg(feature = "alloc")]
-                    opened: None,
+                    opened: alloc::vec::Vec::new(),
+                    #[cfg(feature = "alloc")]
+                    listings: alloc::collections::VecDeque::new(),
                 };
                 fs.info.hibernated = fs.detect_hibernation().await;
                 Ok(fs)
@@ -1954,17 +2040,58 @@ impl<D: BlockDevice> NtfsFs<D> {
     /// metadata; call [`stat`](Self::stat) to inspect its record.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::ntfs", level = "trace", skip_all, fields(dir = ?dir)))]
     pub async fn readdir(&mut self, dir: NodeId, from: DirCursor) -> FsResult<Option<DirEntry>, D::Error> {
-        let mut rec = [0u8; MAX_RECORD];
-        self.dir_record(dir, &mut rec).await?;
-        let rec = &rec[..self.info.geo.mft_record_size];
+        #[cfg(feature = "alloc")]
+        {
+            let cached = self.listings.iter().position(|listing| listing.node == dir);
+            let mut listing = match cached.and_then(|index| self.listings.remove(index)) {
+                Some(listing) => listing,
+                None => {
+                    let mut rec = [0u8; MAX_RECORD];
+                    self.dir_record(dir, &mut rec).await?;
+                    let record = &rec[..self.info.geo.mft_record_size];
+                    let mut ext = [0u8; MAX_RECORD];
+                    let index = self.dir_index(record, record::reference_record(dir.get()), &mut ext).await?;
+                    alloc::boxed::Box::new(DirectoryRead {
+                        node: dir, record: record.into(), root: index.root.root.into(),
+                        size: index.root.block_size, allocation: index.allocation, bitmap: index.bitmap,
+                        blocks: index.blocks, state: ListingState::default(),
+                    })
+                }
+            };
+            let index = Index {
+                root: DirIndex { root: &listing.root, block_size: listing.size },
+                allocation: listing.allocation, bitmap: listing.bitmap, blocks: listing.blocks,
+            };
+            let result = self.read_listing(dir, from, &listing.record, index, Some(&mut listing.state)).await;
+            if result.as_ref().is_ok_and(Option::is_some) {
+                if self.listings.len() == CACHED_DIRECTORIES {
+                    self.listings.pop_front();
+                }
+                self.listings.push_back(listing);
+            }
+            result
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            let mut rec = [0u8; MAX_RECORD];
+            self.dir_record(dir, &mut rec).await?;
+            let rec = &rec[..self.info.geo.mft_record_size];
+            let mut ext = [0u8; MAX_RECORD];
+            let index = self.dir_index(rec, record::reference_record(dir.get()), &mut ext).await?;
+            self.read_listing(dir, from, rec, index, None).await
+        }
+    }
+
+    async fn read_listing(
+        &mut self,
+        dir: NodeId,
+        from: DirCursor,
+        rec: &[u8],
+        index: Index<'_>,
+        mut state: Option<&mut ListingState>,
+    ) -> FsResult<Option<DirEntry>, D::Error> {
         let base = record::reference_record(dir.get());
-        let mut ext = [0u8; MAX_RECORD];
-        let Index {
-            root: index,
-            allocation,
-            bitmap,
-            blocks,
-        } = self.dir_index(rec, base, &mut ext).await?;
+        let Index { root: index, allocation, bitmap, blocks } = index;
         let mut block = [0u8; MAX_RECORD];
         let mut raw_cursor = from.into_raw();
         let mut name = [0u8; DirEntry::MAX_NAME];
@@ -1980,18 +2107,25 @@ impl<D: BlockDevice> NtfsFs<D> {
             let (buf, header) = if node == 0 {
                 (index.root, 0x10)
             } else {
-                match self.next_block(rec, base, bitmap, blocks, node - 1, &mut block).await? {
-                    None => {
-                        raw_cursor = CURSOR_END;
-                        continue;
+                if let Some((cached, bytes)) = state.as_deref().and_then(|state| state.block.as_ref()) && *cached == node {
+                    block[..index.block_size].copy_from_slice(&bytes[..index.block_size]);
+                } else {
+                    match self.next_block(rec, base, bitmap, blocks, node - 1, &mut block).await? {
+                        None => {
+                            raw_cursor = CURSOR_END;
+                            continue;
+                        }
+                        Some(used) if used != node - 1 => {
+                            raw_cursor = (used + 1) << CURSOR_SHIFT;
+                            continue;
+                        }
+                        Some(_) => {}
                     }
-                    Some(used) if used != node - 1 => {
-                        raw_cursor = (used + 1) << CURSOR_SHIFT;
-                        continue;
+                    self.index_block(rec, base, allocation, index.block_size, node - 1, &mut block).await?;
+                    if let Some(state) = state.as_deref_mut() {
+                        state.block = Some((node, block));
                     }
-                    Some(_) => {}
                 }
-                self.index_block(rec, base, allocation, index.block_size, node - 1, &mut block).await?;
                 (&block[..index.block_size], 0x18)
             };
             let area = fs(record::index_node(buf, header))?;
@@ -2014,10 +2148,19 @@ impl<D: BlockDevice> NtfsFs<D> {
             }
         };
         let node = NodeId::new(reference).ok_or(Detail::Index)?;
-        let (meta, complete) = match self.stat(node).await {
-            Ok(meta) => (meta, true),
-            Err(err) if err.kind() == ErrorKind::Io => return Err(err),
-            Err(_) => (damaged(flags), false),
+        let (meta, complete) = if let Some(meta) = state.as_deref().and_then(|state| state.metadata(node)) {
+            (meta, true)
+        } else {
+            match self.stat(node).await {
+                Ok(meta) => {
+                    if let Some(state) = state {
+                        state.remember(node, meta);
+                    }
+                    (meta, true)
+                }
+                Err(err) if err.kind() == ErrorKind::Io => return Err(err),
+                Err(_) => (damaged(flags), false),
+            }
         };
         let entry = DirEntry::new(Name::new(&name[..len]), node, meta, next).map_err(|_| Detail::FileName)?;
         Ok(Some(if complete { entry.with_complete_metadata() } else { entry }))
@@ -2118,9 +2261,9 @@ impl<D: BlockDevice> NtfsFs<D> {
     pub async fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
         let base = record::reference_record(node.get());
         #[cfg(feature = "alloc")]
-        if let Some(opened) = self.opened.as_mut().filter(|opened| opened.node == node) {
+        if let Some(opened) = self.opened.iter_mut().find(|opened| opened.node == node) {
             let rec = &opened.bytes;
-            let data = match &opened.data {
+            let data = match &mut opened.data {
                 Some(data) => data,
                 None => {
                     let head = stream_head(&mut self.dev, &self.info, rec, base, raw::ATTR_DATA, &[])
@@ -2131,6 +2274,12 @@ impl<D: BlockDevice> NtfsFs<D> {
             };
             if let Some(runs) = &data.runs {
                 return read_stream(&mut self.dev, &self.info.geo, runs.iter().copied().map(Ok), data.head.size, data.head.initialized, offset, buf).await;
+            }
+            if matches!(data.head.place, Place::Listed)
+                && data.head.flags & (COMPRESSION_FORMAT_MASK | raw::ATTR_FLAG_ENCRYPTED) == 0
+            {
+                let extensions = data.extensions.get_or_insert_with(|| alloc::boxed::Box::new(core::array::from_fn(|_| ExtensionRecord::new())));
+                return read_listed_payload(&mut self.dev, &self.info, rec, base, raw::ATTR_DATA, &[], &data.head, offset, buf, extensions.as_mut_slice()).await;
             }
             return stream_read(&mut self.dev, &self.info, rec, base, raw::ATTR_DATA, &[], &data.head, offset, buf).await;
         }
@@ -2261,7 +2410,11 @@ impl<D: BlockDevice> NtfsFs<D> {
         }
         #[cfg(feature = "alloc")]
         if reparse.is_none() {
-            self.opened = Some(OpenRecord { node, bytes: rec.into(), data: None });
+            self.opened.retain(|opened| opened.node != node);
+            if self.opened.len() == CACHED_FILES {
+                self.opened.remove(0);
+            }
+            self.opened.push(OpenRecord { node, bytes: rec.into(), data: None });
         }
         Ok(())
     }
@@ -2275,9 +2428,7 @@ impl<D: BlockDevice> NtfsFs<D> {
     pub async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
         let _ = node;
         #[cfg(feature = "alloc")]
-        if self.opened.as_ref().is_some_and(|opened| opened.node == node) {
-            self.opened = None;
-        }
+        self.opened.retain(|opened| opened.node != node);
         Ok(())
     }
 

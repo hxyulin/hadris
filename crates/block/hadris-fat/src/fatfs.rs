@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::{boxed::Box, collections::BTreeMap};
 use core::fmt;
 
 use super::block_io::{BlockBuf, new_block, read_bytes, write_bytes};
@@ -20,8 +20,8 @@ use hadris_fs::{
 use crate::CacheOptions;
 use crate::cache::{Blocks, ChainCache};
 use crate::names::{
-    CANDIDATES, NewName, Query, apply_attributes, is_exact, permissions, read_only_bit,
-    set_read_only, stamp,
+    CANDIDATES, NewName, Query, apply_attributes, hashed_short_names, is_exact, permissions,
+    read_only_bit, set_read_only, stamp,
 };
 use crate::table::{RESERVED, ROOT, Table, entry_name, node_id};
 use crate::{FatKind, Geometry, RenamePhase, VolumeLabel, push_run};
@@ -274,6 +274,7 @@ struct AppendIndex {
     limit: usize,
     dir: DirStart,
     names: alloc::vec::Vec<[u8; 11]>,
+    long_names: alloc::vec::Vec<alloc::boxed::Box<[u16]>>,
     slot: u32,
     hint: ChainPos,
 }
@@ -281,11 +282,12 @@ struct AppendIndex {
 impl AppendIndex {
     const LIMIT: usize = 2048;
 
-    fn record_scanned_name(append: &mut Option<Self>, name: [u8; 11]) {
+    fn record_name(append: &mut Option<Box<Self>>, name: [u8; 11], long: Option<&[u16]>) {
         let Some(index) = append else {
             return;
         };
         if index.names.len() == index.limit
+            || index.long_names.len() == index.limit
             || name[0] == 0x05
             || !name.is_ascii()
             || name.iter().any(u8::is_ascii_lowercase)
@@ -294,6 +296,9 @@ impl AppendIndex {
             return;
         }
         index.insert(name);
+        if let Some(long) = long {
+            index.long_names.push(long.into());
+        }
     }
 
     fn insert(&mut self, name: [u8; 11]) {
@@ -607,7 +612,7 @@ pub struct FatFs<D> {
     root_hint: ChainPos,
     chain_cache: ChainCache,
     directory_index: Option<alloc::boxed::Box<DirectoryIndex>>,
-    append_index: Option<AppendIndex>,
+    append_index: Option<Box<AppendIndex>>,
     append_limit: usize,
     directory_hint: bool,
     listed_entry: Option<alloc::boxed::Box<ListedEntry>>,
@@ -1122,7 +1127,7 @@ impl<D: BlockDevice> FatFs<D> {
         self.nodes
             .insert(reserved, placeholder, placeholder.dir)
             .map_err(|_| ErrorKind::LimitExceeded)?;
-        let append = self.append_index.take();
+        let mut append = self.append_index.take();
         let (node, _) = match self.create_entry(start, &new, &plan, is_dir, attrs).await {
             Ok(created) => created,
             Err(err) => {
@@ -1130,13 +1135,14 @@ impl<D: BlockDevice> FatFs<D> {
                 return Err(err);
             }
         };
+        if append.is_some() {
+            let units = (!new.short_only()).then(|| text.encode_utf16().collect::<alloc::vec::Vec<_>>());
+            AppendIndex::record_name(&mut append, plan.short, units.as_deref());
+        }
         if let Some(mut append) = append {
-            if append.names.len() < self.append_limit {
-                append.insert(plan.short);
-                append.slot = plan.start + plan.slots;
-                append.hint = plan.hint;
-                self.append_index = Some(append);
-            }
+            append.slot = plan.start + plan.slots;
+            append.hint = plan.hint;
+            self.append_index = Some(append);
         }
         self.nodes.remove(reserved);
         let slot = plan.start + plan.slots - 1;
@@ -1755,26 +1761,50 @@ impl<D: BlockDevice> FatFs<D> {
         new: &NewName<'_>,
         skip: Skip,
     ) -> FsResult<Plan, D::Error> {
-        let eligible = self.append_limit != 0 && check_exists && new.short_only() && skip.entry.is_none() && skip.run.is_none() && !skip.label;
-        if eligible && let Some(index) = &self.append_index && index.dir == dir {
-            if index.names.binary_search(&new.candidates[0]).is_ok() {
-                return Err(ErrorKind::AlreadyExists.into());
-            }
-            let start = index.slot;
-            let mut walk = DirWalk::resume(dir, index.hint);
-            let available = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, start).await?.is_some();
-            if start >= raw::MAX_DIR_ENTRIES || (!available && matches!(dir, DirStart::Fixed { .. })) {
-                return Err(ErrorKind::NoSpace.into());
-            }
-            return Ok(Plan {
-                hint: walk.pos(), start, slots: 1, grow: u32::from(!available),
-                tail: walk.pos().cluster(), short: new.candidates[0], nt_case: new.case_bits.unwrap_or(0),
-            });
-        }
-        self.append_index = None;
-        let mut append = eligible.then(|| AppendIndex { limit: self.append_limit, dir, names: alloc::vec::Vec::new(), slot: 0, hint: ChainPos::NONE });
+        let eligible = self.append_limit != 0 && check_exists && skip.entry.is_none() && skip.run.is_none() && !skip.label;
         let prepared = Query::new(text, raw::fold_unicode);
         let needed = new.slots();
+        if eligible && (new.short_only() || text.chars().nth(short_name::DISPLAY_CHARS).is_some())
+            && let Some(index) = &self.append_index && index.dir == dir
+        {
+            let taken = |candidate: &[u8; 11]| candidate[0] == 0 || index.names.binary_search(candidate).is_ok();
+            if (new.short_only() && taken(&new.candidates[0]))
+                || index.long_names.iter().any(|units| prepared.matches_long(units, raw::fold_unicode))
+            {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            let short = if new.lossless && !taken(&new.candidates[0]) {
+                Some(new.candidates[0])
+            } else {
+                new.candidates[1..].iter().copied()
+                    .chain(hashed_short_names(text, self.code_page, raw::fold_unicode))
+                    .find(|candidate| !taken(candidate))
+            };
+            if let Some(short) = short {
+                let start = index.slot;
+                let last = start.checked_add(needed - 1).filter(|&last| last < raw::MAX_DIR_ENTRIES)
+                    .ok_or(ErrorKind::NoSpace)?;
+                let mut walk = DirWalk::resume(dir, index.hint);
+                let available = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, last).await?.is_some();
+                let (grow, tail) = if available {
+                    (0, 0)
+                } else if matches!(dir, DirStart::Fixed { .. }) {
+                    return Err(ErrorKind::NoSpace.into());
+                } else {
+                    let per_cluster = self.fat.geometry().cluster_size() / ENTRY_SIZE as u32;
+                    (last / per_cluster - walk.pos().index(), walk.pos().cluster())
+                };
+                return Ok(Plan {
+                    hint: walk.pos(), start, slots: needed, grow, tail, short,
+                    nt_case: if new.short_only() { new.case_bits.unwrap_or(0) } else { 0 },
+                });
+            }
+        }
+        self.append_index = None;
+        let mut append = eligible.then(|| Box::new(AppendIndex {
+            limit: self.append_limit, dir, names: alloc::vec::Vec::new(),
+            long_names: alloc::vec::Vec::new(), slot: 0, hint: ChainPos::NONE,
+        }));
         let mut walk = DirWalk::new(dir);
         let mut long = Assembler::new();
         let mut slot = 0;
@@ -1803,18 +1833,15 @@ impl<D: BlockDevice> FatFs<D> {
                         true
                     }
                     Slot::Long(part) => {
-                        append = None;
                         long.push(&part);
                         false
                     }
                     Slot::Short(entry) => {
-                        if !entry.is_label() {
-                            AppendIndex::record_scanned_name(&mut append, entry.name());
-                        }
                         let units = long
                             .finish(entry.lfn_checksum())
                             .filter(|units| !units.is_empty());
                         if !skip.covers(slot, offset) && !entry.is_label() {
+                            AppendIndex::record_name(&mut append, entry.name(), units.filter(|_| entry.is_visible()));
                             if check_exists && entry.is_visible() && prepared.matches(units, &entry, self.code_page, raw::fold_unicode) {
                                 return Err(ErrorKind::AlreadyExists.into());
                             }

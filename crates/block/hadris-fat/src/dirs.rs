@@ -1,14 +1,14 @@
 //! Directory reads `FatFs` and the embedded `Fat` share.
 
 use hadris_fat_raw::io::{BlockBuf, DirStart, DirWalk, Fat};
-use hadris_fat_raw::{ENTRY_SIZE, RootLocation, Slot, short_name};
+use hadris_fat_raw::{ENTRY_SIZE, RootLocation, Slot};
 use hadris_fs::{CodePage, ErrorKind, FsResult};
 
 use super::rawio;
 use super::storage::BlockDevice;
 #[cfg(feature = "alloc")]
 use crate::RenamePhase;
-use crate::names::CANDIDATES;
+use crate::names::hashed_short_names;
 
 io_transform! {
 
@@ -72,11 +72,7 @@ pub(crate) async fn hashed_short<D: BlockDevice>(
     fold: fn(u16) -> u16,
     skip: &impl Fn(u32, u64) -> bool,
 ) -> FsResult<[u8; 11], D::Error> {
-    for suffix in CANDIDATES as u8..=u8::MAX {
-        let Some(mut candidate) = crate::names::short_name(text, suffix, code_page, fold) else {
-            continue;
-        };
-        short_name::to_disk(&mut candidate);
+    for candidate in hashed_short_names(text, code_page, fold) {
         if !short_taken(dev, block, fat, dir, &candidate, skip).await? {
             return Ok(candidate);
         }

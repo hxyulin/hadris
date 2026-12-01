@@ -124,8 +124,10 @@ is set still enables both, as the on-disk rules require.
   only the nodes whose key range can hold the records it wants. The mounted
   driver reads a node's records when an operation first needs them and keeps
   them for the nodes in use, so mounting a large volume no longer reads the
-  whole filesystem tree. `MountOptions::with_node_limit` caps how many nodes
-  are held; an operation that needs one more fails with `LimitExceeded`.
+  whole filesystem tree. By default it retains metadata for up to 512 recently
+  used unpinned nodes, in addition to pinned and open nodes.
+  `MountOptions::with_node_limit` sets a hard limit instead. An operation that
+  needs one more node fails with `LimitExceeded`.
 
 Do not rely on this crate alone for recovery or forensic conclusions from
 damaged, adversarial, compressed or encrypted volumes.

@@ -1071,3 +1071,52 @@ fn unreadable_incompatible_features_refuse_the_mount() {
         read_all_files(&mut mount(image));
     }
 }
+
+#[cfg(feature = "compression")]
+fn offset_fork(chunk: &[u8]) -> Vec<u8> {
+    let mut fork = 8u32.to_le_bytes().to_vec();
+    fork.extend_from_slice(&(8 + chunk.len() as u32).to_le_bytes());
+    fork.extend_from_slice(chunk);
+    fork
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn resource_fork_accepts_a_full_stored_chunk_and_rejects_excess_bytes() {
+    let mut random = 1u32;
+    let plain: Vec<_> = (0..65536)
+        .map(|_| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random as u8
+        })
+        .collect();
+    let mut chunk = vec![0xcc];
+    chunk.extend_from_slice(&plain);
+    let mut fs = mount(compressed_image(10, 65536, &[], &offset_fork(&chunk)));
+    let file = fs.lookup(fs.root(), Name::new("file0.txt")).unwrap();
+    let mut out = vec![0; 65536];
+    assert_eq!(fs.read(file, 0, &mut out).unwrap(), plain.len());
+    assert_eq!(out, plain);
+    chunk.push(0);
+    let mut fs = mount(compressed_image(10, 65536, &[], &offset_fork(&chunk)));
+    let file = fs.lookup(fs.root(), Name::new("file0.txt")).unwrap();
+    assert_eq!(
+        fs.read(file, 0, &mut out).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+}
+
+#[cfg(feature = "lzfse")]
+#[test]
+fn rust_lzfse_encoder_round_trips_a_resource_fork() {
+    let plain = b"compressed resource fork\n".repeat(2700);
+    let mut chunk = Vec::new();
+    lzfse_rust::encode_bytes(&plain[..65536], &mut chunk).unwrap();
+    let mut fs = mount(compressed_image(12, 65536, &[], &offset_fork(&chunk)));
+    let file = fs.lookup(fs.root(), Name::new("file0.txt")).unwrap();
+    let mut out = vec![0; 65536];
+    assert_eq!(fs.read(file, 0, &mut out).unwrap(), out.len());
+    assert_eq!(out, plain[..65536]);
+}

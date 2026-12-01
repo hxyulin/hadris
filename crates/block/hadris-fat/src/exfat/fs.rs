@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::{boxed::Box, collections::BTreeMap};
 use core::fmt;
 
 use hadris_fs::Extent as FileExtent;
@@ -301,8 +301,31 @@ impl Located {
 /// Where a new entry set goes.
 struct Plan {
     start: u32,
+    hint: ChainPos,
     /// Clusters to append to the directory first.
     grow: u32,
+}
+
+struct DirectoryAppend {
+    first: u32,
+    hashes: alloc::vec::Vec<u16>,
+    slot: u32,
+    hint: ChainPos,
+}
+
+impl DirectoryAppend {
+    const LIMIT: usize = 2048;
+
+    fn record(cache: &mut Option<Box<Self>>, hash: Option<u16>) {
+        let Some(index) = cache else { return };
+        if let Some(hash) = hash
+            && index.hashes.len() < Self::LIMIT
+        {
+            index.hashes.push(hash);
+        } else {
+            *cache = None;
+        }
+    }
 }
 
 /// Clusters added to a file's allocation, to undo on failure.
@@ -652,6 +675,7 @@ pub struct ExFatFs<D> {
     freed_dirs: alloc::vec::Vec<Run>,
     /// More directory clusters were freed than `freed_dirs` holds.
     freed_any: bool,
+    append: Option<Box<DirectoryAppend>>,
 }
 
 impl<D> fmt::Debug for ExFatFs<D> {
@@ -743,6 +767,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             tag_bits: tag_bits(heap_end),
             freed_dirs: alloc::vec::Vec::new(),
             freed_any: false,
+            append: None,
         })
     }
 
@@ -1105,9 +1130,16 @@ impl<D: BlockDevice> ExFatFs<D> {
             hint: ChainPos::NONE,
         };
         self.nodes.insert(RESERVED, placeholder, placeholder.dir).map_err(|_| ErrorKind::LimitExceeded)?;
+        let mut append = self.append.take();
         let created = self.create_set(start, dir_entry, &units, hash, &plan, is_dir, attrs).await;
         self.nodes.remove(RESERVED);
         let (node, tag) = created?;
+        DirectoryAppend::record(&mut append, Some(hash));
+        if let Some(mut index) = append {
+            index.slot = plan.start + 2 + units.entries() as u32;
+            index.hint = plan.hint;
+            self.append = Some(index);
+        }
         let id = self.free_id(node.entry, tag).ok_or(ErrorKind::LimitExceeded)?;
         self.nodes.insert(id, node, node.dir).map_err(|_| ErrorKind::LimitExceeded)?;
         Ok(id)
@@ -1640,6 +1672,7 @@ impl<D: BlockDevice> ExFatFs<D> {
 
     /// Marks every entry of `set` unused, the File entry first.
     async fn clear_set(&mut self, set: &Set) -> FsResult<(), D::Error> {
+        self.append = None;
         self.pending_set = Some(SetPending::new(&set.at[..set.count], SetWrite::Clear));
         let mut entries = set.raw;
         self.writable()?;
@@ -2021,12 +2054,17 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// `name`: false only when its stream entry records another name
     /// length or name hash. `hash` is the `NameHash` of `name`.
     async fn may_be_named(&mut self, walk: &mut DirWalk, slot: u32, name: &NameUnits, hash: u16) -> FsResult<bool, D::Error> {
+        Ok(self.stream_name_signature(walk, slot).await?
+            .is_none_or(|(len, stored)| len == name.len() && stored == hash))
+    }
+
+    async fn stream_name_signature(&mut self, walk: &mut DirWalk, slot: u32) -> FsResult<Option<(usize, u16)>, D::Error> {
         let Some(at) = self.slot_offset(walk, slot + 1).await? else {
-            return Ok(true);
+            return Ok(None);
         };
         let mut stream = [0u8; ENTRY_SIZE];
         self.get_bytes(at, &mut stream).await?;
-        Ok(stream[0] != raw::ENTRY_STREAM || (stream[3] as usize == name.len() && le16(&stream, 4) == hash))
+        Ok((stream[0] == raw::ENTRY_STREAM).then(|| (usize::from(stream[3]), le16(&stream, 4))))
     }
 
     /// The first in-use root directory entry of type `kind`, with its
@@ -2138,6 +2176,35 @@ impl<D: BlockDevice> ExFatFs<D> {
         if needed as usize > MAX_SET {
             return Err(ErrorKind::NameTooLong.into());
         }
+        let eligible = check.is_some() && reuse.is_none();
+        if let Some((_, hash)) = check
+            && reuse.is_none()
+            && let Some(index) = &self.append
+            && index.first == dir.alloc.first
+            && !index.hashes.contains(&hash)
+        {
+            let start = index.slot;
+            let hint = index.hint;
+            let end = u64::from(start + needed) * ENTRY_SIZE as u64;
+            let cluster_size = self.vol.geometry().cluster_size();
+            if end.div_ceil(cluster_size) * cluster_size > raw::MAX_DIRECTORY_SIZE {
+                return Err(ErrorKind::NoSpace.into());
+            }
+            let mut walk = DirWalk::resume(walk(dir).dir(), hint);
+            let available = self.slot_offset(&mut walk, start + needed - 1).await?.is_some();
+            if available {
+                return Ok(Plan { start, grow: 0, hint: walk.pos() });
+            }
+            if dir.size == u64::MAX {
+                let known = u64::from(walk.pos().index() + 1);
+                let grow = (end.div_ceil(cluster_size) - known) as u32;
+                return Ok(Plan { start, grow, hint: walk.pos() });
+            }
+        }
+        self.append = None;
+        let mut append = eligible.then(|| Box::new(DirectoryAppend {
+            first: dir.alloc.first, hashes: alloc::vec::Vec::new(), slot: 0, hint: ChainPos::NONE,
+        }));
         let mut walk = walk(dir);
         let mut slot = 0u32;
         let mut end = false;
@@ -2157,18 +2224,23 @@ impl<D: BlockDevice> ExFatFs<D> {
                 end = true;
                 true
             } else if entry[0] == raw::ENTRY_FILE {
-                if let Some((query, hash)) = check
-                    && self.may_be_named(&mut walk, slot, query, hash).await?
-                    && self.read_set(&mut walk, slot, entry, offset, &mut scanned).await?
-                {
-                    if self.named(&scanned, query).await? {
-                        return Err(ErrorKind::AlreadyExists.into());
+                if let Some((query, hash)) = check {
+                    let signature = self.stream_name_signature(&mut walk, slot).await?;
+                    DirectoryAppend::record(&mut append, signature.map(|(_, hash)| hash));
+                    if signature.is_none_or(|(len, stored)| len == query.len() && stored == hash)
+                        && self.read_set(&mut walk, slot, entry, offset, &mut scanned).await?
+                    {
+                        if self.named(&scanned, query).await? {
+                            return Err(ErrorKind::AlreadyExists.into());
+                        }
+                        advance = scanned.count as u32;
                     }
-                    advance = scanned.count as u32;
                 }
                 false
             } else {
-                entry[0] & raw::IN_USE == 0
+                let free = entry[0] & raw::IN_USE == 0;
+                if free { append = None; }
+                free
             };
             if free {
                 if run_len == 0 {
@@ -2186,10 +2258,16 @@ impl<D: BlockDevice> ExFatFs<D> {
                 break;
             }
         }
-        if let Some(start) = found {
-            return Ok(Plan { start, grow: 0 });
+        let start = found.unwrap_or(if run_len == 0 { slot } else { run_start });
+        let hint = walk.pos();
+        if let Some(mut index) = append {
+            index.slot = start;
+            index.hint = hint;
+            self.append = Some(index);
         }
-        let start = if run_len == 0 { slot } else { run_start };
+        if found.is_some() {
+            return Ok(Plan { start, grow: 0, hint });
+        }
         let per_cluster = (self.vol.geometry().cluster_size() / ENTRY_SIZE as u64) as u32;
         let grow = (needed - run_len).div_ceil(per_cluster);
         let size_after = ((start as u64 + needed as u64) * ENTRY_SIZE as u64).div_ceil(self.vol.geometry().cluster_size())
@@ -2197,7 +2275,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         if size_after > raw::MAX_DIRECTORY_SIZE {
             return Err(ErrorKind::NoSpace.into());
         }
-        Ok(Plan { start, grow })
+        Ok(Plan { start, grow, hint })
     }
 
     /// Writes `entries` into the run `plan` found in `dir`, growing it
@@ -2208,7 +2286,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// A pending allocation is owned by the new set from its write on.
     async fn insert(&mut self, dir: DirStart, dir_entry: u64, plan: &Plan, entries: &[RawEntry], kind: SetWrite) -> FsResult<u64, D::Error> {
         let dir = if plan.grow > 0 { self.grow_dir(dir, dir_entry, plan.grow).await? } else { dir };
-        let mut walk = walk(dir);
+        let mut walk = DirWalk::resume(walk(dir).dir(), plan.hint);
         let mut at = [0u64; MAX_SET];
         for (index, slot) in at.iter_mut().enumerate().take(entries.len()) {
             *slot = self
@@ -2238,7 +2316,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// without growth.
     async fn grow_first(&mut self, dir: DirStart, dir_entry: u64, plan: &Plan) -> FsResult<(DirStart, Plan), D::Error> {
         let dir = if plan.grow > 0 { self.grow_dir(dir, dir_entry, plan.grow).await? } else { dir };
-        Ok((dir, Plan { start: plan.start, grow: 0 }))
+        Ok((dir, Plan { start: plan.start, grow: 0, hint: plan.hint }))
     }
 
     /// Appends `count` zeroed clusters to a directory and records its new
@@ -3442,6 +3520,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         mode: RenameMode,
     ) -> FsResult<(), D::Error> {
         self.prepare().await?;
+        self.append = None;
         from.check()?;
         to.check()?;
         let (from_start, _) = self.dir_info(from_dir).await?;
