@@ -3,8 +3,9 @@
 //! large directories, files with holes, compressed files, symlinks, hard
 //! links, and case-insensitive and case-sensitive names.
 
+use std::cell::Cell;
 use std::fs::{self, File};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -97,17 +98,22 @@ fn build(name: &str, fs_type: &str, populate: impl FnOnce(&Path, &Path)) -> Imag
     image
 }
 
-fn open(
-    image: &Image,
-) -> (
-    Container<StreamDevice<hadris_storage::ReadOnly<hadris_io::StdIo<File>>>>,
-    VolumeSuperblock,
-) {
+type ReadDevice<T> = StreamDevice<hadris_storage::ReadOnly<hadris_io::StdIo<T>>>;
+
+fn open(image: &Image) -> (Container<ReadDevice<File>>, VolumeSuperblock) {
     let file = File::open(&image.path).unwrap();
-    let blocks = file.metadata().unwrap().len() / 512;
+    let len = file.metadata().unwrap().len();
+    open_stream(file, len)
+}
+
+fn open_stream<T: Read + Seek>(
+    stream: T,
+    len: u64,
+) -> (Container<ReadDevice<T>>, VolumeSuperblock) {
+    let blocks = len / 512;
     let geometry = BlockGeometry::new(BlockSize::new(512).unwrap(), BlockCount::new(blocks));
     let mut container = Container::open(StreamDevice::with_block_count(
-        hadris_storage::ReadOnly::new(hadris_io::StdIo::new(file)),
+        hadris_storage::ReadOnly::new(hadris_io::StdIo::new(stream)),
         geometry.logical_block_size(),
         geometry.block_count().get(),
     ))
@@ -118,8 +124,26 @@ fn open(
     (container, volumes.remove(0))
 }
 
+struct CountReads<'a> {
+    file: File,
+    reads: &'a Cell<usize>,
+}
+
+impl Read for CountReads<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.set(self.reads.get() + 1);
+        self.file.read(buf)
+    }
+}
+
+impl Seek for CountReads<'_> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
 fn read(
-    container: &mut Container<StreamDevice<hadris_storage::ReadOnly<hadris_io::StdIo<File>>>>,
+    container: &mut Container<ReadDevice<File>>,
     volume: &VolumeSuperblock,
     path: &str,
 ) -> Vec<u8> {
@@ -324,6 +348,120 @@ fn case_sensitive_volume_needs_the_exact_name() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn keyed_lookup_reads_fewer_blocks_than_a_directory_scan() {
+    let image = build("KEYED", "APFS", |root, _| {
+        for index in 0..MANY {
+            fs::File::create(root.join(format!("f{index:04}.txt"))).unwrap();
+        }
+    });
+    let reads = Cell::new(0);
+    let file = File::open(&image.path).unwrap();
+    let len = file.metadata().unwrap().len();
+    let (mut container, volume) = open_stream(
+        CountReads {
+            file,
+            reads: &reads,
+        },
+        len,
+    );
+    let parent = hadris_apfs::types::filesystem::INODE_ROOT_DIRECTORY;
+    let name = "F0749.TXT";
+    container
+        .filesystem_records(
+            &volume,
+            parent,
+            hadris_apfs::types::filesystem::FS_TYPE_INODE,
+        )
+        .unwrap();
+    reads.set(0);
+    let scan = container
+        .directory_owned_entry(&volume, parent, name)
+        .unwrap()
+        .unwrap();
+    let scan_reads = reads.replace(0);
+    let keyed = container
+        .directory_owned_entry_by_key(&volume, parent, name)
+        .unwrap()
+        .unwrap();
+    let keyed_reads = reads.get();
+    assert_eq!(keyed, scan);
+    assert!(
+        keyed_reads * 2 < scan_reads,
+        "keyed lookup read {keyed_reads} blocks, scan read {scan_reads}"
+    );
+}
+
+#[test]
+fn mounted_lookup_checks_names_with_equal_native_apfs_hashes() {
+    use hadris_apfs::types::filesystem::{
+        DirectoryEntryRecord, DirectoryKeyLayout, FS_TYPE_DIRECTORY_RECORD, INODE_ROOT_DIRECTORY,
+    };
+    use hadris_fs::{MountOptions, Name};
+
+    const FIRST: &str = "7b5875500091e64a.txt";
+    const SECOND: &str = "63f49de0685f047f.txt";
+    for (label, format) in [("HASHTIE", "APFS"), ("HASHTIEX", "Case-sensitive APFS")] {
+        let image = build(label, format, |root, _| {
+            fs::write(root.join(FIRST), b"first").unwrap();
+            fs::write(root.join(SECOND), b"second").unwrap();
+            fs::write(root.join("caf\u{e9}.txt"), b"unicode").unwrap();
+        });
+        let (mut container, volume) = open(&image);
+        let layout = volume.directory_key_layout();
+        assert_eq!(layout, DirectoryKeyLayout::Hashed);
+        let records = container
+            .filesystem_records(&volume, INODE_ROOT_DIRECTORY, FS_TYPE_DIRECTORY_RECORD)
+            .unwrap();
+        let hashes: Vec<_> = records
+            .iter()
+            .filter_map(|entry| {
+                let record = DirectoryEntryRecord::parse(&entry.key, &entry.value, layout).ok()?;
+                [FIRST.as_bytes(), SECOND.as_bytes()]
+                    .contains(&record.name)
+                    .then(|| u32::from_le_bytes(entry.key[8..12].try_into().unwrap()) >> 10)
+            })
+            .collect();
+        assert_eq!(hashes, [0x0c103e; 2], "{format}");
+
+        let mut keyed = |name: &str| {
+            container
+                .directory_owned_entry_by_key(&volume, INODE_ROOT_DIRECTORY, name)
+                .unwrap()
+        };
+        let first = keyed(FIRST).unwrap();
+        let second = keyed(SECOND).unwrap();
+        assert_ne!(first.file_id, second.file_id);
+        assert_eq!(first.name, FIRST);
+        assert_eq!(second.name, SECOND);
+        let folded = FIRST.to_ascii_uppercase();
+        assert_eq!(
+            keyed(&folded),
+            volume.is_case_insensitive().then_some(first)
+        );
+        assert!(keyed("cafe\u{301}.txt").is_some());
+        assert!(keyed("missing.txt").is_none());
+
+        let mut driver =
+            hadris_apfs::sync::ApfsFs::mount(container.into_inner(), MountOptions::new()).unwrap();
+        let root = driver.root();
+        let first = driver.lookup(root, Name::new(FIRST)).unwrap();
+        let second = driver.lookup(root, Name::new(SECOND)).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(driver.stat(first).unwrap().len(), 5);
+        assert_eq!(driver.stat(second).unwrap().len(), 6);
+        let folded = FIRST.to_ascii_uppercase();
+        if volume.is_case_insensitive() {
+            assert_eq!(driver.lookup(root, Name::new(&folded)).unwrap(), first);
+        } else {
+            assert_eq!(
+                driver.lookup(root, Name::new(&folded)).unwrap_err().kind(),
+                hadris_io::ErrorKind::NotFound
+            );
+        }
+    }
 }
 
 #[test]

@@ -124,9 +124,12 @@ pub fn assert_cause(failure: &FinishError<Output>, cause: Fault, path: Option<&[
         .unwrap();
     assert!(core::ptr::eq(source, failure.error()));
     let expected = match cause {
-        Fault::Write => "finishing the cpio archive failed: writing the archive failed: TRAILER!!!",
-        Fault::Flush => "finishing the cpio archive failed: flushing the archive failed",
+        Fault::Write => "writing the archive failed: TRAILER!!!",
+        Fault::Flush => "flushing the archive failed",
     };
-    assert_eq!(failure.to_string(), expected);
+    assert_eq!(failure.to_string(), "finishing the cpio archive failed");
+    assert_eq!(source.to_string(), expected);
+    let device = core::error::Error::source(source).unwrap();
+    assert_eq!(device.downcast_ref::<Fault>(), Some(&cause));
     assert!(format!("{failure:?}").contains("FinishError"));
 }

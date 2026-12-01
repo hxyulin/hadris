@@ -54,6 +54,48 @@ fn multi_level_filesystem_tree_resolves_virtual_children() {
 }
 
 #[test]
+fn keyed_lookup_handles_plain_names_and_falls_back_for_unmatched_hashes() {
+    let parent = hadris_apfs::types::filesystem::INODE_ROOT_DIRECTORY;
+    for variant in [Variant::PlainKeys, Variant::Plain] {
+        let image = build_image_variant(variant);
+        let mut container = open(&image);
+        let superblock = container.superblock().clone();
+        let volume = container.volume_superblocks(&superblock).unwrap().remove(0);
+        for index in 0..FILE_COUNT {
+            let name = file_name(index);
+            let entry = container
+                .directory_owned_entry_by_key(&volume, parent, &name)
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.file_id, 16 + index);
+            assert_eq!(entry.name, name);
+        }
+        assert!(
+            container
+                .directory_owned_entry_by_key(&volume, parent, "absent.txt")
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn keyed_lookup_prefers_an_exact_spelling_to_a_folded_match() {
+    let image = invalid_directory_image("duplicate");
+    let mut container = open(&image);
+    let superblock = container.superblock().clone();
+    let volume = container.volume_superblocks(&superblock).unwrap().remove(0);
+    let parent = hadris_apfs::types::filesystem::INODE_ROOT_DIRECTORY;
+    for name in ["file0.txt", "FILE0.TXT"] {
+        let entry = container
+            .directory_owned_entry_by_key(&volume, parent, name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.name, name);
+    }
+}
+
+#[test]
 fn sealed_volume_tree_with_headerless_hashed_nodes_is_readable() {
     check_reads_every_file(&build_image_variant(Variant::Sealed));
 }
