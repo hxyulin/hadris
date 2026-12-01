@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::{boxed::Box, collections::BTreeMap};
 use core::fmt;
 
 use super::block_io::{BlockBuf, new_block, read_bytes, write_bytes};
@@ -282,7 +282,7 @@ struct AppendIndex {
 impl AppendIndex {
     const LIMIT: usize = 2048;
 
-    fn record_name(append: &mut Option<Self>, name: [u8; 11], long: Option<&[u16]>) {
+    fn record_name(append: &mut Option<Box<Self>>, name: [u8; 11], long: Option<&[u16]>) {
         let Some(index) = append else {
             return;
         };
@@ -612,7 +612,7 @@ pub struct FatFs<D> {
     root_hint: ChainPos,
     chain_cache: ChainCache,
     directory_index: Option<alloc::boxed::Box<DirectoryIndex>>,
-    append_index: Option<AppendIndex>,
+    append_index: Option<Box<AppendIndex>>,
     append_limit: usize,
     directory_hint: bool,
     listed_entry: Option<alloc::boxed::Box<ListedEntry>>,
@@ -1801,10 +1801,10 @@ impl<D: BlockDevice> FatFs<D> {
             }
         }
         self.append_index = None;
-        let mut append = eligible.then(|| AppendIndex {
+        let mut append = eligible.then(|| Box::new(AppendIndex {
             limit: self.append_limit, dir, names: alloc::vec::Vec::new(),
             long_names: alloc::vec::Vec::new(), slot: 0, hint: ChainPos::NONE,
-        });
+        }));
         let mut walk = DirWalk::new(dir);
         let mut long = Assembler::new();
         let mut slot = 0;

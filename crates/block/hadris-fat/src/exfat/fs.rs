@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::{boxed::Box, collections::BTreeMap};
 use core::fmt;
 
 use hadris_fs::Extent as FileExtent;
@@ -316,7 +316,7 @@ struct DirectoryAppend {
 impl DirectoryAppend {
     const LIMIT: usize = 2048;
 
-    fn record(cache: &mut Option<Self>, hash: Option<u16>) {
+    fn record(cache: &mut Option<Box<Self>>, hash: Option<u16>) {
         let Some(index) = cache else { return };
         if let Some(hash) = hash
             && index.hashes.len() < Self::LIMIT
@@ -675,7 +675,7 @@ pub struct ExFatFs<D> {
     freed_dirs: alloc::vec::Vec<Run>,
     /// More directory clusters were freed than `freed_dirs` holds.
     freed_any: bool,
-    append: Option<DirectoryAppend>,
+    append: Option<Box<DirectoryAppend>>,
 }
 
 impl<D> fmt::Debug for ExFatFs<D> {
@@ -2202,9 +2202,9 @@ impl<D: BlockDevice> ExFatFs<D> {
             }
         }
         self.append = None;
-        let mut append = eligible.then(|| DirectoryAppend {
+        let mut append = eligible.then(|| Box::new(DirectoryAppend {
             first: dir.alloc.first, hashes: alloc::vec::Vec::new(), slot: 0, hint: ChainPos::NONE,
-        });
+        }));
         let mut walk = walk(dir);
         let mut slot = 0u32;
         let mut end = false;
