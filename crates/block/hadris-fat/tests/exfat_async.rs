@@ -25,6 +25,50 @@ fn a_cancelled_close_can_be_retried_without_closing_a_second_open() {
 }
 
 #[test]
+fn cached_slot_reuse_recovers_when_creation_is_dropped() {
+    use hadris_fs::{Name, SetAttr};
+
+    let mut fs = common::small(4 << 20, 512);
+    let root = fs.root();
+    for text in ["OLD1.TXT", "OLD2.TXT", "KEEP.TXT"] {
+        let id = fs.create(root, Name::new(text), &SetAttr::new()).unwrap();
+        fs.forget(id, 1);
+    }
+    for text in ["OLD1.TXT", "OLD2.TXT"] {
+        fs.unlink(root, Name::new(text)).unwrap();
+    }
+    let image = fs.unmount().unwrap().into_inner();
+    for budget in 0..100 {
+        let dev = cancel::YieldDev(common::device(image.clone(), 512));
+        let mut fs = common::block_on(ExFatFs::mount(dev, MountOptions::new())).unwrap();
+        let root = fs.root();
+        let attrs = SetAttr::new();
+        let warm = common::block_on(fs.create(root, Name::new("WARM.TXT"), &attrs)).unwrap();
+        fs.forget(warm, 1);
+        let name = Name::new("NEW.TXT");
+        let result = cancel::run_for(fs.create(root, name, &attrs), budget);
+        common::block_on(fs.sync()).unwrap();
+
+        let present = common::block_on(fs.lookup(root, name)).is_ok();
+        let retry = common::block_on(fs.create(root, Name::new("new.txt"), &attrs));
+        if present {
+            assert_eq!(retry.unwrap_err().kind(), ErrorKind::AlreadyExists);
+        } else {
+            retry.unwrap();
+        }
+        common::block_on(fs.lookup(root, Name::new("KEEP.TXT"))).unwrap();
+        let mut dev = common::block_on(fs.unmount()).unwrap().0;
+        let (_, findings) = common::check_dev(&mut dev, 4096);
+        assert!(findings.is_empty(), "budget {budget}: {findings:?}");
+        if let Some(result) = result {
+            result.unwrap();
+            return;
+        }
+    }
+    panic!("cached slot reuse never completed");
+}
+
+#[test]
 fn dropped_operations_leave_whole_entry_sets_and_no_lost_clusters() {
     for (size, cluster) in [(8 << 20, 512), (16 << 20, 4096)] {
         let image = common::image(common::small(size, cluster));

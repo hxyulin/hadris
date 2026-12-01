@@ -590,3 +590,174 @@ fn mounted_exfat_reuses_dense_directory_append_plans() {
     fs.create(root, name, &attrs).unwrap();
     fs.unmount().unwrap();
 }
+
+#[test]
+fn mounted_fat_and_exfat_reuse_fragmented_directory_slots() {
+    let counts = Cell::new(IoCounts::default());
+    let mut fat = counted_fat_directory(&counts);
+    let initial = fat.directory_space(fat.root()).unwrap();
+    check_fragmented_directory(&mut fat, &counts);
+    counts.set(IoCounts::default());
+    let space = fat.directory_space(fat.root()).unwrap();
+    assert_eq!(space.deleted_slots(), 7);
+    assert_eq!(space.largest_deleted_run(), 7);
+    assert_eq!(space.unused_tail_slots(), initial.unused_tail_slots() % 16);
+    assert_eq!(counts.get().write_calls, 0);
+    fat.unmount().unwrap();
+
+    let mut exfat = counted_exfat_directory(&counts);
+    let initial = exfat.directory_space(exfat.root()).unwrap();
+    check_fragmented_directory(&mut exfat, &counts);
+    counts.set(IoCounts::default());
+    let space = exfat.directory_space(exfat.root()).unwrap();
+    assert_eq!(space.deleted_slots(), 21);
+    assert_eq!(space.largest_deleted_run(), 21);
+    assert_eq!(space.unused_tail_slots(), initial.unused_tail_slots() % 16);
+    assert_eq!(counts.get().write_calls, 0);
+    exfat.unmount().unwrap();
+}
+
+type CountedMemory<'a> = Counted<'a, MemDevice<Vec<u8>>>;
+
+fn counted_fat_directory(counts: &Cell<IoCounts>) -> hadris_fat::sync::FatFs<CountedMemory<'_>> {
+    let mut dev = counted_directory_device(64 << 20, counts);
+    hadris_fat::sync::format(
+        &mut dev,
+        &hadris_fat::FatOptions::new()
+            .with_kind(hadris_fat::FatKind::Fat32)
+            .with_cluster_size(512),
+    )
+    .unwrap();
+    hadris_fat::sync::FatFs::mount(dev, hadris_fs::MountOptions::new()).unwrap()
+}
+
+fn counted_exfat_directory(
+    counts: &Cell<IoCounts>,
+) -> hadris_fat::exfat::sync::ExFatFs<CountedMemory<'_>> {
+    use hadris_fat::exfat::{
+        ExFatOptions,
+        sync::{ExFatFs, format},
+    };
+    let mut dev = counted_directory_device(16 << 20, counts);
+    format(&mut dev, &ExFatOptions::new().with_cluster_size(512)).unwrap();
+    ExFatFs::mount(dev, hadris_fs::MountOptions::new()).unwrap()
+}
+
+fn counted_directory_device(size: usize, counts: &Cell<IoCounts>) -> CountedMemory<'_> {
+    Counted {
+        inner: MemDevice::new(vec![0; size], BlockSize::new(512).unwrap()),
+        counts,
+        written_blocks: None,
+    }
+}
+
+fn check_fragmented_directory(
+    fs: &mut impl hadris_fs::sync::FileSystem<DeviceError = Infallible>,
+    counts: &Cell<IoCounts>,
+) {
+    use hadris_fs::{DirCursor, Name, SetAttr};
+
+    let root = fs.root();
+    let attrs = SetAttr::new();
+    for i in 0..160 {
+        let node = fs
+            .create(root, Name::new(&format!("F{i:03}.TXT")), &attrs)
+            .unwrap();
+        fs.forget(node, 1);
+    }
+    for i in [25, 27, 26]
+        .into_iter()
+        .chain(28..33)
+        .chain((93..101).rev())
+    {
+        fs.unlink(root, Name::new(&format!("F{i:03}.TXT"))).unwrap();
+    }
+    let node = fs.create(root, Name::new("WARMUP.TXT"), &attrs).unwrap();
+    fs.forget(node, 1);
+    for i in 0..8 {
+        let text = format!("NEW{i:05X}.BIN");
+        counts.set(IoCounts::default());
+        let node = fs.create(root, Name::new(&text), &attrs).unwrap();
+        assert!(counts.get().read_calls < 25, "{text}: {:?}", counts.get());
+        fs.forget(node, 1);
+    }
+    for _ in 0..4 {
+        let name = Name::new("WARMUP.TXT");
+        fs.unlink(root, name).unwrap();
+        counts.set(IoCounts::default());
+        let node = fs.create(root, name, &attrs).unwrap();
+        assert!(counts.get().read_calls < 25, "{:?}", counts.get());
+        fs.forget(node, 1);
+    }
+
+    let mut cursor = DirCursor::START;
+    let mut names = Vec::new();
+    while let Some(entry) = fs.readdir(root, cursor).unwrap() {
+        cursor = entry.next_cursor();
+        names.push(entry.name().to_str().unwrap().to_owned());
+    }
+    assert_eq!(&names[24..27], ["F024.TXT", "WARMUP.TXT", "NEW00000.BIN"]);
+    assert_eq!(&names[32..34], ["NEW00006.BIN", "F033.TXT"]);
+    assert_eq!(&names[92..95], ["F092.TXT", "NEW00007.BIN", "F101.TXT"]);
+}
+
+#[test]
+fn overflowed_fat_and_exfat_slot_indexes_scan_from_the_first_omitted_run() {
+    let counts = Cell::new(IoCounts::default());
+    let mut fat = counted_fat_directory(&counts);
+    check_overflowed_directory(&mut fat, &counts);
+    fat.unmount().unwrap();
+
+    let mut exfat = counted_exfat_directory(&counts);
+    check_overflowed_directory(&mut exfat, &counts);
+    exfat.unmount().unwrap();
+}
+
+fn check_overflowed_directory(
+    fs: &mut impl hadris_fs::sync::FileSystem<DeviceError = Infallible>,
+    counts: &Cell<IoCounts>,
+) {
+    use hadris_fs::{DirCursor, Name, SetAttr};
+
+    let root = fs.root();
+    let attrs = SetAttr::new();
+    for i in 0..340 {
+        let node = fs
+            .create(root, Name::new(&format!("F{i:03}.TXT")), &attrs)
+            .unwrap();
+        fs.forget(node, 1);
+    }
+    for i in (1..=257).step_by(2).chain(300..304) {
+        fs.unlink(root, Name::new(&format!("F{i:03}.TXT"))).unwrap();
+    }
+
+    let long = "A replacement report.bin";
+    for (text, read_limit) in [("PREFIX.BIN", 25), (long, 40)] {
+        counts.set(IoCounts::default());
+        let node = fs.create(root, Name::new(text), &attrs).unwrap();
+        assert!(
+            counts.get().read_calls < read_limit,
+            "{text}: {:?}",
+            counts.get()
+        );
+        fs.forget(node, 1);
+    }
+    let merged = "A second report.bin";
+    fs.unlink(root, Name::new("F256.TXT")).unwrap();
+    counts.set(IoCounts::default());
+    let node = fs.create(root, Name::new(merged), &attrs).unwrap();
+    assert!(counts.get().read_calls < 25, "{merged}: {:?}", counts.get());
+    fs.forget(node, 1);
+
+    let mut cursor = DirCursor::START;
+    let mut names = Vec::new();
+    while let Some(entry) = fs.readdir(root, cursor).unwrap() {
+        cursor = entry.next_cursor();
+        names.push(entry.name().to_str().unwrap().to_owned());
+    }
+    assert_eq!(&names[..3], ["F000.TXT", "PREFIX.BIN", "F002.TXT"]);
+    let pos = names.iter().position(|name| name == long).unwrap();
+    assert_eq!(&names[pos - 1..=pos + 1], ["F299.TXT", long, "F304.TXT"]);
+    let pos = names.iter().position(|name| name == merged).unwrap();
+    assert_eq!(&names[pos - 1..=pos + 1], ["F254.TXT", merged, "F258.TXT"]);
+}

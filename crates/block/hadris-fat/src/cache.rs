@@ -5,8 +5,9 @@ use hadris_fs::NodeId;
 /// Bounds for optional node-driver caches, available with `alloc` and a mode
 /// (`sync` or `async`), like `FatFs`.
 ///
-/// `FatFs::mount` starts with caching disabled. `FatFs::with_cache` configures
-/// a lazily populated index; no FAT or file data is read during configuration.
+/// `FatFs::mount` enables bounded creation caching. `FatFs::with_cache`
+/// replaces the cache settings, including the creation cache limit. Applying
+/// the options reads no FAT or file data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub struct CacheOptions {
@@ -61,9 +62,9 @@ impl CacheOptions {
     /// Caches up to `capacity` parsed entries in one directory's prefix.
     /// Entries are learned during lookups, without an upfront directory scan.
     /// Switching directories replaces the prefix; overflow falls back to scanning
-    /// beyond it. Creations in dense ASCII 8.3 directories also retain a sorted
-    /// name set, bounded by `min(capacity, 2048)` entries, to avoid rescanning.
-    /// Zero (the default) disables directory indexing and this insertion set.
+    /// beyond it. Creation can retain up to `min(capacity, 2048)` names and
+    /// 128 deleted slot runs to avoid rescanning for subsequent creates.
+    /// Zero (the default) disables directory indexing and creation caching.
     pub const fn with_directory_entries(mut self, capacity: usize) -> Self {
         self.directory_entries = capacity;
         self

@@ -102,7 +102,7 @@ let dev = fs.unmount()?;
 # }
 ```
 
-`FatFs::mount` leaves optional caches disabled. Enable a bounded index with
+`FatFs::mount` enables bounded creation caching. Enable optional read caches with
 `fs.with_cache(hadris_fat::CacheOptions::new()
     .with_chain_positions(32).with_blocks(8))`.
 The chain-position bound applies across all files; positions are learned while reading and
@@ -119,13 +119,18 @@ long names and short aliases. Switching directories replaces the prefix and
 mutations discard it. Entries beyond the bound remain accessible by scanning.
 The index retains each cached long name (up to 255 UTF-16 units) and its short
 entry; choose its bound separately from the metadata-block budget.
-Consecutive 8.3 creations retain a sorted set of short names and an insertion
-position for one dense directory. The default bound is 2048 names. With an
-explicit directory cache, it uses at most `min(capacity, 2048) * 11` bytes
-of name storage. Long
-names, non-ASCII short names, deleted slots and capacity overflow use the
-normal planner. Namespace changes and recovery discard the set; file content
-and metadata updates preserve it.
+FAT and exFAT remember names and runs of deleted slots in one directory. Creates
+reuse the first run that fits. When only a prefix of the runs fits in the cache,
+the planner scans the remaining slots on a miss. Successful deletes update the
+cached directory when possible. Renames and interrupted operations invalidate it.
+For FAT, `with_cache` replaces the default creation cache setting. Set
+`with_directory_entries(n)` with a nonzero capacity to keep creation caching on
+when configuring read caches.
+
+On a mounted `FatFs` or `ExFatFs`, `directory_space(dir)` scans the directory and
+reports the number of deleted slots, the largest deleted run, and the unused
+allocated slots starting at the end marker. Each slot is 32 bytes. The number
+of contiguous slots a new entry needs depends on its name and format.
 External writers require a remount.
 This works with `alloc` and `no_std` in both sync and async modes. It helps
 backward seeks; sequential readers can keep indexing disabled.

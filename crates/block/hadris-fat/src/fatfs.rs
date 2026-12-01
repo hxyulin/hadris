@@ -19,12 +19,13 @@ use hadris_fs::{
 
 use crate::CacheOptions;
 use crate::cache::{Blocks, ChainCache};
+use crate::free_slots::FreeSlots;
 use crate::names::{
     CANDIDATES, NewName, Query, apply_attributes, hashed_short_names, is_exact, permissions,
     read_only_bit, set_read_only, stamp,
 };
 use crate::table::{RESERVED, ROOT, Table, entry_name, node_id};
-use crate::{FatKind, Geometry, RenamePhase, VolumeLabel, push_run};
+use crate::{DirectorySpace, FatKind, Geometry, RenamePhase, VolumeLabel, push_run};
 
 struct MetadataDevice<D> {
     inner: D,
@@ -219,6 +220,7 @@ struct Located {
     slot: u32,
     offset: u64,
     entry: ShortEntry,
+    hint: ChainPos,
     /// Whether the query equals the entry's name exactly.
     exact: bool,
 }
@@ -274,15 +276,19 @@ struct AppendIndex {
     limit: usize,
     dir: DirStart,
     names: alloc::vec::Vec<[u8; 11]>,
-    long_names: alloc::vec::Vec<alloc::boxed::Box<[u16]>>,
-    slot: u32,
-    hint: ChainPos,
+    long_names: alloc::vec::Vec<(u32, Box<[u16]>)>,
+    free: FreeSlots,
 }
 
 impl AppendIndex {
     const LIMIT: usize = 2048;
 
-    fn record_name(append: &mut Option<Box<Self>>, name: [u8; 11], long: Option<&[u16]>) {
+    fn record_name(
+        append: &mut Option<Box<Self>>,
+        slot: u32,
+        name: [u8; 11],
+        long: Option<&[u16]>,
+    ) {
         let Some(index) = append else {
             return;
         };
@@ -295,20 +301,32 @@ impl AppendIndex {
             *append = None;
             return;
         }
-        index.insert(name);
+        let at = index.names.partition_point(|existing| *existing < name);
+        if index.names.len() == index.names.capacity() {
+            let capacity = (index.names.capacity().max(4) * 2).min(index.limit);
+            index.names.reserve_exact(capacity - index.names.len());
+        }
+        index.names.insert(at, name);
         if let Some(long) = long {
-            index.long_names.push(long.into());
+            index.long_names.push((slot, long.into()));
         }
     }
 
-    fn insert(&mut self, name: [u8; 11]) {
-        if let Err(at) = self.names.binary_search(&name) {
-            if self.names.len() == self.names.capacity() {
-                let capacity = (self.names.capacity().max(4) * 2).min(self.limit);
-                self.names.reserve_exact(capacity - self.names.len());
-            }
-            self.names.insert(at, name);
+    fn release(&mut self, entry: &Located) -> bool {
+        let Ok(at) = self.names.binary_search(&entry.entry.name()) else {
+            return false;
+        };
+        self.names.remove(at);
+        if let Some(at) = self
+            .long_names
+            .iter()
+            .position(|(slot, _)| *slot == entry.slot)
+        {
+            self.long_names.swap_remove(at);
         }
+        self.free
+            .release(entry.first, entry.slot - entry.first + 1, entry.hint);
+        true
     }
 }
 
@@ -693,8 +711,8 @@ impl<D: BlockDevice> FatFs<D> {
     /// The chain-position bound is shared by
     /// all files. Mutations and recovery discard the index; the backing device
     /// must not be changed externally while mounted. Directory indexing also
-    /// enables a bounded short-name insertion set, retained across file data
-    /// and metadata updates. Configuration reads no I/O.
+    /// enables a bounded index of names and free slots for creates. Applying
+    /// the options replaces the default creation cache limit and reads no I/O.
     pub fn with_cache(mut self, options: CacheOptions) -> Self {
         self.listed_entry = None;
         self.directory_hint = options.directory_hint;
@@ -1137,11 +1155,10 @@ impl<D: BlockDevice> FatFs<D> {
         };
         if append.is_some() {
             let units = (!new.short_only()).then(|| text.encode_utf16().collect::<alloc::vec::Vec<_>>());
-            AppendIndex::record_name(&mut append, plan.short, units.as_deref());
+            AppendIndex::record_name(&mut append, plan.start + plan.slots - 1, plan.short, units.as_deref());
         }
         if let Some(mut append) = append {
-            append.slot = plan.start + plan.slots;
-            append.hint = plan.hint;
+            append.free.consume(plan.start, plan.slots, plan.hint);
             self.append_index = Some(append);
         }
         self.nodes.remove(reserved);
@@ -1175,6 +1192,7 @@ impl<D: BlockDevice> FatFs<D> {
         if found.entry.is_dir() && !self.dir_is_empty(self.check_cluster(first)?).await? {
             return Err(ErrorKind::DirectoryNotEmpty.into());
         }
+        let mut append = self.append_index.take().filter(|index| index.dir == start);
         if first != 0 {
             self.pending = Some(Pending::chain(first, Owner::Removed(found.offset)));
         }
@@ -1188,6 +1206,9 @@ impl<D: BlockDevice> FatFs<D> {
         self.run = None;
         if first != 0 {
             self.free_chain(first).await?;
+        }
+        if let Some(index) = &mut append && index.release(&found) {
+            self.append_index = append;
         }
         Ok(())
     }
@@ -1692,7 +1713,7 @@ impl<D: BlockDevice> FatFs<D> {
             {
                 let short_hash = crate::names::short_fingerprint(&found.entry, self.code_page);
                 index.entries.push(IndexedName {
-                    located: Located { first: if named { found.long_start } else { found.slot }, slot: found.slot, offset: found.offset, entry: found.entry, exact: false },
+                    located: Located { first: if named { found.long_start } else { found.slot }, slot: found.slot, offset: found.offset, entry: found.entry, hint: walk.pos(), exact: false },
                     long: units.map(Into::into),
                     long_hash: units.map(|units| {
                         crate::names::name_hash(units.iter().copied().map(raw::fold_unicode))
@@ -1709,6 +1730,7 @@ impl<D: BlockDevice> FatFs<D> {
                     offset: found.offset,
                     exact: is_exact(query, units, &found.entry, self.code_page),
                     entry: found.entry,
+                    hint: walk.pos(),
                 }));
             }
         }
@@ -1769,7 +1791,7 @@ impl<D: BlockDevice> FatFs<D> {
         {
             let taken = |candidate: &[u8; 11]| candidate[0] == 0 || index.names.binary_search(candidate).is_ok();
             if (new.short_only() && taken(&new.candidates[0]))
-                || index.long_names.iter().any(|units| prepared.matches_long(units, raw::fold_unicode))
+                || index.long_names.iter().any(|(_, units)| prepared.matches_long(units, raw::fold_unicode))
             {
                 return Err(ErrorKind::AlreadyExists.into());
             }
@@ -1781,10 +1803,17 @@ impl<D: BlockDevice> FatFs<D> {
                     .find(|candidate| !taken(candidate))
             };
             if let Some(short) = short {
-                let start = index.slot;
+                let (start, hint) = match index.free.first_fit(needed) {
+                    Ok(fit) => fit,
+                    Err((slot, hint)) => {
+                        let scan = self.scan_free_suffix(dir, slot, hint, needed);
+                        async_only! { let scan = Box::pin(scan); }
+                        scan.await?
+                    }
+                };
                 let last = start.checked_add(needed - 1).filter(|&last| last < raw::MAX_DIR_ENTRIES)
                     .ok_or(ErrorKind::NoSpace)?;
-                let mut walk = DirWalk::resume(dir, index.hint);
+                let mut walk = DirWalk::resume(dir, hint);
                 let available = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, last).await?.is_some();
                 let (grow, tail) = if available {
                     (0, 0)
@@ -1803,7 +1832,7 @@ impl<D: BlockDevice> FatFs<D> {
         self.append_index = None;
         let mut append = eligible.then(|| Box::new(AppendIndex {
             limit: self.append_limit, dir, names: alloc::vec::Vec::new(),
-            long_names: alloc::vec::Vec::new(), slot: 0, hint: ChainPos::NONE,
+            long_names: alloc::vec::Vec::new(), free: FreeSlots::new(),
         }));
         let mut walk = DirWalk::new(dir);
         let mut long = Assembler::new();
@@ -1828,7 +1857,6 @@ impl<D: BlockDevice> FatFs<D> {
                         true
                     }
                     Slot::Free => {
-                        append = None;
                         long.reset();
                         true
                     }
@@ -1841,7 +1869,7 @@ impl<D: BlockDevice> FatFs<D> {
                             .finish(entry.lfn_checksum())
                             .filter(|units| !units.is_empty());
                         if !skip.covers(slot, offset) && !entry.is_label() {
-                            AppendIndex::record_name(&mut append, entry.name(), units.filter(|_| entry.is_visible()));
+                            AppendIndex::record_name(&mut append, slot, entry.name(), units.filter(|_| entry.is_visible()));
                             if check_exists && entry.is_visible() && prepared.matches(units, &entry, self.code_page, raw::fold_unicode) {
                                 return Err(ErrorKind::AlreadyExists.into());
                             }
@@ -1857,12 +1885,18 @@ impl<D: BlockDevice> FatFs<D> {
             if free {
                 if run_len == 0 {
                     run_start = slot;
+                    if let Some(index) = &mut append {
+                        index.free.begin_run(slot, walk.pos());
+                    }
                 }
                 run_len += 1;
                 if run_len == needed && found.is_none() {
                     found = Some(run_start);
                 }
             } else {
+                if let Some(index) = &mut append {
+                    index.free.record_run(run_len);
+                }
                 run_len = 0;
             }
             slot += 1;
@@ -1893,13 +1927,18 @@ impl<D: BlockDevice> FatFs<D> {
             let skip = |slot, offset| skip.covers(slot, offset);
             dirs::hashed_short(&mut self.dev, &mut self.block, &self.fat, dir, text, self.code_page, raw::fold_unicode, &skip).await?
         };
+        let mut hint = walk.pos();
         if let Some(mut index) = append {
-            index.slot = start;
-            index.hint = walk.pos();
+            if run_len == 0 {
+                index.free.begin_run(slot, hint);
+            }
+            if let Ok((_, position)) = index.free.first_fit(needed) {
+                hint = position;
+            }
             self.append_index = Some(index);
         }
         Ok(Plan {
-            hint: walk.pos(),
+            hint,
             start,
             slots: needed,
             grow,
@@ -1907,6 +1946,23 @@ impl<D: BlockDevice> FatFs<D> {
             short,
             nt_case: if new.short_only() { new.case_bits.unwrap_or(0) } else { 0 },
         })
+    }
+
+    async fn scan_free_suffix(&mut self, dir: DirStart, mut slot: u32, hint: ChainPos, needed: u32) -> FsResult<(u32, ChainPos), D::Error> {
+        let mut walk = DirWalk::resume(dir, hint);
+        let mut len = 0;
+        while let Some(offset) = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, slot).await? {
+            match rawio::read_slot(&mut self.dev, &mut self.block, offset).await? {
+                Slot::End => break,
+                Slot::Free => len += 1,
+                _ => len = 0,
+            }
+            slot += 1;
+            if len == needed {
+                break;
+            }
+        }
+        Ok((slot - len, walk.pos()))
     }
 
     /// Appends the zeroed clusters `plan` needs to its directory. Returns
@@ -2562,6 +2618,36 @@ impl<D: BlockDevice> FatFs<D> {
         Ok(DirStart::Chain(self.check_cluster(node.first)?))
     }
 
+    /// Scans `dir` for deleted entries and its unused allocated tail.
+    ///
+    /// The counts describe the directory at the time of the scan.
+    ///
+    /// # Errors
+    /// Returns an error for invalid handles, non-directories, invalid directory
+    /// chains, or device read failures.
+    pub async fn directory_space(&mut self, dir: NodeId) -> FsResult<DirectorySpace, D::Error> {
+        let mut walk = DirWalk::new(self.dir_start(dir).await?);
+        let mut space = DirectorySpace::default();
+        let mut slot = 0;
+        let mut run = 0;
+        while let Some(offset) = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, slot).await? {
+            if space.unused_tail_slots != 0 {
+                space.unused_tail_slots += 1;
+            } else {
+                match rawio::read_slot(&mut self.dev, &mut self.block, offset).await? {
+                    Slot::End => space.unused_tail_slots = 1,
+                    Slot::Free => {
+                        run += 1;
+                        space.record_deleted(run);
+                    }
+                    _ => run = 0,
+                }
+            }
+            slot += 1;
+        }
+        Ok(space)
+    }
+
 
 
     /// Scans from `slot` to the next visible short entry, feeding long-name
@@ -2789,6 +2875,7 @@ impl<D: BlockDevice> FatFs<D> {
                     slot: found.slot,
                     offset: found.offset,
                     entry: found.entry,
+                    hint: walk.pos(),
                     exact: false,
                 },
                 long: units.filter(|units| !units.is_empty()).map(Into::into),
