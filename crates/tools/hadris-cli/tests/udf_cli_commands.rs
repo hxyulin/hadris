@@ -38,6 +38,21 @@ fn image(temp: &Path) -> String {
 }
 
 #[test]
+fn info_only_shows_unknown_recording_space_when_requested_for_an_image() {
+    let temp = tempfile::tempdir().unwrap();
+    let image = image(temp.path());
+
+    assert!(!stdout_of(&["info", &image]).contains("Recording space:"));
+    let output = stdout_of(&["info", &image, "--recording-space"]);
+    assert!(output.contains("Recording space:   unknown"), "{output}");
+
+    for locate in ["--partition", "--offset"] {
+        let output = run(&["info", &image, "--recording-space", locate, "0"]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+}
+
+#[test]
 fn extract_merges_the_root_and_names_other_paths() {
     let temp = tempfile::tempdir().unwrap();
     let image = image(temp.path());

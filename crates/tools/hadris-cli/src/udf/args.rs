@@ -44,6 +44,9 @@ pub struct InfoArgs {
     /// Show detailed information
     #[arg(short, long)]
     pub verbose: bool,
+    /// Probe a whole optical disc for remaining recording space on Linux
+    #[arg(long, conflicts_with_all = ["offset", "partition"])]
+    pub recording_space: bool,
 }
 
 /// List directory contents
