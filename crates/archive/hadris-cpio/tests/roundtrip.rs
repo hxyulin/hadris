@@ -1218,7 +1218,10 @@ fn finish_retains_complete_trailer_output_after_flush_failure() {
     assert!(read_all(&failure.output().bytes).unwrap().is_empty());
     assert_eq!(failure.output().flushes, 1);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    let error: hadris_fs::PathError = failure.into();
+    let error = failure.into_error();
     assert_eq!(error.downcast_device::<Fault>(), Some(&Fault::Flush));
+    let cause = core::error::Error::source(&error).unwrap();
+    assert_eq!(cause.downcast_ref::<Fault>(), Some(&Fault::Flush));
+    assert!(cause.source().is_none());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }

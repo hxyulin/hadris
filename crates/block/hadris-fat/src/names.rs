@@ -198,6 +198,13 @@ impl Query {
             .map(|units| name_hash(units.iter().copied()))
     }
 
+    pub(crate) fn matches_long(&self, units: &[u16], fold: fn(u16) -> u16) -> bool {
+        self.overflow
+            .as_deref()
+            .or_else(|| self.units.get(..self.len))
+            .is_some_and(|query| query.iter().copied().eq(units.iter().copied().map(fold)))
+    }
+
     pub(crate) fn matches(
         &self,
         long: Option<&[u16]>,
@@ -212,7 +219,7 @@ impl Query {
         else {
             return false;
         };
-        if long.is_some_and(|units| query.iter().copied().eq(units.iter().copied().map(fold))) {
+        if long.is_some_and(|units| self.matches_long(units, fold)) {
             return true;
         }
         if !self.short {

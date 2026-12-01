@@ -85,3 +85,22 @@ impl<T, E: core::error::Error + Send + Sync + 'static> From<StreamDeviceError<T,
         error.into_error().into()
     }
 }
+
+#[cfg(all(test, feature = "std", any(feature = "sync", feature = "async")))]
+mod tests {
+    use super::*;
+    use core::error::Error as _;
+
+    #[test]
+    fn reporting_the_inner_error_keeps_one_seek_context_and_the_device_cause() {
+        let cause = std::io::Error::other("injected seek failure");
+        let failure = StreamDeviceError::new(Error::device(cause, "measuring the stream"), ());
+        let error = failure.into_error();
+        let source = error.source().unwrap();
+        assert_eq!(
+            source.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Other
+        );
+        assert!(source.source().is_none());
+    }
+}

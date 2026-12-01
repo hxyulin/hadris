@@ -249,7 +249,11 @@ pub fn build_image_variant(variant: Variant) -> Vec<u8> {
 }
 
 /// Builds the image with `records` as the filesystem tree's contents.
-fn build_image_records(variant: Variant, mut records: Vec<Entry>) -> Vec<u8> {
+fn build_image_records(variant: Variant, records: Vec<Entry>) -> Vec<u8> {
+    build_image_with_blocks(variant, records, IMAGE_BLOCKS)
+}
+
+fn build_image_with_blocks(variant: Variant, mut records: Vec<Entry>, blocks: usize) -> Vec<u8> {
     let sealed = matches!(variant, Variant::Sealed | Variant::SealedFext);
     let node_flags = match variant {
         Variant::Sealed | Variant::SealedFext => 8,
@@ -263,7 +267,7 @@ fn build_image_records(variant: Variant, mut records: Vec<Entry>) -> Vec<u8> {
     };
     let rebase = if sealed { FS_ROOT_OID } else { 0 };
     let tree_flags = if sealed { 0x80 | 0x100 } else { 0 };
-    let mut image = vec![0_u8; BLOCK * IMAGE_BLOCKS];
+    let mut image = vec![0_u8; BLOCK * blocks];
     let mut write = |index: usize, block: Vec<u8>| {
         image[index * BLOCK..(index + 1) * BLOCK].copy_from_slice(&block);
     };
@@ -271,7 +275,7 @@ fn build_image_records(variant: Variant, mut records: Vec<Entry>) -> Vec<u8> {
     let mut superblock = object(1, 1, 1);
     put(&mut superblock, 32, b"NXSB");
     put(&mut superblock, 36, &(BLOCK as u32).to_le_bytes());
-    put(&mut superblock, 40, &(IMAGE_BLOCKS as u64).to_le_bytes());
+    put(&mut superblock, 40, &(blocks as u64).to_le_bytes());
     put(&mut superblock, 152, &18_u64.to_le_bytes());
     put(&mut superblock, 160, &1_u64.to_le_bytes());
     put(&mut superblock, 184, &VOLUME_OID.to_le_bytes());
@@ -405,7 +409,7 @@ fn build_image_records(variant: Variant, mut records: Vec<Entry>) -> Vec<u8> {
     }
     let mut spaceman = object(18, 1, 5);
     put(&mut spaceman, 32, &(BLOCK as u32).to_le_bytes());
-    put(&mut spaceman, 48, &(IMAGE_BLOCKS as u64).to_le_bytes());
+    put(&mut spaceman, 48, &(blocks as u64).to_le_bytes());
     put(&mut spaceman, 72, &4_u64.to_le_bytes());
     write(18, seal(spaceman));
     image
@@ -687,15 +691,17 @@ pub fn compressed_image(method: u32, size: u64, payload: &[u8], resource: &[u8])
     attr.extend_from_slice(&size.to_le_bytes());
     attr.extend_from_slice(payload);
     entries.push(xattr_entry(16, "com.apple.decmpfs", 2, &attr));
+    let first = IMAGE_BLOCKS;
+    let blocks = resource.len().div_ceil(BLOCK);
     if !resource.is_empty() {
         let mut stream = [0u8; 48];
         put(&mut stream, 0, &107u64.to_le_bytes());
         put(&mut stream, 8, &(resource.len() as u64).to_le_bytes());
         entries.push(xattr_entry(16, "com.apple.ResourceFork", 1, &stream));
-        entries.push(extent_entry(107, BLOCK as u64, 21));
+        entries.push(extent_entry(107, (blocks * BLOCK) as u64, first as u64));
     }
-    let mut image = build_image_records(Variant::Plain, entries);
-    put(&mut image, 21 * BLOCK, resource);
+    let mut image = build_image_with_blocks(Variant::Plain, entries, first + blocks);
+    put(&mut image, first * BLOCK, resource);
     image
 }
 

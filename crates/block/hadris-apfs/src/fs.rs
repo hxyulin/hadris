@@ -3,7 +3,7 @@ use super::{Container, FileSystem};
 use crate::types::filesystem::{self, DirectoryEntryRecord, FileExtentRecord, XattrRecord};
 use crate::types::{ContainerSuperblock, InodeRecord, VolumeSuperblock};
 use crate::{Detail, VolumeSelector};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use hadris_fs::{
     Capabilities, CaseRule, Charset, DateTime, DirCursor, DirEntry, Error, ErrorKind, Field,
@@ -96,6 +96,14 @@ fn entry_damage(parent: u64, flags: u16, inode: &InodeRecord) -> Option<&'static
     None
 }
 
+const RECENT_NODES: usize = 512;
+
+#[derive(Debug, Default)]
+struct Pins {
+    lookups: u64,
+    opens: u64,
+}
+
 /// Node records read on demand and kept for the nodes in use.
 ///
 /// A record that cannot be used damages only the node it describes: such a
@@ -105,6 +113,8 @@ fn entry_damage(parent: u64, flags: u16, inode: &InodeRecord) -> Option<&'static
 #[derive(Debug, Default)]
 struct Nodes {
     limit: Option<usize>,
+    recent: VecDeque<u64>,
+    pins: BTreeMap<u64, Pins>,
     inodes: BTreeMap<u64, InodeRecord>,
     damaged: BTreeMap<u64, &'static str>,
     directories: BTreeMap<u64, Vec<Entry>>,
@@ -120,8 +130,59 @@ impl Nodes {
         }
     }
 
+    fn touch(&mut self, node: u64) {
+        if self.limit.is_some()
+            || self.pins.contains_key(&node)
+            || self.recent.back() == Some(&node)
+        {
+            return;
+        }
+        if let Some(index) = self.recent.iter().position(|&id| id == node) {
+            self.recent.remove(index);
+        } else if self.recent.len() == RECENT_NODES
+            && let Some(oldest) = self.recent.pop_front()
+        {
+            self.release(oldest);
+        }
+        self.recent.push_back(node);
+    }
+
+    fn pin(&mut self, node: u64) -> &mut Pins {
+        self.recent.retain(|&id| id != node);
+        self.pins.entry(node).or_default()
+    }
+
+    fn forget(&mut self, node: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(pins) = self.pins.get_mut(&node) {
+            pins.lookups = pins.lookups.saturating_sub(count);
+            if pins.lookups != 0 || pins.opens != 0 {
+                return;
+            }
+            self.pins.remove(&node);
+        }
+        self.release(node);
+    }
+
+    fn close(&mut self, node: u64) {
+        if let Some(pins) = self.pins.get_mut(&node) {
+            pins.opens = pins.opens.saturating_sub(1);
+            if pins.lookups == 0 && pins.opens == 0 {
+                self.pins.remove(&node);
+                if self.limit.is_some() {
+                    self.release(node);
+                } else {
+                    self.touch(node);
+                }
+            }
+        }
+    }
+
     /// Records why a node cannot be used.
     fn record(&mut self, node: u64, reason: &'static str) {
+        self.touch(node);
         self.damaged.insert(node, reason);
     }
 
@@ -133,7 +194,8 @@ impl Nodes {
 
     /// Fails with `LimitExceeded` when reading a node's records would hold
     /// more nodes than `limit` allows.
-    fn reserve<E>(&self, node: u64) -> FsResult<(), E> {
+    fn reserve<E>(&mut self, node: u64) -> FsResult<(), E> {
+        self.touch(node);
         if self.inodes.contains_key(&node) || self.damaged.contains_key(&node) {
             return Ok(());
         }
@@ -147,6 +209,7 @@ impl Nodes {
 
     /// Drops everything held for `node`.
     fn release(&mut self, node: u64) {
+        self.recent.retain(|&id| id != node);
         if let Some(inode) = self.inodes.remove(&node) {
             self.extents.remove(&inode.private_id);
         }
@@ -206,7 +269,8 @@ io_transform! {
 /// node's records when an operation first needs them and keeps them for the
 /// nodes in use, so mounting a large volume does not read the whole
 /// filesystem tree. File data is read with one APFS block of scratch space
-/// regardless of file length. `MountOptions::with_node_limit` caps how many
+/// regardless of file length. The default mount evicts old unpinned records
+/// after 512 recently used nodes. `MountOptions::with_node_limit` caps how many
 /// nodes may be held; an operation that needs one more fails with
 /// `LimitExceeded`. Optional features enable compression and software-encrypted
 /// volumes.
@@ -474,6 +538,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// node, which fails here from then on.
     async fn inode(&mut self, node: NodeId) -> FsResult<InodeRecord, D::Error> {
         let id = node.get();
+        self.nodes.touch(id);
         if let Some(reason) = self.nodes.damaged.get(&id) {
             return Err(Error::new(ErrorKind::Corrupt, reason));
         }
@@ -508,6 +573,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// Reads a directory's entries in key order on first use, skipping records
     /// that do not parse and names the entry type cannot carry.
     async fn directory_entries(&mut self, dir: u64) -> FsResult<&[Entry], D::Error> {
+        self.nodes.touch(dir);
         if !self.nodes.directories.contains_key(&dir) {
             self.nodes.reserve(dir)?;
             let layout = self.volume.directory_key_layout();
@@ -800,15 +866,16 @@ impl<D: BlockDevice> ApfsFs<D> {
             Err(error) if is_resource(error.kind()) => return Err(error),
             Err(_) => {}
         }
+        let pins = self.nodes.pin(file_id);
+        pins.lookups = pins.lookups.saturating_add(1);
         Ok(node)
     }
 
-    /// Performs the [`FileSystem::forget`] operation. The node's records are
-    /// dropped, so they stop counting against
+    /// Performs the [`FileSystem::forget`] operation. Once the node has no
+    /// pins or open handles, its records stop counting against
     /// [`MountOptions::with_node_limit`].
     pub fn forget(&mut self, node: NodeId, count: u64) {
-        let _ = count;
-        self.nodes.release(node.get());
+        self.nodes.forget(node.get(), count);
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(dir = ?dir)))]
@@ -823,6 +890,8 @@ impl<D: BlockDevice> ApfsFs<D> {
         if dir == self.root() { return Ok(dir); }
         let parent = NodeId::new(inode.parent_id).ok_or(ErrorKind::Corrupt)?;
         self.directory(parent).await?;
+        let pins = self.nodes.pin(parent.get());
+        pins.lookups = pins.lookups.saturating_add(1);
         Ok(parent)
     }
 
@@ -953,6 +1022,8 @@ impl<D: BlockDevice> ApfsFs<D> {
             #[cfg(feature = "compression")]
             self.container.compression_attribute(&self.volume, inode.id).await?.0.encoding()?;
         }
+        let pins = self.nodes.pin(node.get());
+        pins.opens = pins.opens.saturating_add(1);
         Ok(())
     }
 
@@ -964,7 +1035,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// This read-only driver currently has no pending metadata to publish and does
     /// not fail.
     pub async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
-        let _ = node;
+        self.nodes.close(node.get());
         Ok(())
     }
 
@@ -1013,4 +1084,33 @@ hadris_fs::__forward_filesystem! {
 }
 }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Nodes, RECENT_NODES};
+
+    #[test]
+    fn default_retention_evicts_unpinned_records_and_keeps_open_nodes() {
+        let mut nodes = Nodes::new(None);
+        nodes.record(1, "pinned");
+        nodes.pin(1).lookups = 2;
+        nodes.record(2, "open");
+        nodes.pin(2).opens = 1;
+        for id in 3..=RECENT_NODES as u64 + 4 {
+            nodes.record(id, "unpinned");
+        }
+        assert_eq!(nodes.recent.len(), RECENT_NODES);
+        assert_eq!(nodes.damaged.len(), RECENT_NODES + 2);
+        assert!(!nodes.damaged.contains_key(&3));
+        nodes.forget(1, 1);
+        nodes.forget(2, 1);
+        assert_eq!(nodes.damaged.get(&1), Some(&"pinned"));
+        assert_eq!(nodes.damaged.get(&2), Some(&"open"));
+        nodes.forget(1, 1);
+        nodes.close(2);
+        assert!(!nodes.damaged.contains_key(&1));
+        assert!(!nodes.pins.contains_key(&2));
+        assert_eq!(nodes.damaged.len(), RECENT_NODES);
+    }
 }

@@ -357,3 +357,58 @@ fn path_components_follow_native_directory_rules() {
         assert_eq!(root.name, "/");
     }
 }
+
+#[cfg(feature = "lzfse")]
+#[test]
+fn reads_macos_compression_with_an_incompressible_middle_chunk() {
+    const CHUNK: usize = 65536;
+    let mut contents = vec![b'a'; CHUNK * 3];
+    let mut random = 1u32;
+    for byte in &mut contents[CHUNK..2 * CHUNK] {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        *byte = random as u8;
+    }
+    let image = build("MIXED", "APFS", |root, scratch| {
+        let plain = scratch.join("plain.bin");
+        fs::write(&plain, &contents).unwrap();
+        let status = Command::new("ditto")
+            .arg("--hfsCompression")
+            .arg(&plain)
+            .arg(root.join("mixed.bin"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    });
+    let (mut container, volume) = open(&image);
+    let entry = container
+        .resolve_path(&volume, "/mixed.bin")
+        .unwrap()
+        .unwrap();
+    assert!(
+        container
+            .inode_record(&volume, entry.file_id)
+            .unwrap()
+            .unwrap()
+            .is_compressed()
+    );
+    assert_eq!(read(&mut container, &volume, "/mixed.bin"), contents);
+
+    let mut fs =
+        hadris_apfs::sync::ApfsFs::mount(container.into_inner(), hadris_fs::MountOptions::new())
+            .unwrap();
+    let file = fs
+        .lookup(fs.root(), hadris_fs::Name::new("mixed.bin"))
+        .unwrap();
+    let mut fork = vec![0; contents.len()];
+    let len = fs
+        .read_xattr(file, "com.apple.ResourceFork", 0, &mut fork)
+        .unwrap();
+    assert!(
+        fork[..len]
+            .windows(CHUNK)
+            .any(|chunk| chunk == &contents[CHUNK..2 * CHUNK]),
+        "the resource fork should store the incompressible chunk verbatim"
+    );
+}
