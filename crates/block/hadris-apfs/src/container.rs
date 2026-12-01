@@ -1337,7 +1337,7 @@ where
         Ok(extents)
     }
 
-    /// Loads a volume's object map, bounded to the volume's transaction identifier.
+    /// Loads a volume's object map as of its transaction, skipping mappings pending revert.
     ///
     /// # Errors
     ///
@@ -1349,7 +1349,10 @@ where
         volume: &VolumeSuperblock,
     ) -> FsResult<VirtualObjectMap, D::Error> {
         let object_map = self.object_map_at(volume.object_map_oid).await?;
-        let values = self.object_map_values_for(object_map).await?;
+        let mut values = self.object_map_values_for(object_map).await?;
+        if let Some(range) = object_map.pending_revert() {
+            values.retain(|(key, _)| !range.contains(&key.xid));
+        }
         Ok(VirtualObjectMap::new(
             &values,
             volume.object.transaction_identifier,

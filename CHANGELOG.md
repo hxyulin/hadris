@@ -24,9 +24,11 @@ Each published package owns its version and may be released independently.
 ### Fixed
 
 - **hadris-apfs:** Snapshot mounts reject dataless, encrypted, deleted, and
-  reverted snapshots. Object-map reads skip mappings pending revert. Extended
-  attribute listings report duplicates, and inline decompression reports
-  allocation failures.
+  reverted snapshots. Keyed and fully loaded object maps skip mappings pending
+  revert. Extended attribute listings report duplicates, and inline
+  decompression reports allocation failures.
+- **hadris-fs:** Tree export preserves I/O and corruption errors when it probes
+  an oversized symlink to determine whether the driver can export it.
 - **hadris-ntfs:** Tree exports can skip unsupported Windows links even when
   their targets exceed the buffer limit. LZNT1 reads accept one trailing
   padding byte, validate compression flags and extent VCNs, and reject

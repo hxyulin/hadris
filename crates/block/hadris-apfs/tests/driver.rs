@@ -258,6 +258,14 @@ fn object_map_ignores_reverted_mappings_and_keeps_older_snapshots() {
     let image = snapshot_image(SnapshotState::NewerRevert);
     let mut live = mount(image.clone());
     live.lookup(live.root(), Name::new("file0.txt")).unwrap();
+    let volume = live.volume_superblock().clone();
+    let container = live.container_mut();
+    let expected = container
+        .resolve_volume_object(&volume, FS_ROOT_OID)
+        .unwrap();
+    let materialized = container.volume_object_map(&volume).unwrap();
+    assert_eq!(materialized.resolve(FS_ROOT_OID), expected);
+    assert_eq!(expected.unwrap().address, FS_ROOT_BLOCK);
     let mut snapshot = ApfsFs::mount_snapshot(
         device(image),
         MountOptions::new(),

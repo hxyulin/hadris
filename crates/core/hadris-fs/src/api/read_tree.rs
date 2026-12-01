@@ -355,7 +355,7 @@ async fn node_of<F: Lazy>(
             },
             Err(kind) if skip_unsupported_symlinks => {
                 match fs.readlink(node.node(), &mut []).await {
-                    Err(err) if err.kind() == ErrorKind::Unsupported => Err(PathError::from(err)),
+                    Err(err) if err.kind() != ErrorKind::LimitExceeded => Err(PathError::from(err)),
                     _ => Err(PathError::from(kind)),
                 }
             }

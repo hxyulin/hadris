@@ -307,6 +307,29 @@ fn host_round_trip() {
 }
 
 #[test]
+fn oversized_symlink_probe_preserves_device_errors() {
+    let mut fs = MemFs::new();
+    fs.add("/", "long", FileType::Symlink, &vec![b'a'; 4097]);
+    fs.fail_readlink(MemError::Timeout { lba: 9 });
+    let volume = Volume::new(fs);
+    let options = hadris_fs::ReadTreeOptions::new().with_skip_unsupported_symlinks(true);
+
+    let Err(err) = hadris_fs::sync::read_tree_with_options(&volume, "/", options) else {
+        panic!("the link probe should fail");
+    };
+    assert_eq!(err.kind(), ErrorKind::Io);
+    assert_eq!(err.path(), Some(&b"/long"[..]));
+    assert_eq!(
+        err.downcast_device::<MemError>(),
+        Some(&MemError::Timeout { lba: 9 })
+    );
+    let Err(err) = hadris_fs::sync::read_tree_with_options(&volume, "/", options) else {
+        panic!("the relative target exceeds the export limit");
+    };
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+}
+
+#[test]
 fn read_tree_options() {
     let scratch = Scratch::new("options");
     let root = scratch.0.join("tree");
