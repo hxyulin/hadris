@@ -8,6 +8,11 @@ Each published package owns its version and may be released independently.
 
 ## [Unreleased]
 
+### Added
+
+- **hadris-cli:** `udf info --recording-space` can query a Linux optical drive
+  for remaining recording space on supported single-track CD-R and BD-R discs.
+
 ### Changed
 
 - **hadris-apfs:** The default mount limits retained unpinned metadata and keeps
