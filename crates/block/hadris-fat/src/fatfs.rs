@@ -19,6 +19,7 @@ use hadris_fs::{
 
 use crate::CacheOptions;
 use crate::cache::{Blocks, ChainCache};
+use crate::free_slots::FreeSlots;
 use crate::names::{
     CANDIDATES, NewName, Query, apply_attributes, hashed_short_names, is_exact, permissions,
     read_only_bit, set_read_only, stamp,
@@ -275,8 +276,7 @@ struct AppendIndex {
     dir: DirStart,
     names: alloc::vec::Vec<[u8; 11]>,
     long_names: alloc::vec::Vec<alloc::boxed::Box<[u16]>>,
-    slot: u32,
-    hint: ChainPos,
+    free: FreeSlots,
 }
 
 impl AppendIndex {
@@ -1140,8 +1140,7 @@ impl<D: BlockDevice> FatFs<D> {
             AppendIndex::record_name(&mut append, plan.short, units.as_deref());
         }
         if let Some(mut append) = append {
-            append.slot = plan.start + plan.slots;
-            append.hint = plan.hint;
+            append.free.consume(plan.start, plan.slots, plan.hint);
             self.append_index = Some(append);
         }
         self.nodes.remove(reserved);
@@ -1781,10 +1780,10 @@ impl<D: BlockDevice> FatFs<D> {
                     .find(|candidate| !taken(candidate))
             };
             if let Some(short) = short {
-                let start = index.slot;
+                let (start, hint) = index.free.first_fit(needed);
                 let last = start.checked_add(needed - 1).filter(|&last| last < raw::MAX_DIR_ENTRIES)
                     .ok_or(ErrorKind::NoSpace)?;
-                let mut walk = DirWalk::resume(dir, index.hint);
+                let mut walk = DirWalk::resume(dir, hint);
                 let available = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, last).await?.is_some();
                 let (grow, tail) = if available {
                     (0, 0)
@@ -1803,7 +1802,7 @@ impl<D: BlockDevice> FatFs<D> {
         self.append_index = None;
         let mut append = eligible.then(|| Box::new(AppendIndex {
             limit: self.append_limit, dir, names: alloc::vec::Vec::new(),
-            long_names: alloc::vec::Vec::new(), slot: 0, hint: ChainPos::NONE,
+            long_names: alloc::vec::Vec::new(), free: FreeSlots::new(),
         }));
         let mut walk = DirWalk::new(dir);
         let mut long = Assembler::new();
@@ -1828,7 +1827,6 @@ impl<D: BlockDevice> FatFs<D> {
                         true
                     }
                     Slot::Free => {
-                        append = None;
                         long.reset();
                         true
                     }
@@ -1857,12 +1855,18 @@ impl<D: BlockDevice> FatFs<D> {
             if free {
                 if run_len == 0 {
                     run_start = slot;
+                    if let Some(index) = &mut append {
+                        index.free.begin_run(slot, walk.pos());
+                    }
                 }
                 run_len += 1;
                 if run_len == needed && found.is_none() {
                     found = Some(run_start);
                 }
             } else {
+                if let Some(index) = &mut append && !index.free.record_run(run_len) {
+                    append = None;
+                }
                 run_len = 0;
             }
             slot += 1;
@@ -1893,13 +1897,16 @@ impl<D: BlockDevice> FatFs<D> {
             let skip = |slot, offset| skip.covers(slot, offset);
             dirs::hashed_short(&mut self.dev, &mut self.block, &self.fat, dir, text, self.code_page, raw::fold_unicode, &skip).await?
         };
+        let mut hint = walk.pos();
         if let Some(mut index) = append {
-            index.slot = start;
-            index.hint = walk.pos();
+            if run_len == 0 {
+                index.free.begin_run(slot, hint);
+            }
+            hint = index.free.first_fit(needed).1;
             self.append_index = Some(index);
         }
         Ok(Plan {
-            hint: walk.pos(),
+            hint,
             start,
             slots: needed,
             grow,

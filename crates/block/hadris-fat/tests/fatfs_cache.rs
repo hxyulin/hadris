@@ -829,10 +829,21 @@ fn append_planning_preserves_collisions_holes_and_capacity_fallback() {
 #[cfg(feature = "async")]
 #[test]
 fn append_planning_recovers_cancelled_creation_at_every_await() {
+    check_cancelled_directory_create(false);
+    check_cancelled_directory_create(true);
+}
+
+#[cfg(feature = "async")]
+fn check_cancelled_directory_create(fragmented: bool) {
     use hadris_fat::async_::FatFs;
 
     let case = CASES[2];
     let image = common::blank(case);
+    let name = if fragmented {
+        "Replacement file.txt"
+    } else {
+        "NEW.TXT"
+    };
     for budget in 0..100 {
         let mut fs = cancel::run_for(
             FatFs::mount(
@@ -858,16 +869,30 @@ fn append_planning_recovers_cancelled_creation_at_every_await() {
             .unwrap();
             fs.forget(file, 1);
         }
-        let result = cancel::run_for(
-            fs.create(root, Name::new("NEW.TXT"), &SetAttr::new()),
-            budget,
-        );
+        if fragmented {
+            for i in 1..=4 {
+                cancel::run_for(
+                    fs.unlink(root, Name::new(&format!("F{i:07}.TXT"))),
+                    usize::MAX,
+                )
+                .unwrap()
+                .unwrap();
+            }
+            let warm = cancel::run_for(
+                fs.create(root, Name::new("WARM.TXT"), &SetAttr::new()),
+                usize::MAX,
+            )
+            .unwrap()
+            .unwrap();
+            fs.forget(warm, 1);
+        }
+        let result = cancel::run_for(fs.create(root, Name::new(name), &SetAttr::new()), budget);
         cancel::run_for(fs.sync(), usize::MAX).unwrap().unwrap();
-        let present = cancel::run_for(fs.lookup(root, Name::new("NEW.TXT")), usize::MAX)
+        let present = cancel::run_for(fs.lookup(root, Name::new(name)), usize::MAX)
             .unwrap()
             .is_ok();
         let created = cancel::run_for(
-            fs.create(root, Name::new("new.txt"), &SetAttr::new()),
+            fs.create(root, Name::new(&name.to_ascii_lowercase()), &SetAttr::new()),
             usize::MAX,
         )
         .unwrap();
@@ -881,7 +906,11 @@ fn append_planning_recovers_cancelled_creation_at_every_await() {
             .unwrap()
             .0
             .into_inner();
-        common::assert_checks_clean(case, &image, &format!("cancelled append budget {budget}"));
+        common::assert_checks_clean(
+            case,
+            &image,
+            &format!("cancelled create budget {budget}, fragmented={fragmented}"),
+        );
         if result.is_some() {
             return;
         }

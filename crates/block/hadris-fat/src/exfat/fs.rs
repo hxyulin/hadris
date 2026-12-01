@@ -17,6 +17,7 @@ use hadris_fat_raw::exfat::{self as raw, ENTRY_SIZE, MAX_SET, NameUnits, RawEntr
 use hadris_fat_raw::name as names;
 
 use crate::exfat::{Geometry, Guid, VolumeLabel, entry_guid, guid_entry, le16, le32, le64};
+use crate::free_slots::FreeSlots;
 use crate::table::{RESERVED, ROOT, Table, entry_name, node_id};
 use crate::{permissions, push_run, read_only_bit};
 use hadris_fat_raw::io::{ChainPos, Held};
@@ -309,8 +310,7 @@ struct Plan {
 struct DirectoryAppend {
     first: u32,
     hashes: alloc::vec::Vec<u16>,
-    slot: u32,
-    hint: ChainPos,
+    free: FreeSlots,
 }
 
 impl DirectoryAppend {
@@ -1136,8 +1136,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         let (node, tag) = created?;
         DirectoryAppend::record(&mut append, Some(hash));
         if let Some(mut index) = append {
-            index.slot = plan.start + 2 + units.entries() as u32;
-            index.hint = plan.hint;
+            index.free.consume(plan.start, 2 + units.entries() as u32, plan.hint);
             self.append = Some(index);
         }
         let id = self.free_id(node.entry, tag).ok_or(ErrorKind::LimitExceeded)?;
@@ -1240,6 +1239,9 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// operation held, unless it linked them. What cannot be finished
     /// because the volume is corrupt is dropped.
     async fn recover(&mut self) -> FsResult<(), D::Error> {
+        if self.pending_set.is_some() || self.pending.is_some() {
+            self.append = None;
+        }
         let result = match self.finish_set().await {
             Ok(()) => self.finish_pending().await,
             Err(err) => Err(err),
@@ -2183,8 +2185,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             && index.first == dir.alloc.first
             && !index.hashes.contains(&hash)
         {
-            let start = index.slot;
-            let hint = index.hint;
+            let (start, hint) = index.free.first_fit(needed);
             let end = u64::from(start + needed) * ENTRY_SIZE as u64;
             let cluster_size = self.vol.geometry().cluster_size();
             if end.div_ceil(cluster_size) * cluster_size > raw::MAX_DIRECTORY_SIZE {
@@ -2203,7 +2204,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         }
         self.append = None;
         let mut append = eligible.then(|| Box::new(DirectoryAppend {
-            first: dir.alloc.first, hashes: alloc::vec::Vec::new(), slot: 0, hint: ChainPos::NONE,
+            first: dir.alloc.first, hashes: alloc::vec::Vec::new(), free: FreeSlots::new(),
         }));
         let mut walk = walk(dir);
         let mut slot = 0u32;
@@ -2238,19 +2239,23 @@ impl<D: BlockDevice> ExFatFs<D> {
                 }
                 false
             } else {
-                let free = entry[0] & raw::IN_USE == 0;
-                if free { append = None; }
-                free
+                entry[0] & raw::IN_USE == 0
             };
             if free {
                 if run_len == 0 {
                     run_start = slot;
+                    if let Some(index) = &mut append {
+                        index.free.begin_run(slot, walk.pos());
+                    }
                 }
                 run_len += 1;
                 if run_len == needed && found.is_none() {
                     found = Some(run_start);
                 }
             } else {
+                if let Some(index) = &mut append && !index.free.record_run(run_len) {
+                    append = None;
+                }
                 run_len = 0;
             }
             slot += advance;
@@ -2259,10 +2264,12 @@ impl<D: BlockDevice> ExFatFs<D> {
             }
         }
         let start = found.unwrap_or(if run_len == 0 { slot } else { run_start });
-        let hint = walk.pos();
+        let mut hint = walk.pos();
         if let Some(mut index) = append {
-            index.slot = start;
-            index.hint = hint;
+            if run_len == 0 {
+                index.free.begin_run(slot, hint);
+            }
+            hint = index.free.first_fit(needed).1;
             self.append = Some(index);
         }
         if found.is_some() {

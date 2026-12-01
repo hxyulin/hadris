@@ -590,3 +590,74 @@ fn mounted_exfat_reuses_dense_directory_append_plans() {
     fs.create(root, name, &attrs).unwrap();
     fs.unmount().unwrap();
 }
+
+#[test]
+fn mounted_fat_and_exfat_reuse_fragmented_directory_slots() {
+    use hadris_fat::exfat::{ExFatOptions, sync::ExFatFs};
+    use hadris_fat::sync::FatFs;
+    use hadris_fs::MountOptions;
+
+    let counts = Cell::new(IoCounts::default());
+    let device = |size| Counted {
+        inner: MemDevice::new(vec![0; size], BlockSize::new(512).unwrap()),
+        counts: &counts,
+        written_blocks: None,
+    };
+
+    let mut fat = device(64 << 20);
+    hadris_fat::sync::format(
+        &mut fat,
+        &hadris_fat::FatOptions::new()
+            .with_kind(hadris_fat::FatKind::Fat32)
+            .with_cluster_size(512),
+    )
+    .unwrap();
+    let mut fat = FatFs::mount(fat, MountOptions::new()).unwrap();
+    check_fragmented_directory(&mut fat, &counts);
+    fat.unmount().unwrap();
+
+    let mut exfat = device(16 << 20);
+    hadris_fat::exfat::sync::format(&mut exfat, &ExFatOptions::new().with_cluster_size(512))
+        .unwrap();
+    let mut exfat = ExFatFs::mount(exfat, MountOptions::new()).unwrap();
+    check_fragmented_directory(&mut exfat, &counts);
+    exfat.unmount().unwrap();
+}
+
+fn check_fragmented_directory(
+    fs: &mut impl hadris_fs::sync::FileSystem<DeviceError = Infallible>,
+    counts: &Cell<IoCounts>,
+) {
+    use hadris_fs::{DirCursor, Name, SetAttr};
+
+    let root = fs.root();
+    let attrs = SetAttr::new();
+    for i in 0..160 {
+        let node = fs
+            .create(root, Name::new(&format!("F{i:03}.TXT")), &attrs)
+            .unwrap();
+        fs.forget(node, 1);
+    }
+    for i in (25..33).chain(93..101) {
+        fs.unlink(root, Name::new(&format!("F{i:03}.TXT"))).unwrap();
+    }
+    let node = fs.create(root, Name::new("WARMUP.TXT"), &attrs).unwrap();
+    fs.forget(node, 1);
+    for i in 0..8 {
+        let text = format!("NEW{i:05X}.BIN");
+        counts.set(IoCounts::default());
+        let node = fs.create(root, Name::new(&text), &attrs).unwrap();
+        assert!(counts.get().read_calls < 25, "{text}: {:?}", counts.get());
+        fs.forget(node, 1);
+    }
+
+    let mut cursor = DirCursor::START;
+    let mut names = Vec::new();
+    while let Some(entry) = fs.readdir(root, cursor).unwrap() {
+        cursor = entry.next_cursor();
+        names.push(entry.name().to_str().unwrap().to_owned());
+    }
+    assert_eq!(&names[24..27], ["F024.TXT", "WARMUP.TXT", "NEW00000.BIN"]);
+    assert_eq!(&names[32..34], ["NEW00006.BIN", "F033.TXT"]);
+    assert_eq!(&names[92..95], ["F092.TXT", "NEW00007.BIN", "F101.TXT"]);
+}

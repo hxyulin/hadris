@@ -242,6 +242,8 @@ extern crate alloc;
 
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 mod cache;
+#[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
+mod free_slots;
 #[cfg(any(feature = "sync", feature = "async"))]
 mod names;
 mod options;

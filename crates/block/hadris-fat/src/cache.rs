@@ -61,9 +61,9 @@ impl CacheOptions {
     /// Caches up to `capacity` parsed entries in one directory's prefix.
     /// Entries are learned during lookups, without an upfront directory scan.
     /// Switching directories replaces the prefix; overflow falls back to scanning
-    /// beyond it. Creations in dense ASCII 8.3 directories also retain a sorted
-    /// name set, bounded by `min(capacity, 2048)` entries, to avoid rescanning.
-    /// Zero (the default) disables directory indexing and this insertion set.
+    /// beyond it. Creation can retain up to `min(capacity, 2048)` names and
+    /// 128 deleted slot runs to avoid rescanning for subsequent creates.
+    /// Zero (the default) disables directory indexing and creation caching.
     pub const fn with_directory_entries(mut self, capacity: usize) -> Self {
         self.directory_entries = capacity;
         self
