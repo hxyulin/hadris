@@ -13,7 +13,7 @@ Each published package owns its version and may be released independently.
 - **hadris-apfs:** The default mount limits retained unpinned metadata and keeps
   nodes pinned by lookups or open handles.
 - **hadris-fat:** FAT and exFAT reuse slot and name information when appending
-  to dense directories, including FAT long names.
+  to dense directories, including FAT long names and hashed short aliases.
 - **hadris-ntfs:** With `alloc`, listings reuse validated index blocks and open
   files retain recent unnamed-data extension records.
 

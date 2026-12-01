@@ -521,10 +521,25 @@ fn mounted_fat_reuses_long_name_append_plans() {
         let node = fs.create(root, Name::new(&text), &attrs).unwrap();
         fs.forget(node, 1);
     }
+    let text = "The final backup document.txt";
+    let alias = |suffix| {
+        let bytes =
+            hadris_fat_raw::short_name::generate(text, suffix, |ch| u8::try_from(ch).ok()).unwrap();
+        let base = std::str::from_utf8(&bytes[..8]).unwrap().trim_end();
+        let ext = std::str::from_utf8(&bytes[8..]).unwrap().trim_end();
+        format!("{base}.{ext}")
+    };
+    for suffix in 1..=5 {
+        let node = fs.create(root, Name::new(&alias(suffix)), &attrs).unwrap();
+        fs.forget(node, 1);
+    }
     counts.set(IoCounts::default());
-    let name = Name::new("The final backup document.txt");
+    let name = Name::new(text);
     let node = fs.create(root, name, &attrs).unwrap();
     assert!(counts.get().read_calls < 20, "{:?}", counts.get());
+    let by_alias = fs.lookup(root, Name::new(&alias(6))).unwrap();
+    assert_eq!(by_alias, node);
+    fs.forget(by_alias, 1);
     fs.forget(node, 1);
     assert_eq!(
         fs.create(root, Name::new("THE FINAL BACKUP DOCUMENT.TXT"), &attrs)

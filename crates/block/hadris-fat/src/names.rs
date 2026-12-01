@@ -134,6 +134,18 @@ pub(crate) fn short_name(
     short_name::generate(text, suffix, |ch| code_page.encode(fold_char(ch, fold)))
 }
 
+pub(crate) fn hashed_short_names<'a>(
+    text: &'a str,
+    code_page: &'a dyn CodePage,
+    fold: fn(u16) -> u16,
+) -> impl Iterator<Item = [u8; 11]> + 'a {
+    (CANDIDATES as u8..=u8::MAX).filter_map(move |suffix| {
+        let mut candidate = short_name(text, suffix, code_page, fold)?;
+        short_name::to_disk(&mut candidate);
+        Some(candidate)
+    })
+}
+
 #[cfg(feature = "alloc")]
 pub(crate) struct Query {
     units: [u16; 24],

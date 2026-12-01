@@ -20,8 +20,8 @@ use hadris_fs::{
 use crate::CacheOptions;
 use crate::cache::{Blocks, ChainCache};
 use crate::names::{
-    CANDIDATES, NewName, Query, apply_attributes, is_exact, permissions, read_only_bit,
-    set_read_only, stamp,
+    CANDIDATES, NewName, Query, apply_attributes, hashed_short_names, is_exact, permissions,
+    read_only_bit, set_read_only, stamp,
 };
 use crate::table::{RESERVED, ROOT, Table, entry_name, node_id};
 use crate::{FatKind, Geometry, RenamePhase, VolumeLabel, push_run};
@@ -1776,7 +1776,9 @@ impl<D: BlockDevice> FatFs<D> {
             let short = if new.lossless && !taken(&new.candidates[0]) {
                 Some(new.candidates[0])
             } else {
-                new.candidates[1..].iter().copied().find(|candidate| !taken(candidate))
+                new.candidates[1..].iter().copied()
+                    .chain(hashed_short_names(text, self.code_page, raw::fold_unicode))
+                    .find(|candidate| !taken(candidate))
             };
             if let Some(short) = short {
                 let start = index.slot;
