@@ -15,11 +15,15 @@ Each published package owns its version and may be released independently.
 - **hadris-fat:** Mounted FAT volumes use bounded append planning for dense
   short-name directories. exFAT indexes the current offsets of moved pinned
   entries.
-- **hadris-iso:** With `alloc`, mounts cache recent directory records and
-  resume a file's multi-extent read. Rock Ridge caches relocation results and
-  builds a bounded hard-link index on demand.
-- **hadris-udf:** With `alloc`, repeated reads reuse the last file entry.
-  Report-only layout discards encoded metadata after validation.
+- **hadris-iso:** With `alloc`, mounts retain bounded read checkpoints across
+  files and index version choices for directory listings. Rock Ridge caches
+  relocation results and builds a bounded hard-link index on demand.
+- **hadris-udf:** With `alloc`, mounts retain bounded file entries and read
+  checkpoints across files. Standalone and bridge writers encode metadata
+  as they write it after validating the layout.
+- **hadris-fs:** `FsStats::known_free_blocks` distinguishes an unknown free
+  block count from a known zero. Write-once UDF mounts can take a verified
+  free block count from the caller's optical drive.
 
 ### Fixed
 

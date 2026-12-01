@@ -312,7 +312,9 @@ subscriber, with or without `std`. It is disabled by default. See the
 ## Optional reader cache
 
 With `alloc`, mounts cache up to two logical metadata sectors and two parsed
-directory records, and retain the last file extent read. Call
+directory records. They also retain up to four extent checkpoints each for
+eight recently read files and discard a file's checkpoints on close. Versioned
+listings index the latest record for each name in the current directory. Call
 `IsoFs::with_cache(CacheOptions::new())` to cache up to eight logical
 metadata sectors and 32 parsed directory records.
 `with_blocks` and `with_records` set independent capacities; zero disables that

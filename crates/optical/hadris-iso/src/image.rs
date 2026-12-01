@@ -1,3 +1,6 @@
+#[cfg(feature = "alloc")]
+use alloc::{collections::BTreeMap, vec::Vec};
+
 use hadris_fs::{
     Capabilities, CaseRule, Charset, DirCursor, DirEntry, ErrorKind, Extent, Field, FileType,
     FsResult, FsStats, Metadata, MountError, MountOptions, Name, NodeId, OpenMode, Owner,
@@ -39,6 +42,10 @@ const MAX_CONTINUATIONS: usize = 256;
 const MAX_CONTINUATION_BYTES: u64 = 4 << 20;
 /// Records of one multi-extent file.
 const MAX_EXTENTS: usize = 1 << 16;
+#[cfg(feature = "alloc")]
+const READ_FILES: usize = 8;
+#[cfg(feature = "alloc")]
+const READ_CHECKPOINTS: usize = 4;
 
 io_transform! {
 
@@ -183,7 +190,9 @@ struct View {
     #[cfg(feature = "alloc")]
     cache: Option<crate::cache::ReaderCache>,
     #[cfg(feature = "alloc")]
-    read_resume: Option<(NodeId, u64, RecordChain)>,
+    read_resume: crate::cache::Entries<[(u64, RecordChain); READ_CHECKPOINTS]>,
+    #[cfg(feature = "alloc")]
+    version_index: Option<VersionIndex>,
 }
 
 /// A directory: where its records are.
@@ -191,6 +200,14 @@ struct View {
 struct Dir {
     start: u64,
     size: u32,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+struct VersionIndex {
+    dir: Dir,
+    // An exact spelling takes precedence over any case-folded match.
+    names: BTreeMap<Vec<u8>, (Option<u16>, u64)>,
 }
 
 /// A record found while walking a directory.
@@ -296,7 +313,9 @@ impl View {
             #[cfg(feature = "alloc")]
             cache: None,
             #[cfg(feature = "alloc")]
-            read_resume: None,
+            read_resume: crate::cache::Entries::new(READ_FILES),
+            #[cfg(feature = "alloc")]
+            version_index: None,
         }
     }
 
@@ -877,6 +896,43 @@ impl View {
         Ok(best.map(|(found, listed, _)| (found, listed)))
     }
 
+    #[cfg(feature = "alloc")]
+    async fn index_versions<D: BlockDevice>(&mut self, dev: &mut D, index: &mut VersionIndex) -> FsResult<(), D::Error> {
+        let mut pos = 0;
+        let mut block = Block::new();
+        let mut buf = [0; 1024];
+        while let Some(found) = self.next_record(dev, index.dir, &mut pos, &mut block).await? {
+            let listed = self.list(dev, &found, &mut buf).await?;
+            self.skip_continuations(dev, index.dir, &mut pos, &mut block, &found.record).await?;
+            let Some(listed) = listed else { continue; };
+            let name = &buf[..listed.len];
+            if let Some((version, offset)) = index.names.get_mut(name) {
+                if version.is_some_and(|prior| listed.version.is_none_or(|new| new > prior)) {
+                    (*version, *offset) = (listed.version, found.offset);
+                }
+            } else {
+                index.names.insert(name.to_vec(), (listed.version, found.offset));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "alloc")]
+    async fn listed_version<D: BlockDevice>(&mut self, dev: &mut D, dir: Dir, name: &[u8]) -> FsResult<Option<u64>, D::Error> {
+        if self.version_index.as_ref().is_none_or(|index| index.dir != dir) {
+            let mut index = VersionIndex { dir, names: BTreeMap::new() };
+            if let Err(err) = self.index_versions(dev, &mut index).await {
+                // The ordinary lookup stops once it finds an exact unversioned name.
+                return match index.names.get(name) {
+                    Some((None, offset)) => Ok(Some(*offset)),
+                    _ => Err(err),
+                };
+            }
+            self.version_index = Some(index);
+        }
+        Ok(self.version_index.as_ref().and_then(|index| index.names.get(name)).map(|(_, offset)| *offset))
+    }
+
     async fn lookup<D: BlockDevice>(&mut self, dev: &mut D, dir: NodeId, name: &Name) -> FsResult<NodeId, D::Error> {
         name.check()?;
         let dir = self.dir_of(dev, dir).await?;
@@ -898,8 +954,12 @@ impl View {
             self.skip_continuations(dev, dir, &mut pos, &mut block, &found.record).await?;
             if let Some(listed) = listed {
                 if listed.version.is_some() && self.has_versions(dev, dir).await? {
-                    let latest = self.find_name(dev, dir, Name::new(&out[..listed.len]), false).await?;
-                    if latest.is_some_and(|(latest, _)| latest.offset != found.offset) { continue; }
+                    let name = &out[..listed.len];
+                    #[cfg(feature = "alloc")]
+                    let latest = self.listed_version(dev, dir, name).await?;
+                    #[cfg(not(feature = "alloc"))]
+                    let latest = self.find_name(dev, dir, Name::new(name), false).await?.map(|(record, _)| record.offset);
+                    if latest.is_some_and(|latest| latest != found.offset) { continue; }
                 }
                 let node = self.listed_id(dev, &found, listed.rr).await?;
                 let meta = if listed.damaged {
@@ -1014,10 +1074,13 @@ impl View {
 
     async fn read<D: BlockDevice>(&mut self, dev: &mut D, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
         #[cfg(feature = "alloc")]
-        let resume = self.read_resume.filter(|(cached, start, _)| *cached == node && *start <= offset);
+        let mut checkpoints = self.read_resume.get(node.get());
+        #[cfg(feature = "alloc")]
+        let resume = checkpoints.iter().flatten().copied()
+            .filter(|(start, _)| *start <= offset).max_by_key(|(start, _)| *start);
         #[cfg(not(feature = "alloc"))]
-        let resume: Option<(NodeId, u64, RecordChain)> = None;
-        let (mut start, mut chain, mut found) = if let Some((_, start, chain)) = resume {
+        let resume: Option<(u64, RecordChain)> = None;
+        let (mut start, mut chain, mut found) = if let Some((start, chain)) = resume {
             (start, chain, Some(chain.current))
         } else {
             let record = self.record_at(dev, node.get()).await.map_err(|err| handle(err, node, self))?;
@@ -1040,7 +1103,13 @@ impl View {
                 let base = self.extent_start(&current.record).ok_or(ErrorKind::Corrupt)?;
                 read_bytes(dev, self.len, base + within, &mut buf[..take]).await?;
                 #[cfg(feature = "alloc")]
-                { self.read_resume = Some((node, start, chain)); }
+                {
+                    let entries = checkpoints.get_or_insert([(start, chain); READ_CHECKPOINTS]);
+                    let index = entries.iter().position(|(prior, _)| *prior == start).unwrap_or(READ_CHECKPOINTS - 1);
+                    entries[..=index].rotate_right(1);
+                    entries[0] = (start, chain);
+                    self.read_resume.insert(node.get(), *entries);
+                }
                 return Ok(take);
             }
             start += len;
@@ -1203,7 +1272,8 @@ impl<D: BlockDevice> IsoFs<D> {
     #[must_use]
     pub fn with_cache(mut self, options: CacheOptions) -> Self {
         self.view.cache = Some(crate::cache::ReaderCache::new(options));
-        self.view.read_resume = None;
+        self.view.read_resume.clear();
+        self.view.version_index = None;
         self
     }
 
@@ -1212,7 +1282,8 @@ impl<D: BlockDevice> IsoFs<D> {
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     pub fn clear_cache(&mut self) {
         self.view.versions = None;
-        self.view.read_resume = None;
+        self.view.read_resume.clear();
+        self.view.version_index = None;
         if let Some(cache) = &mut self.view.cache { cache.clear(); }
     }
 
@@ -1540,9 +1611,7 @@ impl<D: BlockDevice> FileSystem for IsoFs<D> {
     async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
         let _ = node;
         #[cfg(feature = "alloc")]
-        if self.view.read_resume.as_ref().is_some_and(|(cached, _, _)| *cached == node) {
-            self.view.read_resume = None;
-        }
+        self.view.read_resume.remove(node.get());
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use hadris_iso::{IsoOptions, PreparedIso};
 
 use crate::error::Detail;
 use crate::options::UdfOptions;
-use crate::plan::{self, ContentInfo, Plan, SECTOR};
+use crate::plan::{self, ContentInfo, Layout, Plan, SECTOR};
 
 /// Blocks the UDF volume keeps after the last file, before its trailing
 /// anchor, as 2.x did.
@@ -21,7 +21,7 @@ const TAIL: u64 = 257;
 /// Both halves of a bridge image.
 pub(crate) struct BridgePlan<'tree> {
     pub(crate) iso: PreparedIso<'tree>,
-    pub(crate) udf: Plan,
+    pub(crate) udf: Plan<'tree>,
 }
 
 /// The ISO 9660 volume descriptors `opts` writes, the terminator included.
@@ -75,6 +75,7 @@ pub(crate) fn plan_both<'tree>(
     tree: &'tree Tree,
     iso: &IsoOptions,
     udf: &UdfOptions,
+    layout: Layout,
 ) -> Result<BridgePlan<'tree>, PathError> {
     let descriptors = iso_descriptors(iso);
     let bridge = udf.clone().with_min_blocks(0);
@@ -84,7 +85,7 @@ pub(crate) fn plan_both<'tree>(
         &plan::measure(tree, true, false)?,
         false,
         Some(descriptors),
-        plan::Layout::Report,
+        Layout::Report,
     )?;
     let iso = iso
         .clone()
@@ -107,7 +108,7 @@ pub(crate) fn plan_both<'tree>(
         &contents,
         true,
         Some(descriptors),
-        plan::Layout::Write,
+        layout,
     )?;
     Ok(BridgePlan { iso, udf })
 }
@@ -160,5 +161,5 @@ impl BridgePlan<'_> {
     tracing::instrument(target = "hadris::udf", level = "trace", skip_all)
 )]
 pub fn plan_bridge(tree: &Tree, iso: &IsoOptions, udf: &UdfOptions) -> Result<Report, PathError> {
-    Ok(plan_both(tree, iso, udf)?.report())
+    Ok(plan_both(tree, iso, udf, Layout::Report)?.report())
 }

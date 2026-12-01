@@ -64,16 +64,22 @@ pub struct PartitionInfo {
     start: u32,
     len: u32,
     kind: PartitionKind,
+    access_type: u32,
 }
 
 impl PartitionInfo {
-    pub(crate) const fn new(number: u16, start: u32, len: u32) -> Self {
+    pub(crate) const fn new(number: u16, start: u32, len: u32, access_type: u32) -> Self {
         Self {
             number,
             start,
             len,
             kind: PartitionKind::Physical,
+            access_type,
         }
+    }
+
+    pub(crate) const fn access_type(&self) -> u32 {
+        self.access_type
     }
 
     /// The partition number of its Partition Descriptor.
@@ -272,6 +278,7 @@ pub(crate) struct Info {
     pub(crate) len: u64,
     pub(crate) root: Location,
     pub(crate) free_blocks: Option<u64>,
+    pub(crate) recording_space: bool,
     pub(crate) volume: VolumeInfo,
     #[cfg(feature = "alloc")]
     pub(crate) maps: [PartitionMap; MAX_PARTITIONS],

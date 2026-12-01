@@ -244,3 +244,120 @@ macro_rules! enhanced_cases {
 enhanced_cases!(sync, enhanced_names_are_literal_sync, sync_case);
 #[cfg(feature = "async")]
 enhanced_cases!(async_, enhanced_names_are_literal_async, async_case);
+
+#[test]
+fn versioned_listing_avoids_rescanning_for_each_name() {
+    use common::Paths;
+    use hadris_fs::MountOptions;
+    use hadris_fs::sync::FileSystem;
+
+    const COUNT: usize = 256;
+    let mut tree = Tree::new();
+    for index in 0..COUNT {
+        tree.insert(format!("F{index:04}.BIN"), Node::file(Content::empty()))
+            .unwrap();
+    }
+    let mut image = common::image(&tree, &IsoOptions::new());
+    let root = {
+        let fs = hadris_iso::sync::IsoFs::mount(&mut image, MountOptions::new()).unwrap();
+        fs.root().get() as usize
+    };
+    let data = image.get_mut();
+    let len = u32::from_le_bytes(data[root + 10..root + 14].try_into().unwrap()) as usize;
+    let mut pos = root;
+    let mut changed = 0;
+    while pos < root + len {
+        let record = data[pos] as usize;
+        if record == 0 {
+            pos = (pos / 2048 + 1) * 2048;
+            continue;
+        }
+        let name_len = data[pos + 32] as usize;
+        let name = &mut data[pos + 33..pos + 33 + name_len];
+        if name.ends_with(b";1") {
+            name[name_len - 1] = b'2';
+            changed += 1;
+        }
+        pos += record;
+    }
+    assert_eq!(changed, COUNT);
+
+    let dev = Counting {
+        inner: image,
+        reads: 0,
+    };
+    let mut fs = hadris_iso::sync::IsoFs::mount(dev, MountOptions::new()).unwrap();
+    let before = fs.device().reads;
+    assert_eq!(fs.names("/").unwrap().len(), COUNT);
+    let reads = fs.device().reads - before;
+    assert!(
+        reads < COUNT,
+        "listing issued {reads} reads for {COUNT} entries"
+    );
+}
+
+#[test]
+fn interleaved_iso_reads_keep_extent_positions_until_close() {
+    use hadris_fs::sync::FileSystem;
+    use hadris_fs::{MountOptions, Name, OpenMode};
+
+    let dev = Counting {
+        inner: versioned(Namespace::Primary, [3, 2, 1], true),
+        reads: 0,
+    };
+    let mut fs =
+        hadris_iso::sync::IsoFs::mount_namespace(dev, MountOptions::new(), Namespace::Primary)
+            .unwrap()
+            .with_cache(
+                hadris_iso::CacheOptions::new()
+                    .with_blocks(0)
+                    .with_records(0),
+            );
+    let root = fs.root();
+    let first = fs.lookup(root, Name::new("A0.TXT;3")).unwrap();
+    let second = fs.lookup(root, Name::new("A0.TXT;2")).unwrap();
+    fs.open(first, OpenMode::Read).unwrap();
+    fs.open(second, OpenMode::Read).unwrap();
+    let mut byte = [0];
+    assert_eq!(fs.read(first, 1, &mut byte).unwrap(), 1);
+    assert_eq!(byte, [b'3']);
+    assert_eq!(fs.read(second, 0, &mut byte).unwrap(), 1);
+    assert_eq!(byte, [b'2']);
+    let before = fs.device().reads;
+    assert_eq!(fs.read(first, 1, &mut byte).unwrap(), 1);
+    assert_eq!(byte, [b'3']);
+    assert_eq!(fs.device().reads - before, 1);
+    fs.close(first).unwrap();
+    fs.open(first, OpenMode::Read).unwrap();
+    let before = fs.device().reads;
+    assert_eq!(fs.read(first, 1, &mut byte).unwrap(), 1);
+    assert_eq!(fs.device().reads - before, 3);
+}
+
+struct Counting {
+    inner: MemDevice<Vec<u8>>,
+    reads: usize,
+}
+
+impl hadris_io::ErrorType for Counting {
+    type Error = core::convert::Infallible;
+}
+
+impl hadris_storage::sync::BlockDevice for Counting {
+    fn block_size(&self) -> hadris_storage::BlockSize {
+        self.inner.block_size()
+    }
+
+    fn block_count(&self) -> u64 {
+        self.inner.block_count()
+    }
+
+    fn read_blocks(
+        &mut self,
+        first: hadris_storage::BlockIndex,
+        buf: &mut [u8],
+    ) -> Result<(), hadris_io::Error<Self::Error>> {
+        self.reads += 1;
+        self.inner.read_blocks(first, buf)
+    }
+}

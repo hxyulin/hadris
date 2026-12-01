@@ -66,7 +66,7 @@ pub(crate) struct Entries<T> {
     entries: Vec<Entry<T>>,
 }
 impl<T: Copy> Entries<T> {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
             clock: 0,
@@ -103,7 +103,10 @@ impl<T: Copy> Entries<T> {
             *slot = entry;
         }
     }
-    fn clear(&mut self) {
+    pub(crate) fn remove(&mut self, key: u64) {
+        self.entries.retain(|entry| entry.key != key);
+    }
+    pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.clock = 0;
     }

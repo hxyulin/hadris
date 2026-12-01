@@ -6,6 +6,7 @@
 mod common;
 
 use hadris_fs::MountOptions;
+use hadris_fs::sync::FileSystem;
 use std::path::Path;
 use std::process::Command;
 
@@ -157,7 +158,7 @@ fn mkudffs_volumes_read_back() {
 }
 
 #[test]
-fn mkudffs_closed_write_once_volumes_are_clean() {
+fn mkudffs_closed_write_once_volumes_report_recording_state() {
     let Some(mkudffs) = tool(&["mkudffs"], "--help") else {
         return;
     };
@@ -190,6 +191,16 @@ fn mkudffs_closed_write_once_volumes_are_clean() {
         assert_eq!(udf.info().revision().to_string(), revision);
         assert_eq!(udf.was_dirty(), Some(false), "{medium}/{revision}");
         assert!(udf.names("/").unwrap().is_empty(), "{medium}/{revision}");
+        let stats = udf.statfs().unwrap();
+        assert_eq!(stats.known_free_blocks(), None, "{medium}/{revision}");
+        assert_eq!(stats.free_blocks(), 0);
+        udf = udf.with_recording_free_blocks(Some(107));
+        assert_eq!(udf.statfs().unwrap().known_free_blocks(), Some(107));
+        assert_eq!(udf.statfs().unwrap().free_blocks(), 107);
+        udf = udf.with_recording_free_blocks(Some(0));
+        assert_eq!(udf.statfs().unwrap().known_free_blocks(), Some(0));
+        udf = udf.with_recording_free_blocks(None);
+        assert_eq!(udf.statfs().unwrap().known_free_blocks(), None);
     }
 }
 

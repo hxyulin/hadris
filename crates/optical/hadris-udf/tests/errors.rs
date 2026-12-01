@@ -55,6 +55,37 @@ fn unsupported_revisions_are_rejected_before_writing() {
     }
 }
 
+#[test]
+fn invalid_metadata_fails_before_writing() {
+    let mut tree = Tree::new();
+    let far = hadris_fs::DateTime::from_unix_seconds(400_000_000_000).unwrap();
+    tree.insert(
+        "bad-time",
+        Node::file(Content::empty()).with_attrs(SetAttr::new().with_accessed(far)),
+    )
+    .unwrap();
+    let options = UdfOptions::new();
+    let mut device = MemDevice::new(vec![0xa5; 2 << 20], SECTOR);
+
+    let err = hadris_udf::sync::write(&mut device, &tree, &options).unwrap_err();
+    assert_eq!(
+        err.detail().and_then(Detail::from_code),
+        Some(Detail::Timestamp)
+    );
+    assert!(device.get_ref().iter().all(|&byte| byte == 0xa5));
+
+    #[cfg(feature = "bridge")]
+    {
+        let iso = hadris_iso::IsoOptions::new();
+        let err = hadris_udf::sync::write_bridge(&mut device, &tree, &iso, &options).unwrap_err();
+        assert_eq!(
+            err.detail().and_then(Detail::from_code),
+            Some(Detail::Timestamp)
+        );
+        assert!(device.get_ref().iter().all(|&byte| byte == 0xa5));
+    }
+}
+
 fn open_err(bytes: Vec<u8>) -> ErrorKind {
     UdfFs::mount(MemDevice::new(bytes, SECTOR), MountOptions::new())
         .unwrap_err()

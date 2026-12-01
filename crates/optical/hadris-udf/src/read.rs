@@ -1,3 +1,6 @@
+#[cfg(feature = "alloc")]
+use alloc::{boxed::Box, vec::Vec};
+
 use hadris_fs::{
     Capabilities, DirCursor, DirEntry, ErrorKind, Extent, FileType, FsResult, FsStats, Metadata,
     MountError, MountOptions, Name, NodeId, OpenMode, Permissions,
@@ -33,6 +36,11 @@ const MAX_RECOGNITION: u64 = 64;
 const MAX_INTEGRITY: u32 = 1024;
 /// The buffer a directory identifier is read into when it fits.
 const FID_BUFFER: usize = 512;
+#[cfg(feature = "alloc")]
+const READ_FILES: usize = 8;
+#[cfg(feature = "alloc")]
+const READ_CHECKPOINTS: usize = 4;
+const WRITE_ONCE: u32 = 2;
 
 #[derive(Debug)]
 struct DirectoryWindow {
@@ -95,6 +103,38 @@ struct Resume {
     /// The byte of the data the next piece starts at.
     offset: u64,
     location: Option<u32>,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+struct FileRead {
+    icb: Box<Icb>,
+    checkpoints: [Resume; READ_CHECKPOINTS],
+}
+
+#[cfg(feature = "alloc")]
+impl FileRead {
+    fn checkpoint(&self, offset: u64) -> Resume {
+        self.checkpoints
+            .iter()
+            .copied()
+            .filter(|mark| mark.icb.is_some() && mark.offset <= offset)
+            .max_by_key(|mark| mark.offset)
+            .unwrap_or_default()
+    }
+
+    fn remember(&mut self, mark: Resume) {
+        if mark.icb.is_none() {
+            return;
+        }
+        let index = self
+            .checkpoints
+            .iter()
+            .position(|prior| prior.icb.is_some() && prior.offset == mark.offset)
+            .unwrap_or(READ_CHECKPOINTS - 1);
+        self.checkpoints[..=index].rotate_right(1);
+        self.checkpoints[0] = mark;
+    }
 }
 
 /// A File Identifier Descriptor found in a directory.
@@ -496,7 +536,7 @@ async fn sequence<D: BlockDevice>(
             }
             tag::PARTITION => {
                 let pd: raw::PartitionDescriptor = bytemuck::pod_read_unaligned(&data[..512]);
-                let part = PartitionInfo::new(pd.number.get(), pd.start.get(), pd.length.get());
+                let part = PartitionInfo::new(pd.number.get(), pd.start.get(), pd.length.get(), pd.access_type.get());
                 let count = found.partition_count;
                 match found.partitions[..count].iter_mut().find(|(n, _, _)| *n == part.number()) {
                     Some(slot) if number >= slot.1 => *slot = (part.number(), number, part),
@@ -721,7 +761,7 @@ async fn metadata_spans<D: BlockDevice>(
     let mut file = 0;
     let mut walk = Walk::new(&icb);
     while file < blocks {
-        let piece = walk.next(info, dev, &icb).await?.ok_or_else(bad)?;
+        let (piece, _) = walk.next(info, dev, &icb).await?.ok_or_else(bad)?;
         if piece.len() % bs != 0 { return Err(bad()); }
         let len = ((piece.len() / bs) as u32).min(blocks - file);
         if let Piece::Disk { mut location, .. } = piece {
@@ -903,6 +943,7 @@ async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<
         len,
         root: Location { partition: 0, block: 0 },
         free_blocks: None,
+        recording_space: partitions[..count].iter().any(|p| p.access_type() == WRITE_ONCE || p.kind() == PartitionKind::Virtual),
         #[cfg(feature = "alloc")]
         maps: core::array::from_fn(|_| Default::default()),
         volume: VolumeInfo {
@@ -941,7 +982,9 @@ async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<
         return Err(Detail::FileSet.corrupt());
     }
     let integrity = integrity(dev, len, block_size, lvd.integrity_sequence, info.partitions()).await;
-    info.free_blocks = integrity.free;
+    if !info.recording_space {
+        info.free_blocks = integrity.free;
+    }
     #[cfg(feature = "alloc")]
     let dirty = if info.partitions().iter().any(|p| p.kind() == PartitionKind::Virtual) {
         // UDF 2.60 §6.11.2.1 uses the last recorded VAT, even with an Open LVID.
@@ -1002,7 +1045,7 @@ impl Walk {
     }
 
     /// Where the walk of `icb` stands, before the piece at byte `offset`.
-    fn mark(&self, icb: &Icb, offset: u64) -> Resume {
+    fn mark(&self, icb: &Icb) -> Resume {
         Resume {
             icb: Some(icb.at),
             aed_at: self.aed_at,
@@ -1010,7 +1053,7 @@ impl Walk {
             end: self.end,
             steps: self.steps,
             hops: self.hops,
-            offset,
+            offset: 0,
             location: None,
         }
     }
@@ -1031,8 +1074,8 @@ impl Walk {
         Ok(end)
     }
 
-    /// The next stretch of data, or `None` after the last descriptor.
-    async fn next<D: BlockDevice>(&mut self, info: &Info, dev: &mut D, icb: &Icb) -> Result<Option<Piece>, Error<D::Error>> {
+    /// The next stretch of data and its descriptor position.
+    async fn next<D: BlockDevice>(&mut self, info: &Info, dev: &mut D, icb: &Icb) -> Result<Option<(Piece, Resume)>, Error<D::Error>> {
         if icb.flags.contains(IcbFlags::TRANSFORMED) {
             return Err(Detail::AllocationDescriptor.error(ErrorKind::Unsupported));
         }
@@ -1041,10 +1084,11 @@ impl Walk {
             if self.done {
                 return Ok(None);
             }
+            let mark = self.mark(icb);
             let size = match icb.allocation() {
                 allocation::EMBEDDED => {
                     self.done = true;
-                    return Ok(Some(Piece::Embedded { start: icb.ad_start, len: icb.ad_len }));
+                    return Ok(Some((Piece::Embedded { start: icb.ad_start, len: icb.ad_len }, mark)));
                 }
                 allocation::SHORT => 8,
                 allocation::LONG => 16,
@@ -1119,16 +1163,16 @@ impl Walk {
                 extent::RECORDED => {
                     info.check_range(at, length)?;
                     if information != 0 {
-                        return Ok(Some(Piece::Disk { location: at, len: u64::from(information) }));
+                        return Ok(Some((Piece::Disk { location: at, len: u64::from(information) }, mark)));
                     }
                 }
                 extent::ALLOCATED => {
                     let location = info.check_range::<D::Error>(at, length).is_ok().then_some(at);
                     if information != 0 {
-                        return Ok(Some(Piece::Zero { len: u64::from(information), location }));
+                        return Ok(Some((Piece::Zero { len: u64::from(information), location }, mark)));
                     }
                 }
-                _ if information != 0 => return Ok(Some(Piece::Zero { len: u64::from(information), location: None })),
+                _ if information != 0 => return Ok(Some((Piece::Zero { len: u64::from(information), location: None }, mark))),
                 _ => {}
             }
         }
@@ -1166,8 +1210,7 @@ async fn read_stream_window<D: BlockDevice>(
     let mut pos = walk.resume(info, dev, icb, resume, offset).await?;
     let mut done = 0usize;
     while done < want {
-        let mark = walk.mark(icb, pos);
-        let Some(piece) = walk.next(info, dev, icb).await? else {
+        let Some((piece, mark)) = walk.next(info, dev, icb).await? else {
             return Err(Detail::AllocationDescriptor.corrupt());
         };
         let len = piece.len();
@@ -1175,6 +1218,7 @@ async fn read_stream_window<D: BlockDevice>(
         if at < pos + len {
             if done == 0 {
                 *resume = mark;
+                resume.offset = pos;
                 resume.location = match piece {
                     Piece::Disk { location, .. } => location.block.checked_add(((at - pos) / u64::from(info.block_size)) as u32),
                     Piece::Embedded { .. } => Some(icb.at.block),
@@ -1377,9 +1421,10 @@ async fn link_target<D: BlockDevice>(info: &Info, dev: &mut D, icb: &Icb, out: &
 
 /// An open UDF volume on a block device.
 ///
-/// It reads the volume structures once, when opened, and needs no
-/// allocator. A fixed 4 KiB directory-sector buffer reuses identifier bytes;
-/// file data and file entries are read directly. It implements the
+/// It reads the volume structures once at mount. A fixed 4 KiB
+/// directory-sector buffer reuses identifier bytes. With `alloc`, the
+/// reader also caches recent file entries and allocation checkpoints.
+/// File payloads are read directly. The mount implements the
 /// `hadris_fs` `FileSystem` trait read-only:
 /// node ids are ICB locations, so they are stable and `forget` does nothing; a directory's id is the id its
 /// name in the parent lists, and hard links share one id. An id outside
@@ -1409,10 +1454,10 @@ pub struct UdfFs<D> {
     info: Info,
     /// The walk of the directory read last.
     dir_walk: Resume,
-    /// The walk of the file read last.
+    #[cfg(not(feature = "alloc"))]
     file_walk: Resume,
     #[cfg(feature = "alloc")]
-    file_icb: Option<alloc::boxed::Box<Icb>>,
+    file_reads: Vec<FileRead>,
     directory_window: DirectoryWindow,
 }
 
@@ -1436,9 +1481,11 @@ impl<D: BlockDevice> UdfFs<D> {
     pub async fn mount(mut dev: D, options: MountOptions) -> Result<Self, MountError<D, D::Error>> {
         match mount(&mut dev, options.is_backup_boot()).await {
             Ok(info) => Ok(Self {
-                dev, info, dir_walk: Resume::default(), file_walk: Resume::default(),
+                dev, info, dir_walk: Resume::default(),
+                #[cfg(not(feature = "alloc"))]
+                file_walk: Resume::default(),
                 #[cfg(feature = "alloc")]
-                file_icb: None,
+                file_reads: Vec::new(),
                 directory_window: DirectoryWindow::new(),
             }),
             Err(err) => Err(MountError::new(err, dev)),
@@ -1471,6 +1518,22 @@ impl<D: BlockDevice> UdfFs<D> {
     /// but the recording end and dirty state are unknown.
     pub fn was_dirty(&self) -> Option<bool> {
         self.info.volume.was_dirty
+    }
+
+    /// Supplies the drive's known remaining writable capacity for this volume.
+    ///
+    /// Use logical blocks of the size reported by [`VolumeInfo::block_size`].
+    /// For a sequential optical recording, this can come from verified MMC
+    /// track and disc information. Use `Some(0)` for a confirmed full or
+    /// finalized recording and `None` when no count is available. Image
+    /// length and the write-once integrity table cannot supply this count.
+    /// This has no effect on volumes that use an integrity-table count.
+    #[must_use]
+    pub fn with_recording_free_blocks(mut self, blocks: Option<u64>) -> Self {
+        if self.info.recording_space {
+            self.info.free_blocks = blocks;
+        }
+        self
     }
 
     /// Reads `buf.len()` bytes from byte `offset` of the device.
@@ -1544,7 +1607,7 @@ impl<D: BlockDevice> UdfFs<D> {
         let mut pos = 0u64;
         let mut count = 0;
         while pos < icb.size {
-            let Some(piece) = walk.next(&self.info, &mut self.dev, &icb).await? else {
+            let Some((piece, _)) = walk.next(&self.info, &mut self.dev, &icb).await? else {
                 return Err(Detail::AllocationDescriptor.corrupt());
             };
             let len = piece.len().min(icb.size - pos);
@@ -1619,14 +1682,14 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
         self.info.root.id()
     }
 
-    /// The partitions' size, and the free space a closed integrity
-    /// descriptor records.
+    /// The partitions' size, and free space from a closed integrity
+    /// descriptor or from the drive for a write-once recording.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all))]
     async fn statfs(&mut self) -> FsResult<FsStats, D::Error> {
         let total = self.info.partitions().iter()
             .filter(|p| matches!(p.kind(), PartitionKind::Physical | PartitionKind::Sparable))
             .map(|p| u64::from(p.len())).sum();
-        Ok(FsStats::new(total, self.info.free_blocks.unwrap_or(0), self.info.block_size))
+        Ok(FsStats::new(total, 0, self.info.block_size).with_free_blocks(self.info.free_blocks))
     }
 
     /// The logical volume identifier.
@@ -1753,13 +1816,12 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all, fields(node = ?node)))]
     async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
+        #[cfg(not(feature = "alloc"))]
         if self.file_walk.icb.is_some_and(|at| at.id() == node) {
             self.file_walk = Resume::default();
         }
         #[cfg(feature = "alloc")]
-        if self.file_icb.as_ref().is_some_and(|icb| icb.at.id() == node) {
-            self.file_icb = None;
-        }
+        self.file_reads.retain(|file| file.icb.at.id() != node);
         Ok(())
     }
 
@@ -1770,12 +1832,23 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
         #[cfg(not(feature = "alloc"))]
         let icb = &self.icb(node).await?;
         #[cfg(feature = "alloc")]
-        let icb = {
+        let (index, icb) = {
             let at = self.icb_location(node)?;
-            match &mut self.file_icb {
-                Some(icb) if icb.at == at => &**icb,
-                slot => &**slot.insert(alloc::boxed::Box::new(icb_at(&self.info, &mut self.dev, at).await?)),
-            }
+            let index = match self.file_reads.iter().position(|file| file.icb.at == at) {
+                Some(index) => index,
+                None => {
+                    let icb = icb_at(&self.info, &mut self.dev, at).await?;
+                    if self.file_reads.len() == READ_FILES {
+                        self.file_reads.remove(0);
+                    }
+                    self.file_reads.push(FileRead {
+                        icb: Box::new(icb),
+                        checkpoints: [Resume::default(); READ_CHECKPOINTS],
+                    });
+                    self.file_reads.len() - 1
+                }
+            };
+            (index, &*self.file_reads[index].icb)
         };
         match icb.fs_type() {
             Some(FileType::Dir) => return Err(ErrorKind::IsADirectory.into()),
@@ -1783,7 +1856,16 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
             None => return Err(Detail::Icb.corrupt()),
             _ => {}
         }
-        read_stream(&self.info, &mut self.dev, icb, &mut self.file_walk, offset, buf).await
+        #[cfg(not(feature = "alloc"))]
+        { read_stream(&self.info, &mut self.dev, icb, &mut self.file_walk, offset, buf).await }
+        #[cfg(feature = "alloc")]
+        {
+            let mut resume = self.file_reads[index].checkpoint(offset);
+            let n = read_stream(&self.info, &mut self.dev, icb, &mut resume, offset, buf).await?;
+            self.file_reads[index].remember(resume);
+            self.file_reads[index..].rotate_left(1);
+            Ok(n)
+        }
     }
 }
 

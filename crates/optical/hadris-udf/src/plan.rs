@@ -52,25 +52,24 @@ pub(crate) struct ContentInfo {
 }
 
 /// A run of blocks the emitter writes.
-#[derive(Debug)]
-pub(crate) enum Region {
-    Bytes { block: u64, data: Vec<u8> },
-    File { block: u64, path: Vec<u8>, len: u64 },
+pub(crate) struct Region {
+    pub(crate) block: u64,
+    pub(crate) blocks: u64,
+    pub(crate) kind: RegionKind,
 }
 
-impl Region {
-    pub(crate) fn block(&self) -> u64 {
-        match self {
-            Region::Bytes { block, .. } | Region::File { block, .. } => *block,
-        }
-    }
-
-    pub(crate) fn blocks(&self) -> u64 {
-        match self {
-            Region::Bytes { data, .. } => (data.len() as u64).div_ceil(SECTOR as u64),
-            Region::File { len, .. } => len.div_ceil(SECTOR as u64),
-        }
-    }
+#[derive(Clone, Copy)]
+pub(crate) enum RegionKind {
+    Recognition,
+    Anchor,
+    Sequence,
+    Integrity,
+    FileSet,
+    DirectoryEntry(usize),
+    Identifiers(usize),
+    FileEntry(usize),
+    Symlink(usize),
+    File(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +78,9 @@ pub(crate) enum Layout {
     Write,
 }
 
-pub(crate) struct Plan {
+pub(crate) struct Plan<'tree> {
+    encoder: Option<Encoder<'tree>>,
+    partition_len: u32,
     pub(crate) regions: Vec<Region>,
     pub(crate) total_blocks: u64,
     /// The block after the last one the writer allocates in the partition
@@ -128,22 +129,27 @@ fn block_of(value: u64) -> PlanResult<u32> {
     u32::try_from(value).map_err(|_| too_large())
 }
 
-struct Planner<'a> {
-    opts: &'a UdfOptions,
-    /// The identifiers, by `UdfId`, defaults resolved.
-    ids: [String; 4],
-    contents: &'a BTreeMap<usize, ContentInfo>,
+struct Planner<'tree, 'contents> {
+    contents: &'contents BTreeMap<usize, ContentInfo>,
     measured: bool,
-    now: Timestamp,
-    version: u16,
     next: u64,
     unique: u64,
-    dirs: Vec<Dir<'a>>,
-    nodes: Vec<Node<'a>>,
+    dirs: Vec<Dir<'tree>>,
+    nodes: Vec<Node<'tree>>,
     by_id: BTreeMap<usize, usize>,
     warnings: Vec<Warning>,
     /// Nodes that set a creation time, and nodes that set attributes.
     dropped: [u64; 2],
+}
+
+struct Encoder<'tree> {
+    ids: [String; 4],
+    revision: UdfRevision,
+    now: Timestamp,
+    version: u16,
+    unique: u64,
+    dirs: Vec<Dir<'tree>>,
+    nodes: Vec<Node<'tree>>,
 }
 
 /// The CS0 encoding of a tree name. A name that is not UTF-8 gets U+FFFD
@@ -190,7 +196,7 @@ fn join(parent: &[u8], name: &Name) -> Vec<u8> {
     path
 }
 
-impl<'a> Planner<'a> {
+impl<'a> Planner<'a, '_> {
     fn alloc(&mut self, blocks: u64) -> PlanResult<u32> {
         let block = block_of(self.next)?;
         self.next = self.next.checked_add(blocks).ok_or_else(too_large)?;
@@ -389,9 +395,9 @@ fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
     buf[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
-impl Planner<'_> {
+impl Encoder<'_> {
     fn revision(&self) -> [u8; 2] {
-        self.opts.revision().to_raw().to_le_bytes()
+        self.revision.to_raw().to_le_bytes()
     }
 
     fn domain(&self, buf: &mut [u8]) {
@@ -458,7 +464,7 @@ impl Planner<'_> {
         let mut buf = self.sector();
         put(&mut buf, 16, &2u32.to_le_bytes());
         put(&mut buf, 20, &1u16.to_le_bytes());
-        let contents: &[u8] = if self.opts.revision().is_nsr03() {
+        let contents: &[u8] = if self.revision.is_nsr03() {
             b"+NSR03"
         } else {
             b"+NSR02"
@@ -569,16 +575,15 @@ impl Planner<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn file_entry(
+    fn entry_header(
         &self,
-        location: u32,
         kind: u8,
         meta: &SetAttr,
         links: usize,
         len: u64,
         ads: &[ShortAd],
         unique: u64,
-    ) -> PlanResult<Vec<u8>> {
+    ) -> PlanResult<raw::FileEntry> {
         if ads.len() > MAX_ADS {
             return Err(ErrorKind::FileTooLarge.into());
         }
@@ -586,7 +591,7 @@ impl Planner<'_> {
             Some(mode) => volume::permissions_of(mode.bits()),
             None => (0x7FFF, IcbFlags::empty()),
         };
-        let fe = raw::FileEntry {
+        Ok(raw::FileEntry {
             tag: Tag::default(),
             icb_tag: raw::IcbTag {
                 strategy: U16Le::new(4),
@@ -610,19 +615,22 @@ impl Planner<'_> {
             ),
             accessed: self.timestamp(meta.accessed())?,
             modified: self.timestamp(meta.modified())?,
-            attributes_changed: self.timestamp(None)?,
+            attributes_changed: self.now,
             checkpoint: U32Le::new(1),
             extended_attribute_icb: raw::LongAd::default(),
             implementation: EntityId::new(IMPLEMENTATION),
             unique_id: U64Le::new(unique),
             extended_attributes_length: U32Le::new(0),
             allocation_descriptors_length: U32Le::new((ads.len() * 8) as u32),
-        };
+        })
+    }
+
+    fn file_entry(&self, location: u32, entry: &raw::FileEntry, ads: &[ShortAd]) -> Vec<u8> {
         let mut buf = self.sector();
-        put(&mut buf, 0, bytemuck::bytes_of(&fe));
+        put(&mut buf, 0, bytemuck::bytes_of(entry));
         put(&mut buf, 176, bytemuck::cast_slice(ads));
         self.seal(&mut buf, tag::FILE_ENTRY, location, 176 + ads.len() * 8);
-        Ok(buf)
+        buf
     }
 
     fn identifier(
@@ -634,7 +642,7 @@ impl Planner<'_> {
         name: &[u8],
     ) -> Vec<u8> {
         let mut implementation_use = [0u8; 6];
-        if self.opts.revision().is_nsr03() {
+        if self.revision.is_nsr03() {
             implementation_use[2..].copy_from_slice(&(unique as u32).to_le_bytes());
         }
         let fid = raw::FileIdentifierDescriptor {
@@ -666,7 +674,7 @@ impl Planner<'_> {
         buf
     }
 
-    fn directory(&self, dir: &Dir<'_>) -> PlanResult<(Vec<u8>, Vec<u8>)> {
+    fn identifiers(&self, dir: &Dir<'_>) -> Vec<u8> {
         let parent = &self.dirs[dir.parent];
         let mut fids = Vec::with_capacity(dir.fid_bytes);
         let location = |len: usize| dir.fid_block + (len / SECTOR) as u32;
@@ -697,21 +705,127 @@ impl Planner<'_> {
                 name,
             ));
         }
+        fids.resize(fids.len().div_ceil(SECTOR) * SECTOR, 0);
+        fids
+    }
+
+    fn directory_entry(&self, dir: &Dir<'_>) -> PlanResult<(raw::FileEntry, [ShortAd; 1])> {
+        let len = u32::try_from(dir.fid_bytes)
+            .ok()
+            .filter(|&len| len < 1 << 30)
+            .ok_or(ErrorKind::FileTooLarge)?;
         let ads = [ShortAd {
-            length: U32Le::new(dir.fid_bytes as u32),
+            length: U32Le::new(len),
             position: U32Le::new(dir.fid_block),
         }];
-        let entry = self.file_entry(
-            dir.icb,
+        let entry = self.entry_header(
             file_type::DIRECTORY,
             dir.node.node().attrs(),
             1 + dir.dirs.len(),
-            dir.fid_bytes as u64,
+            u64::from(len),
             &ads,
             dir.unique,
         )?;
-        fids.resize(fids.len().div_ceil(SECTOR) * SECTOR, 0);
-        Ok((entry, fids))
+        Ok((entry, ads))
+    }
+
+    fn node_entry(&self, node: &Node<'_>) -> PlanResult<(raw::FileEntry, Vec<ShortAd>)> {
+        let mut ads = Vec::new();
+        let len = match &node.data {
+            Data::None => 0,
+            Data::Written { block, len } => {
+                short_ads(*block, *len, &mut ads)?;
+                *len
+            }
+            Data::Stored(extents) => {
+                let mut size = 0;
+                for &(block, len) in extents {
+                    short_ads(block, len, &mut ads)?;
+                    size += len;
+                }
+                size
+            }
+            Data::Symlink { block, bytes } => {
+                short_ads(*block, bytes.len() as u64, &mut ads)?;
+                bytes.len() as u64
+            }
+        };
+        let entry = self.entry_header(
+            node.file_type,
+            node.node.node().attrs(),
+            node.node.links(),
+            len,
+            &ads,
+            node.unique,
+        )?;
+        Ok((entry, ads))
+    }
+}
+
+impl Plan<'_> {
+    pub(crate) fn file(&self, index: usize) -> (&[u8], u64) {
+        let node = &self.encoder().nodes[index];
+        let Data::Written { len, .. } = node.data else {
+            unreachable!("file region must refer to written content");
+        };
+        (&node.path, len)
+    }
+
+    fn encoder(&self) -> &Encoder<'_> {
+        self.encoder
+            .as_ref()
+            .expect("write layout must keep the encoder")
+    }
+
+    pub(crate) fn encode(&self, region: &Region) -> PlanResult<Vec<u8>> {
+        let encoder = self.encoder();
+        let block = region.block as u32;
+        let bytes = match region.kind {
+            RegionKind::Recognition => {
+                let nsr = if encoder.revision.is_nsr03() {
+                    raw::vsd::NSR03
+                } else {
+                    raw::vsd::NSR02
+                };
+                let mut bytes = Vec::with_capacity(3 * SECTOR);
+                for id in [raw::vsd::BEA01, nsr, raw::vsd::TEA01] {
+                    bytes.extend_from_slice(bytemuck::bytes_of(
+                        &raw::VolumeStructureDescriptor::new(id),
+                    ));
+                }
+                bytes
+            }
+            RegionKind::Anchor => encoder.anchor(block),
+            RegionKind::Sequence => encoder.sequence(block, self.partition_len),
+            RegionKind::Integrity => encoder.integrity(self.partition_len),
+            RegionKind::FileSet => {
+                let mut data = encoder.file_set(encoder.dirs[0].icb);
+                data.extend(encoder.terminating(1));
+                data
+            }
+            RegionKind::DirectoryEntry(index) => {
+                let dir = &encoder.dirs[index];
+                let (entry, ads) = encoder.directory_entry(dir)?;
+                encoder.file_entry(dir.icb, &entry, &ads)
+            }
+            RegionKind::Identifiers(index) => encoder.identifiers(&encoder.dirs[index]),
+            RegionKind::FileEntry(index) => {
+                let node = &encoder.nodes[index];
+                let (entry, ads) = encoder.node_entry(node)?;
+                encoder.file_entry(node.icb, &entry, &ads)
+            }
+            RegionKind::Symlink(index) => {
+                let Data::Symlink { bytes, .. } = &encoder.nodes[index].data else {
+                    unreachable!("symlink region must refer to a symlink");
+                };
+                let mut data = bytes.clone();
+                data.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);
+                data
+            }
+            RegionKind::File(_) => unreachable!("file data is streamed by the writer"),
+        };
+        debug_assert_eq!(bytes.len() as u64, region.blocks * SECTOR as u64);
+        Ok(bytes)
     }
 }
 
@@ -830,14 +944,14 @@ fn identifiers(tree: &Tree, opts: &UdfOptions) -> PlanResult<[String; 4]> {
 /// length of every file, or, for a bridge volume, the stored extents;
 /// without `measured`, files missing from it get no data. `bridge` is the
 /// number of ISO 9660 volume descriptors a bridge volume follows.
-pub(crate) fn lay_out(
-    tree: &Tree,
+pub(crate) fn lay_out<'tree>(
+    tree: &'tree Tree,
     opts: &UdfOptions,
     contents: &BTreeMap<usize, ContentInfo>,
     measured: bool,
     bridge: Option<u32>,
     layout: Layout,
-) -> PlanResult<Plan> {
+) -> PlanResult<Plan<'tree>> {
     if matches!(opts.revision(), UdfRevision::V2_50 | UdfRevision::V2_60) {
         return Err(Detail::PartitionMap.error(ErrorKind::Unsupported));
     }
@@ -850,12 +964,8 @@ pub(crate) fn lay_out(
     let ids = identifiers(tree, opts)?;
     let now = time::from_datetime(opts.time()).ok_or(Detail::Timestamp.invalid())?;
     let mut planner = Planner {
-        opts,
-        ids,
         contents,
         measured,
-        now,
-        version: if opts.revision().is_nsr03() { 3 } else { 2 },
         next: u64::from(FILE_SET_BLOCKS),
         unique: 16,
         dirs: Vec::new(),
@@ -898,121 +1008,82 @@ pub(crate) fn lay_out(
     block_of(total)?;
     let partition_len = anchor - PARTITION_START;
 
+    let encoder = Encoder {
+        ids,
+        revision: opts.revision(),
+        now,
+        version: if opts.revision().is_nsr03() { 3 } else { 2 },
+        unique: planner.unique,
+        dirs: planner.dirs,
+        nodes: planner.nodes,
+    };
     let mut regions = Vec::new();
-    let mut push = |region| {
+    let mut push = |block, blocks, kind| {
         if matches!(layout, Layout::Write) {
-            regions.push(region);
+            regions.push(Region {
+                block,
+                blocks,
+                kind,
+            });
         }
     };
     let recognition = u64::from(bridge.unwrap_or(0));
-    let nsr = if opts.revision().is_nsr03() {
-        raw::vsd::NSR03
-    } else {
-        raw::vsd::NSR02
-    };
-    let mut vrs = Vec::with_capacity(3 * SECTOR);
-    for id in [raw::vsd::BEA01, nsr, raw::vsd::TEA01] {
-        vrs.extend_from_slice(bytemuck::bytes_of(&raw::VolumeStructureDescriptor::new(id)));
-    }
-    push(Region::Bytes {
-        block: raw::VRS_START + recognition,
-        data: vrs,
-    });
-    push(Region::Bytes {
-        block: u64::from(raw::ANCHOR_BLOCK),
-        data: planner.anchor(raw::ANCHOR_BLOCK),
-    });
-    push(Region::Bytes {
-        block: u64::from(MAIN_SEQUENCE),
-        data: planner.sequence(MAIN_SEQUENCE, partition_len),
-    });
-    push(Region::Bytes {
-        block: u64::from(RESERVE_SEQUENCE),
-        data: planner.sequence(RESERVE_SEQUENCE, partition_len),
-    });
-    push(Region::Bytes {
-        block: u64::from(INTEGRITY),
-        data: planner.integrity(partition_len),
-    });
-    let root_icb = planner.dirs[0].icb;
-    let mut file_set = planner.file_set(root_icb);
-    file_set.extend(planner.terminating(1));
-    push(Region::Bytes {
-        block: u64::from(PARTITION_START),
-        data: file_set,
-    });
-
+    push(raw::VRS_START + recognition, 3, RegionKind::Recognition);
+    push(u64::from(raw::ANCHOR_BLOCK), 1, RegionKind::Anchor);
+    push(u64::from(MAIN_SEQUENCE), 6, RegionKind::Sequence);
+    push(u64::from(RESERVE_SEQUENCE), 6, RegionKind::Sequence);
+    push(u64::from(INTEGRITY), 1, RegionKind::Integrity);
+    push(
+        u64::from(PARTITION_START),
+        u64::from(FILE_SET_BLOCKS),
+        RegionKind::FileSet,
+    );
     let base = u64::from(PARTITION_START);
-    for dir in &planner.dirs {
-        let (entry, fids) = planner.directory(dir)?;
-        push(Region::Bytes {
-            block: base + u64::from(dir.icb),
-            data: entry,
-        });
-        push(Region::Bytes {
-            block: base + u64::from(dir.fid_block),
-            data: fids,
-        });
+    for (index, dir) in encoder.dirs.iter().enumerate() {
+        encoder.directory_entry(dir)?;
+        push(
+            base + u64::from(dir.icb),
+            1,
+            RegionKind::DirectoryEntry(index),
+        );
+        push(
+            base + u64::from(dir.fid_block),
+            (dir.fid_bytes as u64).div_ceil(SECTOR as u64),
+            RegionKind::Identifiers(index),
+        );
     }
     let mut extents: BTreeMap<usize, Vec<Extent>> = BTreeMap::new();
-    for node in &planner.nodes {
-        let mut ads = Vec::new();
-        let len = match &node.data {
-            Data::None => 0,
+    for (index, node) in encoder.nodes.iter().enumerate() {
+        encoder.node_entry(node)?;
+        match &node.data {
             Data::Written { block, len } => {
-                short_ads(*block, *len, &mut ads)?;
-                push(Region::File {
-                    block: base + u64::from(*block),
-                    path: node.path.clone(),
-                    len: *len,
-                });
-                extents.insert(
-                    node.node.id(),
-                    vec![Extent::new(
-                        (base + u64::from(*block)) * SECTOR as u64,
-                        *len,
-                    )],
-                );
-                *len
+                let at = base + u64::from(*block);
+                push(at, len.div_ceil(SECTOR as u64), RegionKind::File(index));
+                extents.insert(node.node.id(), vec![Extent::new(at * SECTOR as u64, *len)]);
             }
             Data::Stored(stored) => {
-                let mut list = Vec::new();
-                for &(block, len) in stored {
-                    short_ads(block, len, &mut ads)?;
-                    list.push(Extent::new((base + u64::from(block)) * SECTOR as u64, len));
-                }
+                let list = stored
+                    .iter()
+                    .map(|&(block, len)| {
+                        Extent::new((base + u64::from(block)) * SECTOR as u64, len)
+                    })
+                    .collect();
                 extents.insert(node.node.id(), list);
-                stored.iter().map(|(_, len)| len).sum()
             }
             Data::Symlink { block, bytes } => {
-                short_ads(*block, bytes.len() as u64, &mut ads)?;
-                push(Region::Bytes {
-                    block: base + u64::from(*block),
-                    data: bytes.clone(),
-                });
-                bytes.len() as u64
+                push(
+                    base + u64::from(*block),
+                    (bytes.len() as u64).div_ceil(SECTOR as u64),
+                    RegionKind::Symlink(index),
+                );
             }
-        };
-        let entry = planner.file_entry(
-            node.icb,
-            node.file_type,
-            node.node.node().attrs(),
-            node.node.links(),
-            len,
-            &ads,
-            node.unique,
-        )?;
-        push(Region::Bytes {
-            block: base + u64::from(node.icb),
-            data: entry,
-        });
+            Data::None => {}
+        }
+        push(base + u64::from(node.icb), 1, RegionKind::FileEntry(index));
     }
-    push(Region::Bytes {
-        block: u64::from(anchor),
-        data: planner.anchor(anchor),
-    });
+    push(u64::from(anchor), 1, RegionKind::Anchor);
     let fill_gaps = bridge.is_none();
-    regions.sort_by_key(Region::block);
+    regions.sort_by_key(|region| region.block);
 
     let mut report = Report::new();
     report.set_size(total * SECTOR as u64);
@@ -1031,6 +1102,8 @@ pub(crate) fn lay_out(
     }
     collect_paths(tree.root(), &extents, &mut report);
     Ok(Plan {
+        encoder: matches!(layout, Layout::Write).then_some(encoder),
+        partition_len,
         regions,
         total_blocks: total,
         allocated_end,
@@ -1124,9 +1197,10 @@ mod tests {
 
         let mut seen = BTreeMap::new();
         for region in &plan.regions {
-            let Region::Bytes { data, .. } = region else {
+            if matches!(region.kind, RegionKind::File(_)) {
                 continue;
-            };
+            }
+            let data = plan.encode(region).unwrap();
             for sector in data.chunks(SECTOR) {
                 let Some(len) = descriptor_len(sector) else {
                     continue;
@@ -1160,12 +1234,10 @@ mod tests {
             )
             .unwrap();
             let bytes_at = |block: u32| {
-                plan.regions.iter().find_map(|region| match region {
-                    Region::Bytes { block: at, data } if *at == u64::from(block) => {
-                        Some(data.clone())
-                    }
-                    _ => None,
-                })
+                plan.regions
+                    .iter()
+                    .find(|region| region.block == u64::from(block))
+                    .map(|region| plan.encode(region).unwrap())
             };
             let sequence = bytes_at(MAIN_SEQUENCE).unwrap();
             let lvd = &sequence[3 * SECTOR..4 * SECTOR];
@@ -1202,6 +1274,7 @@ mod tests {
         assert_eq!(report.report, write.report);
         assert_eq!(report.allocated_end, write.allocated_end);
         assert!(report.regions.is_empty());
+        assert!(report.encoder.is_none());
         assert!(!write.regions.is_empty());
     }
 }
