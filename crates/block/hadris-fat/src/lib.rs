@@ -243,6 +243,8 @@ extern crate alloc;
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 mod cache;
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
+mod directory_space;
+#[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 mod free_slots;
 #[cfg(any(feature = "sync", feature = "async"))]
 mod names;
@@ -251,6 +253,8 @@ mod options;
 mod table;
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 pub use cache::CacheOptions;
+#[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
+pub use directory_space::DirectorySpace;
 
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 macro_rules! filesystem_impl {

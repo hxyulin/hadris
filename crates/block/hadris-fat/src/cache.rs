@@ -5,8 +5,9 @@ use hadris_fs::NodeId;
 /// Bounds for optional node-driver caches, available with `alloc` and a mode
 /// (`sync` or `async`), like `FatFs`.
 ///
-/// `FatFs::mount` starts with caching disabled. `FatFs::with_cache` configures
-/// a lazily populated index; no FAT or file data is read during configuration.
+/// `FatFs::mount` enables bounded creation caching. `FatFs::with_cache`
+/// replaces the cache settings, including the creation cache limit. Applying
+/// the options reads no FAT or file data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub struct CacheOptions {
