@@ -693,6 +693,7 @@ dependencies = [
  "hadris-io",
  "hadris-macros",
  "libc",
+ "rustix",
  "static_assertions",
  "windows-sys 0.101.0",
 ]

@@ -484,7 +484,7 @@ mod device_tests {
     #[cfg_attr(miri, ignore = "Miri does not implement F_SETFL on files")]
     #[test]
     fn file_device_rechecks_append_mode_after_construction() {
-        use std::os::fd::AsRawFd;
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
         let path = temp_path("append-alias");
         let original = [0u8; 512];
@@ -496,14 +496,34 @@ mod device_tests {
             .unwrap();
         let alias = file.try_clone().unwrap();
         let mut dev = FileDevice::new(file).unwrap();
-        // SAFETY: the descriptor stays open for this call, and F_SETFL takes an int.
-        let result = unsafe { libc::fcntl(alias.as_raw_fd(), libc::F_SETFL, libc::O_APPEND) };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        let flags = fcntl_getfl(&alias).unwrap();
+        fcntl_setfl(&alias, flags | OFlags::APPEND).unwrap();
         let err = dev.write_blocks(BlockIndex::new(0), &[1; 512]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(err.location(), Some(Location::Block(0)));
         assert_eq!(dev.block_count(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        fcntl_setfl(&alias, flags).unwrap();
+        dev.write_blocks(BlockIndex::new(0), &[1; 512]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1; 512]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_device_writes_with_a_write_only_handle() {
+        let path = temp_path("write-only");
+        std::fs::write(&path, [0; 1024]).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let mut device = FileDevice::new(file).unwrap();
+        assert!(device.writable());
+        assert_eq!(device.block_count(), 2);
+        device.write_blocks(BlockIndex::new(0), &[1; 512]).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 1024);
+        assert_eq!(bytes[..512], [1; 512]);
+        assert_eq!(bytes[512..], [0; 512]);
         std::fs::remove_file(path).unwrap();
     }
 

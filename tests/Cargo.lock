@@ -246,6 +246,7 @@ dependencies = [
  "hadris-io",
  "hadris-macros",
  "libc",
+ "rustix",
  "windows-sys 0.101.0",
 ]
 

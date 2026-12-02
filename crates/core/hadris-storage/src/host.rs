@@ -4,6 +4,9 @@ use std::fs::{File, Metadata};
 use std::io::{self, Seek, SeekFrom};
 use std::path::Path;
 
+#[cfg(unix)]
+use rustix::fs::{OFlags, fcntl_getfl};
+
 #[cfg(feature = "async")]
 use core::task::{Context, Poll};
 
@@ -250,19 +253,6 @@ fn write_all_at(file: &mut File, buf: &[u8], offset: u64) -> io::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const APPEND_MODE_ERROR: &str = "file must be opened without append mode for positional writes";
 
-#[cfg(unix)]
-fn file_status_flags(file: &File) -> io::Result<libc::c_int> {
-    use std::os::fd::AsRawFd;
-
-    // SAFETY: the descriptor stays open for the life of `file`, and
-    // F_GETFL takes no argument.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(flags)
-}
-
 /// Whether `file` was opened for writing. On Unix this is the access mode
 /// of its descriptor: POSIX lets a write of no bytes succeed without
 /// checking access, as Miri's does. Elsewhere a write of no bytes, which
@@ -270,15 +260,15 @@ fn file_status_flags(file: &File) -> io::Result<libc::c_int> {
 fn accepts_writes(file: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        let flags = file_status_flags(file)?;
+        let flags = fcntl_getfl(file)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if flags & libc::O_APPEND != 0 {
+        if flags.contains(OFlags::APPEND) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 APPEND_MODE_ERROR,
             ));
         }
-        Ok(flags & libc::O_ACCMODE != libc::O_RDONLY)
+        Ok(flags & OFlags::ACCMODE != OFlags::RDONLY)
     }
     #[cfg(not(unix))]
     {
@@ -345,10 +335,11 @@ impl FileDevice {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let location = Location::Block(first.get());
-            let flags = file_status_flags(&self.file).map_err(|err| {
-                Error::device(err, "checking the file status flags failed").with_location(location)
+            let flags = fcntl_getfl(&self.file).map_err(|err| {
+                Error::device(err.into(), "checking the file status flags failed")
+                    .with_location(location)
             })?;
-            if flags & libc::O_APPEND != 0 {
+            if flags.contains(OFlags::APPEND) {
                 return Err(
                     Error::new(ErrorKind::InvalidInput, APPEND_MODE_ERROR).with_location(location)
                 );
@@ -515,31 +506,19 @@ fn is_device(meta: Option<&Metadata>) -> bool {
     })
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-unsafe extern "C" {
-    fn ioctl(fd: core::ffi::c_int, request: core::ffi::c_ulong, ...) -> core::ffi::c_int;
-}
-
 #[cfg(target_vendor = "apple")]
 fn disk_len(file: &File, meta: Option<&Metadata>) -> Option<u64> {
-    use core::ffi::c_ulong;
     use std::os::fd::AsRawFd;
 
-    const DKIOCGETBLOCKSIZE: c_ulong = 0x4004_6418;
-    const DKIOCGETBLOCKCOUNT: c_ulong = 0x4008_6419;
+    const DKIOCGETBLOCKCOUNT: libc::c_ulong = libc::_IOR::<u64>(b'd' as libc::c_ulong, 25);
 
     if !is_device(meta) {
         return None;
     }
-    let fd = file.as_raw_fd();
-    let mut size: u32 = 0;
+    let size = query_block_size(file)?;
     let mut count: u64 = 0;
-    // SAFETY: `fd` is open for the life of `file`, and each request writes
-    // one value of the type its pointer points to.
-    let ok = unsafe {
-        ioctl(fd, DKIOCGETBLOCKSIZE, &mut size as *mut u32) == 0
-            && ioctl(fd, DKIOCGETBLOCKCOUNT, &mut count as *mut u64) == 0
-    };
+    // SAFETY: The descriptor remains open, and the request writes one u64.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), DKIOCGETBLOCKCOUNT, &raw mut count) == 0 };
     if ok {
         count.checked_mul(u64::from(size))
     } else {
@@ -549,18 +528,16 @@ fn disk_len(file: &File, meta: Option<&Metadata>) -> Option<u64> {
 
 #[cfg(target_os = "freebsd")]
 fn disk_len(file: &File, meta: Option<&Metadata>) -> Option<u64> {
-    use core::ffi::c_ulong;
     use std::os::fd::AsRawFd;
 
-    const DIOCGMEDIASIZE: c_ulong = 0x4008_6481;
+    const DIOCGMEDIASIZE: libc::c_ulong = libc::_IOR::<libc::off_t>(b'd' as libc::c_ulong, 129);
 
     if !is_device(meta) {
         return None;
     }
-    let mut len: i64 = 0;
-    // SAFETY: `fd` is open for the life of `file`, and the request writes
-    // one `off_t`.
-    let ok = unsafe { ioctl(file.as_raw_fd(), DIOCGMEDIASIZE, &mut len as *mut i64) == 0 };
+    let mut len: libc::off_t = 0;
+    // SAFETY: The descriptor remains open, and the request writes one off_t.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), DIOCGMEDIASIZE, &raw mut len) == 0 };
     if ok { u64::try_from(len).ok() } else { None }
 }
 
@@ -651,28 +628,27 @@ fn disk_block_size(file: &File, meta: Option<&Metadata>) -> Option<BlockSize> {
     query_block_size(file).and_then(BlockSize::new)
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+fn query_block_size(file: &File) -> Option<u32> {
+    rustix::fs::ioctl_blksszget(file).ok()
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 fn query_block_size(file: &File) -> Option<u32> {
     use std::os::fd::AsRawFd;
 
     #[cfg(target_vendor = "apple")]
-    const REQUEST: core::ffi::c_ulong = 0x4004_6418;
+    const DKIOCGETBLOCKSIZE: libc::c_ulong = libc::_IOR::<u32>(b'd' as libc::c_ulong, 24);
     #[cfg(target_os = "freebsd")]
-    const REQUEST: core::ffi::c_ulong = 0x4004_6480;
-    #[cfg(target_os = "linux")]
-    let request = libc::BLKSSZGET;
-    #[cfg(not(target_os = "linux"))]
-    let request = REQUEST;
+    const DIOCGSECTORSIZE: libc::c_ulong = libc::_IOR::<u32>(b'd' as libc::c_ulong, 128);
+    #[cfg(target_vendor = "apple")]
+    let request = DKIOCGETBLOCKSIZE;
+    #[cfg(target_os = "freebsd")]
+    let request = DIOCGSECTORSIZE;
 
     let mut size: u32 = 0;
-    // SAFETY: the open descriptor remains valid, and the request writes one
-    // 32-bit logical sector size into the supplied pointer.
-    #[cfg(target_os = "linux")]
-    let ok = unsafe { libc::ioctl(file.as_raw_fd(), request, &mut size as *mut u32) == 0 };
-    #[cfg(not(target_os = "linux"))]
-    // SAFETY: The descriptor remains open, and this request writes one u32
-    // logical sector size into the supplied pointer.
-    let ok = unsafe { ioctl(file.as_raw_fd(), request, &mut size as *mut u32) == 0 };
+    // SAFETY: The descriptor remains open, and the request writes one u32.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), request, &raw mut size) == 0 };
     ok.then_some(size)
 }
 
@@ -692,29 +668,20 @@ fn disk_physical_block_size(file: &File, meta: Option<&Metadata>) -> Option<Bloc
     query_physical_block_size(file).and_then(BlockSize::new)
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+fn query_physical_block_size(file: &File) -> Option<u32> {
+    rustix::fs::ioctl_blkpbszget(file).ok()
+}
+
+#[cfg(target_vendor = "apple")]
 fn query_physical_block_size(file: &File) -> Option<u32> {
     use std::os::fd::AsRawFd;
 
+    const DKIOCGETPHYSICALBLOCKSIZE: libc::c_ulong = libc::_IOR::<u32>(b'd' as libc::c_ulong, 77);
     let mut size: u32 = 0;
-    // SAFETY: the open descriptor remains valid, and `BLKPBSZGET` writes one
-    // `unsigned int` physical block size into the supplied pointer.
-    #[cfg(target_os = "linux")]
-    let ok = unsafe { libc::ioctl(file.as_raw_fd(), libc::BLKPBSZGET, &mut size as *mut u32) == 0 };
-    #[cfg(target_vendor = "apple")]
-    let ok = {
-        const DKIOCGETPHYSICALBLOCKSIZE: core::ffi::c_ulong = 0x4004_644D;
-        // SAFETY: the open descriptor remains valid, and
-        // `DKIOCGETPHYSICALBLOCKSIZE` is `_IOR('d', 77, uint32_t)`, which
-        // writes one `u32` into the supplied pointer.
-        unsafe {
-            ioctl(
-                file.as_raw_fd(),
-                DKIOCGETPHYSICALBLOCKSIZE,
-                &mut size as *mut u32,
-            ) == 0
-        }
-    };
+    // SAFETY: The descriptor remains open, and the request writes one u32.
+    let ok =
+        unsafe { libc::ioctl(file.as_raw_fd(), DKIOCGETPHYSICALBLOCKSIZE, &raw mut size) == 0 };
     ok.then_some(size)
 }
 
@@ -724,11 +691,10 @@ fn query_physical_block_size(file: &File) -> Option<u32> {
 fn query_physical_block_size(file: &File) -> Option<u32> {
     use std::os::fd::AsRawFd;
 
-    const DIOCGSTRIPESIZE: core::ffi::c_ulong = 0x4008_648B;
-    let mut size: i64 = 0;
-    // SAFETY: the open descriptor remains valid, and the request writes one
-    // `off_t` into the supplied pointer.
-    let ok = unsafe { ioctl(file.as_raw_fd(), DIOCGSTRIPESIZE, &mut size as *mut i64) == 0 };
+    const DIOCGSTRIPESIZE: libc::c_ulong = libc::_IOR::<libc::off_t>(b'd' as libc::c_ulong, 139);
+    let mut size: libc::off_t = 0;
+    // SAFETY: The descriptor remains open, and the request writes one off_t.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), DIOCGSTRIPESIZE, &raw mut size) == 0 };
     if ok { u32::try_from(size).ok() } else { None }
 }
 
