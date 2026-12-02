@@ -1,4 +1,4 @@
-//! `create` writes its output only once the image is complete.
+//! Output and boot catalog behavior for ISO creation commands.
 
 use std::path::Path;
 use std::process::Output;
@@ -73,6 +73,56 @@ fn create_replaces_an_existing_output_only_with_force() {
     assert_eq!(names(&out), ["disc.iso"]);
     let len = std::fs::metadata(&image).unwrap().len();
     assert!(len >= 32 * 2048 && len % 2048 == 0, "{len}");
+}
+
+#[test]
+fn create_and_mkisofs_preserve_their_boot_flag_defaults() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::create_dir_all(source.join("boot")).unwrap();
+    std::fs::write(source.join("boot/image.img"), [0; 6144]).unwrap();
+
+    let info = |image: &Path| {
+        let output = hadris("iso").arg("info").arg(image).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let create_image = temp.path().join("create.iso");
+    let output = create(&source, &create_image, &["--efi-boot", "boot\\image.img"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(info(&create_image).contains("Efi NoEmulation:"));
+
+    let mkisofs_image = temp.path().join("mkisofs.iso");
+    let mkisofs = |extra: &[&str]| {
+        hadris("iso")
+            .arg("mkisofs")
+            .args(extra)
+            .arg("-o")
+            .arg(&mkisofs_image)
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let output = mkisofs(&["--efi-boot", "boot\\image.img"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!info(&mkisofs_image).contains("Boot Catalog:"));
+
+    let bios = ["-b", "boot\\image.img", "--boot-load-size", "0", "--force"];
+    let output = create(&source, &create_image, &bios);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        info(&create_image)
+            .lines()
+            .any(|line| { line.contains("X86 NoEmulation:") && line.ends_with(", 12 sectors") })
+    );
+
+    let output = mkisofs(&bios);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("boot image missing or unfit")
+    );
 }
 
 /// The `hadris` binary with the format subcommand `format`.

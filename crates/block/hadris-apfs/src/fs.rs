@@ -605,21 +605,14 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// every stream at once. A stream that fails damages the node the
     /// extents belong to.
     async fn read_extents(&mut self, inode: &InodeRecord) -> FsResult<alloc::vec::Vec<FileExtentRecord>, D::Error> {
-        let stream = inode.private_id;
-        let mut extents = alloc::vec::Vec::new();
         let mut reason = None;
-        for entry in self
+        let extents = self
             .container
-            .filesystem_records(&self.volume, stream, filesystem::FS_TYPE_FILE_EXTENT)
-            .await?
-        {
-            match FileExtentRecord::parse(&entry.key, &entry.value) {
-                Ok(extent) => extents.push(extent),
-                Err(_) => reason = Some("damaged APFS file extents"),
-            }
-        }
-        extents.extend(self.container.sealed_stream_extents(&self.volume, stream).await?);
-        extents.sort_by_key(|extent| extent.logical_address);
+            .collect_file_extents(&self.volume, inode.private_id, |_| {
+                reason = Some("damaged APFS file extents");
+                Ok(())
+            })
+            .await?;
         let block_size = u64::from(self.checkpoint.block_size);
         let mut end = 0;
         for extent in &extents {
@@ -631,12 +624,7 @@ impl<D: BlockDevice> ApfsFs<D> {
                 reason = Some("damaged APFS file extents");
             }
             end = extent_end;
-            if extent.physical_block != 0
-                && extent
-                    .physical_block
-                    .checked_add(extent.length.div_ceil(block_size))
-                    .is_none_or(|end| end > self.checkpoint.block_count)
-            {
+            if !extent.fits_container(block_size, self.checkpoint.block_count) {
                 reason = Some("APFS file extent outside container");
             }
         }
@@ -659,14 +647,9 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// Reads a symlink's target attribute. A duplicated target damages the
     /// node.
     async fn read_symlink(&mut self, inode: u64) -> FsResult<Option<(u16, Vec<u8>)>, D::Error> {
-        let mut target = None;
-        for entry in self.container.filesystem_records(&self.volume, inode, filesystem::FS_TYPE_XATTR).await? {
-            if XattrRecord::parse_key(&entry.key).is_ok_and(|(_, name)| name == filesystem::SYMLINK_XATTR_NAME)
-                && target.replace(entry).is_some()
-            {
-                return Err(self.nodes.damage(inode, "duplicate APFS symlink target"));
-            }
-        }
+        let target = self.container.find_xattr(&self.volume, inode, filesystem::SYMLINK_XATTR_NAME, || {
+            self.nodes.damage(inode, "duplicate APFS symlink target")
+        }).await?;
         target.map(|entry| {
             let target = XattrRecord::parse(&entry.key, &entry.value)?;
             Ok((target.flags, target.data.to_vec()))
@@ -691,6 +674,16 @@ impl<D: BlockDevice> ApfsFs<D> {
             return Err(ErrorKind::NotADirectory.into());
         }
         Ok(inode)
+    }
+
+    async fn file_inode(&mut self, node: NodeId) -> FsResult<InodeRecord, D::Error> {
+        let inode = self.inode(node).await?;
+        match file_type::<D::Error>(&inode)? {
+            FileType::File => Ok(inode),
+            FileType::Dir => Err(ErrorKind::IsADirectory.into()),
+            FileType::Symlink => Err(ErrorKind::Symlink.into()),
+            _ => Err(ErrorKind::Unsupported.into()),
+        }
     }
 
     /// Reads a node's inode record without holding it. A record that cannot
@@ -764,7 +757,7 @@ impl<D: BlockDevice> ApfsFs<D> {
 
 impl<D: BlockDevice> ApfsFs<D> {
 
-    /// Performs the [`FileSystem::capabilities`] operation.
+    /// Reports the selected volume's case rules, name limits, and metadata support.
     pub fn capabilities(&self) -> Capabilities {
         let case = if self.volume.is_case_insensitive() { CaseRule::InsensitivePreserving } else { CaseRule::Sensitive };
         let max_name = match self.volume.directory_key_layout() {
@@ -779,7 +772,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         capabilities
     }
 
-    /// Performs the [`FileSystem::root`] operation.
+    /// Returns the root inode of the selected volume.
     pub fn root(&self) -> NodeId {
         const ROOT: NodeId = match NodeId::new(filesystem::INODE_ROOT_DIRECTORY) {
             Some(root) => root,
@@ -789,7 +782,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all))]
-    /// Performs the [`FileSystem::statfs`] operation.
+    /// Reports block counts from the container and file counts from the selected volume.
     ///
     /// # Errors
     ///
@@ -810,7 +803,7 @@ impl<D: BlockDevice> ApfsFs<D> {
             .with_file_count(files))
     }
 
-    /// Performs the [`FileSystem::label`] operation.
+    /// Copies the volume name into `buf`, returning `None` for an empty name.
     ///
     /// # Errors
     ///
@@ -825,13 +818,13 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(dir = ?dir)))]
-    /// Performs the [`FileSystem::lookup`] operation.
+    /// Finds a child of `dir` and pins its inode. Exact spelling takes precedence
+    /// over equivalent spellings under the volume's name comparison rules.
     ///
     /// # Errors
     ///
-    /// Returns the name, parent, and lookup errors described by
-    /// [`FileSystem::lookup`]. Invalid inode identifiers, exhausted node capacity,
-    /// and filesystem or device read failures also return errors.
+    /// See [`FileSystem::lookup`] for common errors. Invalid inode identifiers and
+    /// exhaustion of the mount's node limit also return errors.
     pub async fn lookup(&mut self, dir: NodeId, name: &Name) -> FsResult<NodeId, D::Error> {
         name.check()?;
         self.directory(dir).await?;
@@ -871,15 +864,15 @@ impl<D: BlockDevice> ApfsFs<D> {
         Ok(node)
     }
 
-    /// Performs the [`FileSystem::forget`] operation. Once the node has no
-    /// pins or open handles, its records stop counting against
-    /// [`MountOptions::with_node_limit`].
+    /// Releases lookup pins. A node with no pins or open handles stops counting
+    /// against [`MountOptions::with_node_limit`].
     pub fn forget(&mut self, node: NodeId, count: u64) {
         self.nodes.forget(node.get(), count);
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(dir = ?dir)))]
-    /// Performs the [`FileSystem::parent`] operation.
+    /// Pins the parent named by the directory inode. For the root, returns it
+    /// without taking a pin.
     ///
     /// # Errors
     ///
@@ -896,7 +889,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node)))]
-    /// Performs the [`FileSystem::stat`] operation.
+    /// Reads inode metadata, including the data size or symlink length as applicable.
     ///
     /// # Errors
     ///
@@ -944,7 +937,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(dir = ?dir)))]
-    /// Performs the [`FileSystem::readdir`] operation.
+    /// Lists the next child in key order, with partial metadata for damaged inodes.
     ///
     /// # Errors
     ///
@@ -981,7 +974,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node, bytes = buf.len())))]
-    /// Performs the [`FileSystem::readlink`] operation.
+    /// Copies the symlink target bytes from the inode's extended attribute.
     ///
     /// # Errors
     ///
@@ -999,7 +992,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node)))]
-    /// Performs the [`FileSystem::open`] operation.
+    /// Opens a regular file for reading and holds its inode until `close`.
     ///
     /// # Errors
     ///
@@ -1008,13 +1001,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// [`ErrorKind::Unsupported`] for unsupported compression or other file types. Inode and
     /// device read errors propagate.
     pub async fn open(&mut self, node: NodeId, mode: OpenMode) -> FsResult<(), D::Error> {
-        let inode = self.inode(node).await?;
-        match file_type::<D::Error>(&inode)? {
-            FileType::Dir => return Err(ErrorKind::IsADirectory.into()),
-            FileType::Symlink => return Err(ErrorKind::Symlink.into()),
-            FileType::File => {},
-            _ => return Err(ErrorKind::Unsupported.into()),
-        }
+        let inode = self.file_inode(node).await?;
         if mode == OpenMode::Write { return Err(ErrorKind::ReadOnly.into()); }
         if inode.is_compressed() {
             #[cfg(not(feature = "compression"))]
@@ -1028,19 +1015,18 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node)))]
-    /// Performs the [`FileSystem::close`] operation.
+    /// Releases one open reference to the inode.
     ///
     /// # Errors
     ///
-    /// This read-only driver currently has no pending metadata to publish and does
-    /// not fail.
+    /// Always succeeds without device I/O.
     pub async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
         self.nodes.close(node.get());
         Ok(())
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node, offset = offset, bytes = buf.len())))]
-    /// Performs the [`FileSystem::read`] operation.
+    /// Reads file data at `offset`. Holes in the file read as zeros.
     ///
     /// # Errors
     ///
@@ -1050,13 +1036,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     pub async fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
         #[cfg(feature = "encryption")]
         self.container.check_unlocked_volume(&self.volume)?;
-        let inode = self.inode(node).await?;
-        match file_type::<D::Error>(&inode)? {
-            FileType::Dir => return Err(ErrorKind::IsADirectory.into()),
-            FileType::Symlink => return Err(ErrorKind::Symlink.into()),
-            FileType::File => {},
-            _ => return Err(ErrorKind::Unsupported.into()),
-        }
+        let inode = self.file_inode(node).await?;
         if inode.is_compressed() {
             #[cfg(not(feature = "compression"))]
             return Err(crate::ApfsError::Unsupported("compressed file data").into());

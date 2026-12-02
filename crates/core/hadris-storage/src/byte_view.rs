@@ -1,10 +1,129 @@
-/// Defines `ByteView` and its inherent methods in the calling module, over
+use crate::BlockIndex;
+use core::ops::Range;
+
+/// Position of the next transfer in a byte request.
+pub struct ByteCursor {
+    index: u64,
+    within: usize,
+}
+
+impl ByteCursor {
+    /// Starts at `offset` using a nonzero block size.
+    pub fn new(offset: u64, size: usize) -> Self {
+        Self {
+            index: offset / size as u64,
+            within: (offset % size as u64) as usize,
+        }
+    }
+
+    /// Which block must be read when the next transfer is partial.
+    pub fn partial_block(&self, left: usize, size: usize) -> Option<u64> {
+        (self.within != 0 || left < size).then_some(self.index)
+    }
+
+    /// Returns the first block and the byte range relative to its start,
+    /// advancing through one partial block or up to `max_blocks` whole blocks.
+    /// `left`, `size` and `max_blocks` must be nonzero. Callers validate device bounds.
+    pub fn take(
+        &mut self,
+        left: usize,
+        size: usize,
+        max_blocks: usize,
+    ) -> (BlockIndex, Range<usize>) {
+        let within = self.within;
+        let blocks = if within == 0 {
+            (left / size).min(max_blocks)
+        } else {
+            0
+        };
+        let len = if blocks == 0 {
+            (size - within).min(left)
+        } else {
+            blocks * size
+        };
+        let block = BlockIndex::new(self.index);
+        self.index = self.index.wrapping_add(blocks.max(1) as u64);
+        self.within = 0;
+        (block, within..within + len)
+    }
+}
+
+/// Defines byte access in the calling module, over
 /// that module's `BlockDevice`, passing the source through `$mode` (the
 /// mode's `io_transform`, or `keep_async` for the poll-based mode). The
 /// stream trait impls stay with each mode.
 macro_rules! byte_view {
     ($mode:ident $(, #[$doc:meta])*) => {
         $mode! {
+
+/// Fills `out` from byte `offset`, reading aligned whole blocks directly into it.
+/// Partial blocks use an inline buffer and support block sizes up to 4096 bytes.
+///
+/// # Errors
+///
+/// Propagates device read errors. A byte range that overflows returns
+/// `InvalidInput`. A partial read of a larger block returns `Unsupported`.
+/// Failure may leave `out` partly modified.
+#[doc(hidden)]
+pub async fn read_bytes<D: BlockDevice + ?Sized>(
+    dev: &mut D,
+    offset: u64,
+    mut out: &mut [u8],
+) -> Result<(), hadris_io::Error<D::Error>> {
+    offset
+        .checked_add(out.len() as u64)
+        .ok_or_else(|| crate::device::past_end(offset))?;
+    let size = dev.block_size().get() as usize;
+    let mut cursor = crate::ByteCursor::new(offset, size);
+    while !out.is_empty() {
+        let (block, part) = cursor.take(out.len(), size, usize::MAX);
+        let (bytes, tail) = out.split_at_mut(part.len());
+        out = tail;
+        if part.start != 0 || part.len() < size {
+            let mut scratch = [0u8; 4096];
+            let scratch = scratch
+                .get_mut(..size)
+                .ok_or_else(crate::device::block_too_large)?;
+            dev.read_blocks(block, scratch).await?;
+            bytes.copy_from_slice(&scratch[part]);
+        } else {
+            dev.read_blocks(block, bytes).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes whole device blocks starting at `sector` in units of `SECTOR` bytes.
+/// The caller has checked that the device block size divides `SECTOR` and
+/// that the sector is within the planned image.
+#[doc(hidden)]
+pub async fn write_sectors<const SECTOR: usize, D: BlockDevice + ?Sized>(
+    dev: &mut D,
+    sector: u64,
+    data: &[u8],
+) -> Result<(), hadris_io::Error<D::Error>> {
+    let per_sector = (SECTOR / dev.block_size().get() as usize) as u64;
+    dev.write_blocks(crate::BlockIndex::new(sector * per_sector), data).await
+}
+
+/// Writes zeros to a range of sectors. `buf` must hold at least one sector.
+#[doc(hidden)]
+pub async fn zero_sectors<const SECTOR: usize, D: BlockDevice + ?Sized>(
+    dev: &mut D,
+    mut from: u64,
+    to: u64,
+    buf: &mut [u8],
+) -> Result<(), hadris_io::Error<D::Error>> {
+    buf.fill(0);
+    let capacity = (buf.len() / SECTOR) as u64;
+    assert!(capacity > 0 || from >= to, "the buffer must hold a sector");
+    while from < to {
+        let count = (to - from).min(capacity);
+        write_sectors::<SECTOR, _>(dev, from, &buf[..count as usize * SECTOR]).await?;
+        from += count;
+    }
+    Ok(())
+}
 
 /// Byte-granular access to a block device.
 ///
@@ -20,7 +139,7 @@ pub struct ByteView<D> {
     inner: D,
     position: u64,
     scratch: crate::scratch::Scratch,
-    cached: Option<u64>,
+    cached: Option<crate::BlockIndex>,
 }
 
 impl<D: BlockDevice> ByteView<D> {
@@ -78,33 +197,22 @@ impl<D: BlockDevice> ByteView<D> {
     pub async fn read_at(
         &mut self,
         offset: u64,
-        buf: &mut [u8],
+        mut buf: &mut [u8],
     ) -> Result<(), hadris_io::Error<D::Error>> {
         if !self.fits(offset, buf.len()) {
             return Err(crate::device::past_end(offset));
         }
         let size = self.inner.block_size().get() as usize;
-        let mut done = 0;
-        while done < buf.len() {
-            let pos = offset + done as u64;
-            let block = pos / size as u64;
-            let within = (pos % size as u64) as usize;
-            let left = buf.len() - done;
-            if within == 0 && left >= size {
-                let whole = left / size * size;
-                self.inner
-                    .read_blocks(crate::BlockIndex::new(block), &mut buf[done..done + whole])
-                    .await?;
-                done += whole;
+        let mut cursor = crate::ByteCursor::new(offset, size);
+        while !buf.is_empty() {
+            let (block, part) = cursor.take(buf.len(), size, usize::MAX);
+            let (bytes, tail) = buf.split_at_mut(part.len());
+            buf = tail;
+            if part.start != 0 || part.len() < size {
+                let scratch = Self::load(&mut self.inner, &mut self.scratch, &mut self.cached, block, size).await?;
+                bytes.copy_from_slice(&scratch[part]);
             } else {
-                let n = (size - within).min(left);
-                self.load(block, size).await?;
-                let scratch = self
-                    .scratch
-                    .get(size)
-                    .ok_or_else(crate::device::block_too_large)?;
-                buf[done..done + n].copy_from_slice(&scratch[within..within + n]);
-                done += n;
+                self.inner.read_blocks(block, bytes).await?;
             }
         }
         Ok(())
@@ -123,63 +231,46 @@ impl<D: BlockDevice> ByteView<D> {
     pub async fn write_at(
         &mut self,
         offset: u64,
-        buf: &[u8],
+        mut buf: &[u8],
     ) -> Result<(), hadris_io::Error<D::Error>> {
         if !self.fits(offset, buf.len()) {
             return Err(crate::device::past_end(offset));
         }
         let size = self.inner.block_size().get() as usize;
-        let mut done = 0;
-        while done < buf.len() {
-            let pos = offset + done as u64;
-            let block = pos / size as u64;
-            let within = (pos % size as u64) as usize;
-            let left = buf.len() - done;
-            if within == 0 && left >= size {
-                let whole = left / size * size;
-                if self
-                    .cached
-                    .is_some_and(|cached| cached.wrapping_sub(block) < (whole / size) as u64)
-                {
+        let mut cursor = crate::ByteCursor::new(offset, size);
+        while !buf.is_empty() {
+            let (block, part) = cursor.take(buf.len(), size, usize::MAX);
+            let (bytes, tail) = buf.split_at(part.len());
+            buf = tail;
+            if part.start != 0 || part.len() < size {
+                let scratch = Self::load(&mut self.inner, &mut self.scratch, &mut self.cached, block, size).await?;
+                self.cached = None;
+                scratch[part].copy_from_slice(bytes);
+                self.inner.write_blocks(block, scratch).await?;
+                self.cached = Some(block);
+            } else {
+                if self.cached.is_some_and(|cached| cached.get().wrapping_sub(block.get()) < (bytes.len() / size) as u64) {
                     self.cached = None;
                 }
-                self.inner
-                    .write_blocks(crate::BlockIndex::new(block), &buf[done..done + whole])
-                    .await?;
-                done += whole;
-            } else {
-                let n = (size - within).min(left);
-                self.load(block, size).await?;
-                self.cached = None;
-                let scratch = self
-                    .scratch
-                    .get(size)
-                    .ok_or_else(crate::device::block_too_large)?;
-                scratch[within..within + n].copy_from_slice(&buf[done..done + n]);
-                self.inner
-                    .write_blocks(crate::BlockIndex::new(block), scratch)
-                    .await?;
-                self.cached = Some(block);
-                done += n;
+                self.inner.write_blocks(block, bytes).await?;
             }
         }
         Ok(())
     }
 
-    async fn load(&mut self, block: u64, size: usize) -> Result<(), hadris_io::Error<D::Error>> {
-        if self.cached == Some(block) {
-            return Ok(());
+    async fn load<'scratch>(
+        dev: &mut D, scratch: &'scratch mut crate::scratch::Scratch, cached: &mut Option<crate::BlockIndex>,
+        block: crate::BlockIndex, size: usize,
+    ) -> Result<&'scratch mut [u8], hadris_io::Error<D::Error>> {
+        if *cached != Some(block) {
+            *cached = None;
         }
-        self.cached = None;
-        let scratch = self
-            .scratch
-            .get(size)
-            .ok_or_else(crate::device::block_too_large)?;
-        self.inner
-            .read_blocks(crate::BlockIndex::new(block), scratch)
-            .await?;
-        self.cached = Some(block);
-        Ok(())
+        let scratch = scratch.get(size).ok_or_else(crate::device::block_too_large)?;
+        if cached.is_none() {
+            dev.read_blocks(block, scratch).await?;
+            *cached = Some(block);
+        }
+        Ok(scratch)
     }
 
     fn fits(&self, offset: u64, len: usize) -> bool {

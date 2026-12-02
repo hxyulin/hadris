@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use hadris_fs::ErrorKind;
 use hadris_storage::BlockSize;
 
-use crate::codec::{MAX_ARRAY_BYTES, blocks_for, check_block_size};
+use crate::codec::{Array, MAX_ARRAY_BYTES, blocks_for, check_block_size};
 use crate::disk::Partitions;
 use crate::error::{Detail, TableError};
 use crate::raw::{self, RawGptEntry, RawGptHeader};
@@ -156,63 +156,52 @@ impl Gpt {
             u64::from(raw::GPT_DEFAULT_ENTRIES) * u64::from(raw::GPT_ENTRY_SIZE),
             block_size,
         );
-        let first_usable = 2 + array;
-        let too_small = TableError::new(ErrorKind::NoSpace, Detail::DiskTooSmall);
-        let last_usable = block_count
-            .checked_sub(2 + array)
-            .filter(|&last| last >= first_usable)
-            .ok_or(too_small)?;
+        let backup_lba = block_count.saturating_sub(1);
+        let (first_usable, last_usable) = usable_range(2, backup_lba, array)?;
         Ok(Self {
             block_size,
             block_count,
             disk_guid,
             first_usable,
             last_usable,
-            backup_lba: block_count - 1,
+            backup_lba,
             primary_entries_lba: 2,
-            backup_entries_lba: block_count - 1 - array,
+            backup_entries_lba: last_usable + 1,
             entry_size: raw::GPT_ENTRY_SIZE,
             entries: alloc::vec![RawGptEntry::default(); raw::GPT_DEFAULT_ENTRIES as usize],
             damaged: None,
         })
     }
 
-    /// Builds a table from the validated header `header` of copy `source`.
+    /// Builds a table from the validated header and array of the surviving copy.
     /// `backup_entries` is where a valid backup copy keeps its array.
     pub(crate) fn from_disk(
         header: &RawGptHeader,
-        source: GptCopy,
+        array: Array,
         entries: Vec<RawGptEntry>,
         damaged: Option<GptCopy>,
         backup_entries: Option<u64>,
         block_count: u64,
         block_size: BlockSize,
     ) -> Self {
-        let array = blocks_for(
-            u64::from(header.num_partition_entries()) * u64::from(header.size_of_partition_entry()),
-            block_size,
-        );
         let last_usable = header.last_usable_lba();
-        let fits = |backup: u64| {
-            backup < block_count && backup.checked_sub(array).is_some_and(|a| a > last_usable)
+        let (primary_entries_lba, backup_lba) = if damaged == Some(GptCopy::Primary) {
+            (2, header.my_lba())
+        } else {
+            let alternate = header.alternate_lba();
+            let fits = alternate < block_count
+                && alternate
+                    .checked_sub(array.blocks)
+                    .is_some_and(|a| a > last_usable);
+            let backup = if fits {
+                alternate
+            } else {
+                block_count.saturating_sub(1)
+            };
+            (array.lba, backup)
         };
-        let (primary_entries_lba, backup_lba) = match source {
-            GptCopy::Primary => {
-                let alternate = header.alternate_lba();
-                let backup = if fits(alternate) {
-                    alternate
-                } else {
-                    block_count.saturating_sub(1)
-                };
-                (header.partition_entry_lba(), backup)
-            }
-            GptCopy::Backup => (2, header.my_lba()),
-        };
-        let backup_entries_lba = match (source, backup_entries) {
-            (GptCopy::Backup, _) => header.partition_entry_lba(),
-            (_, Some(lba)) if damaged.is_none() => lba,
-            _ => backup_lba.saturating_sub(array),
-        };
+        let backup_entries_lba =
+            backup_entries.unwrap_or_else(|| backup_lba.saturating_sub(array.blocks));
         Self {
             block_size,
             block_count,
@@ -222,7 +211,7 @@ impl Gpt {
             backup_lba,
             primary_entries_lba,
             backup_entries_lba,
-            entry_size: header.size_of_partition_entry(),
+            entry_size: array.entry_size,
             entries,
             damaged,
         }
@@ -303,12 +292,10 @@ impl Gpt {
                 Detail::GptEntries,
             ))?;
         let array = blocks_for(bytes, self.block_size);
-        let (first_usable, last_usable) = self.usable(self.backup_lba, array)?;
-        self.check_usable(first_usable, last_usable)?;
+        let (first_usable, last_usable) =
+            usable_range(self.primary_entries_lba, self.backup_lba, array)?;
+        self.set_usable(first_usable, last_usable)?;
         self.entries.resize(count, RawGptEntry::default());
-        self.first_usable = first_usable;
-        self.last_usable = last_usable;
-        self.backup_entries_lba = last_usable + 1;
         Ok(())
     }
 
@@ -328,15 +315,13 @@ impl Gpt {
         let backup_lba = block_count
             .checked_sub(1)
             .ok_or(TableError::new(ErrorKind::NoSpace, Detail::DiskTooSmall))?;
-        let (_, last_usable) = self.usable(backup_lba, array)?;
+        let (_, last_usable) = usable_range(self.primary_entries_lba, backup_lba, array)?;
         if last_usable < self.first_usable {
             return Err(TableError::new(ErrorKind::NoSpace, Detail::DiskTooSmall));
         }
-        self.check_usable(self.first_usable, last_usable)?;
+        self.set_usable(self.first_usable, last_usable)?;
         self.block_count = block_count;
         self.backup_lba = backup_lba;
-        self.last_usable = last_usable;
-        self.backup_entries_lba = last_usable + 1;
         Ok(())
     }
 
@@ -347,25 +332,16 @@ impl Gpt {
         )
     }
 
-    /// The usable range left by arrays of `array` blocks after the primary
-    /// array start and before the backup header at `backup_lba`.
-    fn usable(&self, backup_lba: u64, array: u64) -> Result<(u64, u64), TableError> {
-        let first = self.primary_entries_lba.checked_add(array);
-        let last = backup_lba.checked_sub(array).and_then(|b| b.checked_sub(1));
-        match (first, last) {
-            (Some(first), Some(last)) if last >= first => Ok((first, last)),
-            _ => Err(TableError::new(ErrorKind::NoSpace, Detail::DiskTooSmall)),
-        }
-    }
-
-    fn check_usable(&self, first_usable: u64, last_usable: u64) -> Result<(), TableError> {
-        let outside = self.entries.iter().position(|e| {
+    fn set_usable(&mut self, first_usable: u64, last_usable: u64) -> Result<(), TableError> {
+        if let Some(index) = self.entries.iter().position(|e| {
             !e.is_unused() && (e.first_lba() < first_usable || e.last_lba() > last_usable)
-        });
-        match outside {
-            Some(index) => Err(TableError::invalid(Detail::Overlap).at(index)),
-            None => Ok(()),
+        }) {
+            return Err(TableError::invalid(Detail::Overlap).at(index));
         }
+        self.first_usable = first_usable;
+        self.last_usable = last_usable;
+        self.backup_entries_lba = last_usable + 1;
+        Ok(())
     }
 
     /// The copy that failed validation when the table was read, if one did.
@@ -545,14 +521,6 @@ impl Gpt {
             && self.backup_lba < block_count
     }
 
-    pub(crate) const fn primary_entries_lba(&self) -> u64 {
-        self.primary_entries_lba
-    }
-
-    pub(crate) const fn backup_entries_lba(&self) -> u64 {
-        self.backup_entries_lba
-    }
-
     /// The entry array as written, `entry_size` bytes per entry.
     pub(crate) fn array_bytes(&self) -> Cow<'_, [u8]> {
         let entries: &[u8] = bytemuck::cast_slice(&self.entries);
@@ -591,5 +559,14 @@ impl Gpt {
         };
         header.header_crc32 = raw::crc32(bytemuck::bytes_of(&header)).to_le_bytes();
         header
+    }
+}
+
+fn usable_range(primary: u64, backup: u64, array: u64) -> Result<(u64, u64), TableError> {
+    let first = primary.checked_add(array);
+    let last = backup.checked_sub(array).and_then(|b| b.checked_sub(1));
+    match (first, last) {
+        (Some(first), Some(last)) if last >= first => Ok((first, last)),
+        _ => Err(TableError::new(ErrorKind::NoSpace, Detail::DiskTooSmall)),
     }
 }

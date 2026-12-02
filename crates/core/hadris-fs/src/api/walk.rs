@@ -132,19 +132,10 @@ impl<'s> Walk<'s> {
         if self.len == 0 {
             return Err(ErrorKind::LimitExceeded.into());
         }
-        if let Some(dir) = self.pending.take() {
-            if (0..self.len).any(|index| self.frames.get(index).is_some_and(|(id, _)| id == dir)) {
-                return Err(ErrorKind::Corrupt.into());
-            }
-            if self.len >= self.frames.capacity() {
-                return Err(ErrorKind::LimitExceeded.into());
-            }
-            self.frames.set(self.len, (dir, DirCursor::START));
-            self.len += 1;
-        }
+        self.descend(false)?;
         while self.len > 0 {
             let top = self.len - 1;
-            let Some((dir, cursor)) = self.frames.get(top) else {
+            let Some((dir, cursor)) = self.current() else {
                 return Err(ErrorKind::Corrupt.into());
             };
             match fs.readdir(dir, cursor).await? {
@@ -153,12 +144,37 @@ impl<'s> Walk<'s> {
                     if entry.file_type() == FileType::Dir {
                         self.pending = Some(entry.node());
                     }
-                    return Ok(Some(WalkEntry::new(entry, self.len as u32)));
+                    return Ok(Some(WalkEntry::new(entry, self.depth() as u32)));
                 }
                 None => self.len -= 1,
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn depth(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn current(&self) -> Option<(NodeId, DirCursor)> {
+        self.len.checked_sub(1).and_then(|top| self.frames.get(top))
+    }
+
+    /// Enters the pending directory. Tree snapshots check the depth before cycles.
+    pub(super) fn descend(&mut self, limit_first: bool) -> Result<(), ErrorKind> {
+        let Some(dir) = self.pending.take() else { return Ok(()) };
+        let full = self.len >= self.frames.capacity();
+        if (!limit_first || !full)
+            && (0..self.len).any(|index| self.frames.get(index).is_some_and(|(id, _)| id == dir))
+        {
+            return Err(ErrorKind::Corrupt);
+        }
+        if full {
+            return Err(ErrorKind::LimitExceeded);
+        }
+        self.frames.set(self.len, (dir, DirCursor::START));
+        self.len += 1;
+        Ok(())
     }
 }
 

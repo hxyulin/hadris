@@ -37,12 +37,9 @@ impl<const N: usize, const S: usize> Extents<N, S> {
     /// A stream whose first extent is `attr`.
     pub(crate) fn new(attr: &NonResident<'_>) -> Option<Self> {
         let mut extents = Self {
-            bytes: [0; N],
-            used: 0,
-            spans: [(0, 0, 0); S],
-            count: 0,
             size: attr.data_size,
             initialized: attr.initialized_size.min(attr.data_size),
+            ..Self::empty()
         };
         if attr.start_vcn != 0 {
             return None;

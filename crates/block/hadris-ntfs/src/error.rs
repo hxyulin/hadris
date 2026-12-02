@@ -59,28 +59,39 @@ pub enum Detail {
 }
 
 impl Detail {
+    const DETAILS: [(Self, &'static str); 19] = [
+        (Self::BootSector, "not an NTFS boot sector"),
+        (Self::Geometry, "invalid volume geometry"),
+        (Self::RecordSize, "records larger than 4096 bytes"),
+        (Self::BlockSize, "device blocks larger than 4096 bytes"),
+        (Self::Record, "invalid or unused record"),
+        (Self::UpdateSequence, "update sequence mismatch"),
+        (Self::StaleReference, "stale file reference"),
+        (Self::Attribute, "malformed or missing attribute"),
+        (Self::DataRun, "malformed mapping pairs"),
+        (Self::FileName, "malformed file name"),
+        (Self::Index, "malformed index"),
+        (Self::Upcase, "missing or malformed $UpCase"),
+        (Self::Compressed, "compressed stream"),
+        (Self::Encrypted, "encrypted stream"),
+        (
+            Self::AttributeList,
+            "malformed or unsupported $ATTRIBUTE_LIST",
+        ),
+        (
+            Self::OutsideVolume,
+            "a structure lies outside the declared volume",
+        ),
+        (
+            Self::ReparseData,
+            "data kept elsewhere by a WOF or deduplication reparse point",
+        ),
+        (Self::ReparseLink, "malformed symbolic link or junction"),
+        (Self::CompressionData, "malformed NTFS compression data"),
+    ];
+
     const fn description(self) -> &'static str {
-        match self {
-            Self::BootSector => "not an NTFS boot sector",
-            Self::Geometry => "invalid volume geometry",
-            Self::RecordSize => "records larger than 4096 bytes",
-            Self::BlockSize => "device blocks larger than 4096 bytes",
-            Self::Record => "invalid or unused record",
-            Self::UpdateSequence => "update sequence mismatch",
-            Self::StaleReference => "stale file reference",
-            Self::Attribute => "malformed or missing attribute",
-            Self::DataRun => "malformed mapping pairs",
-            Self::FileName => "malformed file name",
-            Self::Index => "malformed index",
-            Self::Upcase => "missing or malformed $UpCase",
-            Self::Compressed => "compressed stream",
-            Self::Encrypted => "encrypted stream",
-            Self::AttributeList => "malformed or unsupported $ATTRIBUTE_LIST",
-            Self::OutsideVolume => "a structure lies outside the declared volume",
-            Self::ReparseData => "data kept elsewhere by a WOF or deduplication reparse point",
-            Self::ReparseLink => "malformed symbolic link or junction",
-            Self::CompressionData => "malformed NTFS compression data",
-        }
+        Self::DETAILS[self as usize - 1].1
     }
 
     const fn kind(self) -> ErrorKind {
@@ -94,36 +105,6 @@ impl Detail {
             _ => ErrorKind::Corrupt,
         }
     }
-}
-
-impl fmt::Display for Detail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.description())
-    }
-}
-
-impl Detail {
-    const ALL: [Self; 19] = [
-        Self::BootSector,
-        Self::Geometry,
-        Self::RecordSize,
-        Self::BlockSize,
-        Self::Record,
-        Self::UpdateSequence,
-        Self::StaleReference,
-        Self::Attribute,
-        Self::DataRun,
-        Self::FileName,
-        Self::Index,
-        Self::Upcase,
-        Self::Compressed,
-        Self::Encrypted,
-        Self::AttributeList,
-        Self::OutsideVolume,
-        Self::ReparseData,
-        Self::ReparseLink,
-        Self::CompressionData,
-    ];
 
     /// The detail an NTFS operation recorded on `err`, if any.
     pub fn of<E>(err: &Error<E>) -> Option<Self> {
@@ -132,8 +113,8 @@ impl Detail {
 
     /// The detail `code` stands for, when it is one of this crate's codes.
     pub fn from_code(code: DetailCode) -> Option<Self> {
-        let code = code.code_in(DOMAIN)?;
-        Self::ALL.into_iter().find(|detail| *detail as u16 == code)
+        let index = usize::from(code.code_in(DOMAIN)?.checked_sub(1)?);
+        Self::DETAILS.get(index).map(|&(detail, _)| detail)
     }
 
     /// The code this detail is recorded with, in the `hadris-ntfs` domain.
@@ -144,6 +125,12 @@ impl Detail {
 
     pub(crate) fn error<E>(self, kind: ErrorKind) -> Error<E> {
         Error::new(kind, self.description()).with_detail(self.code())
+    }
+}
+
+impl fmt::Display for Detail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.description())
     }
 }
 
@@ -165,11 +152,11 @@ mod tests {
 
     #[test]
     fn details_round_trip_through_their_codes() {
-        for detail in Detail::ALL {
+        for (detail, _) in Detail::DETAILS {
             let err: Error<()> = Error::new(ErrorKind::Corrupt, "").with_detail(detail.code());
             assert_eq!(Detail::of(&err), Some(detail));
         }
-        let foreign = DetailCode::new("another-crate", Detail::ALL[0] as u16);
+        let foreign = DetailCode::new("another-crate", Detail::BootSector as u16);
         assert_eq!(Detail::from_code(foreign), None);
     }
 
@@ -196,7 +183,7 @@ mod tests {
             (Detail::ReparseLink, 18),
             (Detail::CompressionData, 19),
         ];
-        assert_eq!(pinned.len(), Detail::ALL.len());
+        assert_eq!(pinned.len(), Detail::DETAILS.len());
         for (detail, number) in pinned {
             let code = DetailCode::new("hadris-ntfs", number);
             assert_eq!(detail.code(), code);

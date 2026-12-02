@@ -5,11 +5,12 @@ use alloc::vec::Vec;
 use hadris_fs::ErrorKind;
 use hadris_storage::BlockSize;
 
-use crate::codec::check_block_size;
-use crate::codec::{FIRST_LOGICAL, Logical, MAX_LOGICAL};
+use crate::codec::{
+    FIRST_LOGICAL, Logical, MAX_LOGICAL, check_block_size, extended_range, extended_slot,
+};
 use crate::disk::Partitions;
 use crate::error::{Detail, TableError};
-use crate::raw::{Chs, RawMbr, RawMbrEntry};
+use crate::raw::{RawMbr, RawMbrEntry};
 use crate::{MbrType, Partition, PartitionFlags};
 
 /// A new MBR partition: its type, first block, length and flags.
@@ -148,20 +149,17 @@ impl Mbr {
     /// naming the first partition that would end past `block_count`. The
     /// table is unchanged on failure.
     pub fn set_block_count(&mut self, block_count: u64) -> Result<(), TableError> {
-        let past = self.primary.iter().position(|entry| {
+        let primary_past = self.primary.iter().map(|entry| {
             !entry.is_empty()
                 && u64::from(entry.start_lba()) + u64::from(entry.sector_count()) > block_count
         });
-        if let Some(slot) = past {
-            return Err(TableError::invalid(Detail::OutOfBounds).at(slot));
-        }
-        let past = self.logical.iter().position(|l| {
+        let logical_past = self.logical.iter().map(|l| {
             l.start
                 .checked_add(l.len)
                 .is_none_or(|end| end > block_count)
         });
-        if let Some(k) = past {
-            return Err(TableError::invalid(Detail::OutOfBounds).at(FIRST_LOGICAL + k));
+        if let Some(slot) = primary_past.chain(logical_past).position(|past| past) {
+            return Err(TableError::invalid(Detail::OutOfBounds).at(slot));
         }
         self.block_count = block_count;
         Ok(())
@@ -198,7 +196,7 @@ impl Mbr {
 
     /// The extended partition, if there is one.
     pub fn extended(&self) -> Option<Partition> {
-        self.extended_slot().and_then(|slot| self.entry(slot))
+        self.entry(extended_slot(&self.primary)?)
     }
 
     /// The raw entry of primary slot `slot` (0 to 3) as it will be written.
@@ -212,21 +210,6 @@ impl Mbr {
 
     pub(crate) fn logical_count(&self) -> usize {
         self.logical.len()
-    }
-
-    fn extended_slot(&self) -> Option<usize> {
-        self.primary
-            .iter()
-            .position(|e| MbrType::new(e.kind).is_extended())
-    }
-
-    fn extended_range(&self) -> Option<(u64, u64)> {
-        let slot = self.extended_slot()?;
-        let e = &self.primary[slot];
-        Some((
-            u64::from(e.start_lba()),
-            u64::from(e.start_lba()) + u64::from(e.sector_count()),
-        ))
     }
 
     /// Adds a primary partition in the first free slot and returns its index.
@@ -275,23 +258,20 @@ impl Mbr {
             return Err(TableError::invalid(Detail::Kind));
         }
         check_flags(entry.flags)?;
-        let (ext_start, ext_end) = self
-            .extended_range()
-            .ok_or(TableError::invalid(Detail::Extended))?;
-        let mut logical = self.logical.clone();
-        logical.push(Logical {
-            ebr: 0,
-            start: entry.start,
-            len: entry.len,
-            kind: kind.code(),
-            boot: entry.flags.to_mbr(),
-        });
-        place_logicals(ext_start, ext_end, &mut logical)?;
-        let index = logical
+        self.edit_logicals(None, |logical| {
+            logical.push(Logical {
+                ebr: 0,
+                start: entry.start,
+                len: entry.len,
+                kind: kind.code(),
+                boot: entry.flags.to_mbr(),
+            });
+        })?;
+        let index = self
+            .logical
             .iter()
             .position(|l| l.start == entry.start)
             .map_or(FIRST_LOGICAL, |k| FIRST_LOGICAL + k);
-        self.logical = logical;
         Ok(index)
     }
 
@@ -321,14 +301,9 @@ impl Mbr {
         if k >= self.logical.len() {
             return Err(no_such(index));
         }
-        let (ext_start, ext_end) = self
-            .extended_range()
-            .ok_or(TableError::invalid(Detail::Extended))?;
-        let mut logical = self.logical.clone();
-        logical.remove(k);
-        place_logicals(ext_start, ext_end, &mut logical)?;
-        self.logical = logical;
-        Ok(())
+        self.edit_logicals(None, |logical| {
+            logical.remove(k);
+        })
     }
 
     /// Changes the length of partition `index` to `len` blocks, keeping its
@@ -384,10 +359,8 @@ impl Mbr {
         if index < FIRST_LOGICAL {
             self.check_primary(index, &entry)?;
             if kind.is_extended() {
-                let end = entry.start.saturating_add(entry.len);
-                let mut logical = self.logical.clone();
-                place_logicals(entry.start, end, &mut logical)?;
-                self.logical = logical;
+                let bounds = (entry.start, entry.start + entry.len);
+                self.edit_logicals(Some(bounds), |_| {})?;
             }
             self.primary[index] = primary_entry(&entry);
             return Ok(());
@@ -396,15 +369,25 @@ impl Mbr {
         if entry.kind.is_empty() || entry.kind.is_protective() {
             return Err(TableError::invalid(Detail::Kind));
         }
-        let (ext_start, ext_end) = self
-            .extended_range()
+        self.edit_logicals(None, |logical| {
+            let target = &mut logical[index - FIRST_LOGICAL];
+            target.len = entry.len;
+            target.kind = entry.kind.code();
+            target.boot = entry.flags.to_mbr();
+        })
+    }
+
+    fn edit_logicals(
+        &mut self,
+        bounds: Option<(u64, u64)>,
+        edit: impl FnOnce(&mut Vec<Logical>),
+    ) -> Result<(), TableError> {
+        let (start, end) = bounds
+            .or_else(|| extended_range(&self.primary))
             .ok_or(TableError::invalid(Detail::Extended))?;
         let mut logical = self.logical.clone();
-        let target = &mut logical[index - FIRST_LOGICAL];
-        target.len = entry.len;
-        target.kind = entry.kind.code();
-        target.boot = entry.flags.to_mbr();
-        place_logicals(ext_start, ext_end, &mut logical)?;
+        edit(&mut logical);
+        place_logicals(start, end, &mut logical)?;
         self.logical = logical;
         Ok(())
     }
@@ -454,76 +437,58 @@ impl Mbr {
     /// express, and `write` fails with [`ErrorKind::LimitExceeded`] instead
     /// of writing a different table than it read.
     pub(crate) fn validate(&self) -> Result<(), TableError> {
-        fn fits(value: Option<u64>) -> bool {
-            value.is_some_and(|v| u32::try_from(v).is_ok())
-        }
-        let Some((ext_start, _)) = self.extended_range() else {
-            return Ok(());
-        };
-        for (k, logical) in self.logical.iter().enumerate() {
-            let overflow = || {
-                TableError::new(ErrorKind::LimitExceeded, Detail::FieldOverflow)
-                    .at(FIRST_LOGICAL + k)
-            };
-            let ebr = if k == 0 { ext_start } else { logical.ebr };
-            if !fits(logical.start.checked_sub(ebr)) || u32::try_from(logical.len).is_err() {
-                return Err(overflow());
-            }
-            if let Some(next) = self.logical.get(k + 1)
-                && (!fits(next.ebr.checked_sub(ext_start)) || !fits(Some(next.end() - next.ebr)))
-            {
-                return Err(overflow());
-            }
-        }
-        Ok(())
+        self.ebr_records(true, |_, _| {})
     }
 
-    /// The extended boot records to write: each block and its record.
-    pub(crate) fn ebr_records(&self) -> Vec<(u64, RawMbr)> {
-        let mut records = Vec::new();
-        let Some((ext_start, _)) = self.extended_range() else {
-            return records;
+    /// Visits each extended boot record and its block in write order.
+    pub(crate) fn visit_ebrs(&self, visit: impl FnMut(u64, RawMbr)) {
+        self.ebr_records(false, visit)
+            .expect("unchecked EBR encoding");
+    }
+
+    fn ebr_records(
+        &self,
+        checked: bool,
+        mut visit: impl FnMut(u64, RawMbr),
+    ) -> Result<(), TableError> {
+        let Some((ext_start, _)) = extended_range(&self.primary) else {
+            return Ok(());
         };
         if self.logical.is_empty() {
-            records.push((ext_start, RawMbr::default()));
-            return records;
+            visit(ext_start, RawMbr::default());
         }
         for (k, logical) in self.logical.iter().enumerate() {
             let ebr = if k == 0 { ext_start } else { logical.ebr };
+            let relocated = |kind, boot, start: u64, base: u64, len| {
+                let relative = start.wrapping_sub(base);
+                let max = u64::from(u32::MAX);
+                if checked && (start < base || relative > max || len > max) {
+                    let overflow = TableError::new(ErrorKind::LimitExceeded, Detail::FieldOverflow);
+                    return Err(overflow.at(FIRST_LOGICAL + k));
+                }
+                Ok(RawMbrEntry::located(
+                    kind,
+                    boot,
+                    start,
+                    relative as u32,
+                    len,
+                ))
+            };
             let mut record = RawMbr::default();
-            record.entries[0] = located(
-                logical.kind,
-                logical.boot,
-                logical.start,
-                logical.start - ebr,
-                logical.len,
-            );
+            record.entries[0] =
+                relocated(logical.kind, logical.boot, logical.start, ebr, logical.len)?;
             if let Some(next) = self.logical.get(k + 1) {
-                record.entries[1] = located(
+                record.entries[1] = relocated(
                     MbrType::EXTENDED.code(),
                     0,
                     next.ebr,
-                    next.ebr - ext_start,
+                    ext_start,
                     next.end() - next.ebr,
-                );
+                )?;
             }
-            records.push((ebr, record));
+            visit(ebr, record);
         }
-        records
-    }
-}
-
-/// An entry whose fields count from `relative` while its CHS addresses use
-/// the absolute block `absolute`.
-fn located(kind: u8, boot: u8, absolute: u64, relative: u64, len: u64) -> RawMbrEntry {
-    let chs = |lba: u64| u32::try_from(lba).map_or(Chs::OUT_OF_RANGE, Chs::from_lba);
-    RawMbrEntry {
-        boot_indicator: boot,
-        start_chs: chs(absolute),
-        kind,
-        end_chs: chs(absolute + len.saturating_sub(1)),
-        start_lba: (relative as u32).to_le_bytes(),
-        sector_count: (len as u32).to_le_bytes(),
+        Ok(())
     }
 }
 
@@ -562,21 +527,24 @@ pub(crate) fn place_logicals(
         if l.len == 0 {
             return Err(TableError::invalid(Detail::Size));
         }
-        if l.start <= ext_start || l.end() > ext_end || l.start.checked_add(l.len).is_none() {
+        let Some(end) = l
+            .start
+            .checked_add(l.len)
+            .filter(|&end| l.start > ext_start && end <= ext_end)
+        else {
             return Err(TableError::invalid(Detail::OutOfBounds).at(index));
-        }
+        };
         if k == 0 {
             l.ebr = ext_start;
         } else if !(prev_end <= l.ebr && l.ebr < l.start) || l.ebr == ext_start {
             l.ebr = l.start - 1;
         }
         if l.ebr < prev_end {
-            let other = if k == 0 { index } else { index - 1 };
             return Err(TableError::invalid(Detail::Overlap)
                 .at(index)
-                .overlapping(other));
+                .overlapping(index - 1));
         }
-        prev_end = l.end();
+        prev_end = end;
     }
     Ok(())
 }
@@ -701,7 +669,8 @@ mod tests {
             (err.detail(), err.index(), err.other()),
             (Detail::Overlap, Some(5), Some(4))
         );
-        let records = mbr.ebr_records();
+        let mut records = Vec::new();
+        mbr.visit_ebrs(|lba, record| records.push((lba, record)));
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].0, 1000);
         assert_eq!(records[0].1.entries[0].start_lba(), 100);
@@ -718,9 +687,15 @@ mod tests {
         );
         mbr.remove(4).unwrap();
         assert_eq!(mbr.entry(4).unwrap().start(), 1500);
-        assert_eq!(mbr.ebr_records()[0].0, 1000);
-        assert_eq!(mbr.ebr_records()[0].1.entries[0].start_lba(), 500);
+        records.clear();
+        mbr.visit_ebrs(|lba, record| records.push((lba, record)));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, 1000);
+        assert_eq!(records[0].1.entries[0].start_lba(), 500);
         mbr.remove(4).unwrap();
+        records.clear();
+        mbr.visit_ebrs(|lba, record| records.push((lba, record)));
+        assert_eq!(records, [(1000, RawMbr::default())]);
         mbr.remove(0).unwrap();
         assert!(mbr.extended().is_none());
     }

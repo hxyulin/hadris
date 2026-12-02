@@ -1,8 +1,11 @@
 use super::{Read, Seek, Write};
-use crate::device::{byte_offset, check_blocks};
+use crate::device::{DevicePointer, byte_offset, check_blocks};
 use crate::{BlockIndex, BlockSize, MemBuffer, MemDevice, Partition, ReadOnly, StreamDeviceError};
 use core::convert::Infallible;
 use hadris_io::{Error, ErrorKind, ErrorType, SeekFrom};
+
+#[cfg(feature = "alloc")]
+use {super::cache::Immediate, crate::block_poll::BlockDevice as PollDevice, crate::read_ahead};
 
 mod sealed {
     pub trait Sealed {}
@@ -11,6 +14,8 @@ mod sealed {
 io_transform! {
 
 /// A device addressed in whole logical blocks.
+///
+/// `&mut D` and, with `alloc`, `Box<D>` forward to the underlying device.
 ///
 /// Buffers passed to [`read_blocks`](Self::read_blocks) and
 /// [`write_blocks`](Self::write_blocks) must be a whole number of blocks.
@@ -116,33 +121,36 @@ pub trait BlockDevice: ErrorType {
     }
 }
 
-impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
+impl<T> BlockDevice for T
+where
+    T: DevicePointer<Target: BlockDevice> + ErrorType<Error = <T::Target as ErrorType>::Error>,
+{
     fn block_size(&self) -> BlockSize {
-        D::block_size(self)
+        T::Target::block_size(self)
     }
 
     fn physical_block_size(&self) -> BlockSize {
-        D::physical_block_size(self)
+        T::Target::physical_block_size(self)
     }
 
     fn block_count(&self) -> u64 {
-        D::block_count(self)
+        T::Target::block_count(self)
     }
 
     fn max_block_count(&self) -> u64 {
-        D::max_block_count(self)
+        T::Target::max_block_count(self)
     }
 
     fn disk_offset(&self) -> u64 {
-        D::disk_offset(self)
+        T::Target::disk_offset(self)
     }
 
     fn writable(&self) -> bool {
-        D::writable(self)
+        T::Target::writable(self)
     }
 
     async fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
-        D::read_blocks(self, first, buf).await
+        T::Target::read_blocks(self, first, buf).await
     }
 
     async fn write_blocks(
@@ -150,54 +158,11 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
         first: BlockIndex,
         buf: &[u8],
     ) -> Result<(), Error<Self::Error>> {
-        D::write_blocks(self, first, buf).await
+        T::Target::write_blocks(self, first, buf).await
     }
 
     async fn flush(&mut self) -> Result<(), Error<Self::Error>> {
-        D::flush(self).await
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl<D: BlockDevice + ?Sized> BlockDevice for alloc::boxed::Box<D> {
-    fn block_size(&self) -> BlockSize {
-        D::block_size(self)
-    }
-
-    fn physical_block_size(&self) -> BlockSize {
-        D::physical_block_size(self)
-    }
-
-    fn block_count(&self) -> u64 {
-        D::block_count(self)
-    }
-
-    fn max_block_count(&self) -> u64 {
-        D::max_block_count(self)
-    }
-
-    fn disk_offset(&self) -> u64 {
-        D::disk_offset(self)
-    }
-
-    fn writable(&self) -> bool {
-        D::writable(self)
-    }
-
-    async fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
-        D::read_blocks(self, first, buf).await
-    }
-
-    async fn write_blocks(
-        &mut self,
-        first: BlockIndex,
-        buf: &[u8],
-    ) -> Result<(), Error<Self::Error>> {
-        D::write_blocks(self, first, buf).await
-    }
-
-    async fn flush(&mut self) -> Result<(), Error<Self::Error>> {
-        D::flush(self).await
+        T::Target::flush(self).await
     }
 }
 
@@ -362,7 +327,7 @@ impl<T: Seek> StreamDevice<T> {
             )),
         };
         let block_count = len / u64::from(block_size.get());
-        Ok(Self { inner, block_size, block_count, grows: false })
+        Ok(Self::with_block_count(inner, block_size, block_count))
     }
 
     /// Wraps a stream that can be extended past its end, measuring it as
@@ -377,6 +342,13 @@ impl<T: Seek> StreamDevice<T> {
         let mut device = Self::new(inner, block_size).await?;
         device.grows = true;
         Ok(device)
+    }
+
+    async fn seek_block(&mut self, first: BlockIndex) -> Result<(), Error<T::Error>> {
+        let offset = byte_offset(self.block_size, first)?;
+        self.inner.seek(SeekFrom::Start(offset)).await
+            .map(drop)
+            .map_err(|err| Error::device(err, "seeking the stream failed"))
     }
 }
 
@@ -430,11 +402,7 @@ impl<T: Read + Seek + StreamWrite> BlockDevice for StreamDevice<T> {
 
     async fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
         check_blocks(self.block_size, self.block_count, first, buf.len())?;
-        let offset = byte_offset(self.block_size, first)?;
-        self.inner
-            .seek(SeekFrom::Start(offset))
-            .await
-            .map_err(|err| Error::device(err, "seeking the stream failed"))?;
+        self.seek_block(first).await?;
         self.inner
             .read_exact(buf)
             .await
@@ -447,11 +415,7 @@ impl<T: Read + Seek + StreamWrite> BlockDevice for StreamDevice<T> {
         buf: &[u8],
     ) -> Result<(), Error<Self::Error>> {
         let count = check_blocks(self.block_size, self.max_block_count(), first, buf.len())?;
-        let offset = byte_offset(self.block_size, first)?;
-        self.inner
-            .seek(SeekFrom::Start(offset))
-            .await
-            .map_err(|err| Error::device(err, "seeking the stream failed"))?;
+        self.seek_block(first).await?;
         self.inner.stream_write_all(buf).await?;
         self.block_count = self.block_count.max(first.get() + count);
         Ok(())
@@ -542,10 +506,7 @@ impl<D: BlockDevice> BlockDevice for ReadOnly<D> {
 /// buffering. External changes to the device require [`clear`](Self::clear).
 #[cfg(feature = "alloc")]
 #[derive(Debug)]
-pub struct ReadAhead<D> {
-    inner: D,
-    windows: crate::read_ahead::Windows,
-}
+pub struct ReadAhead<D>(read_ahead::ReadAhead<Immediate<D>>);
 
 #[cfg(feature = "alloc")]
 impl<D: BlockDevice> ReadAhead<D> {
@@ -553,35 +514,32 @@ impl<D: BlockDevice> ReadAhead<D> {
     ///
     /// Capacity is clamped to the device size and addressable allocation size.
     pub fn new(inner: D, capacity: usize) -> Self {
-        let size = inner.block_size().get() as usize;
-        let windows = crate::read_ahead::Windows::new(size, capacity, inner.block_count());
-        Self { inner, windows }
+        Self(read_ahead::ReadAhead::with_mode(Immediate(inner), capacity, true))
     }
 
     /// Maximum number of blocks held across both windows.
     pub fn capacity(&self) -> usize {
-        self.windows.capacity()
+        self.0.capacity()
     }
 
     /// Discards cached contents, retaining allocated buffers for reuse.
     pub fn clear(&mut self) {
-        self.windows.clear();
+        self.0.clear();
     }
 
     /// Borrows the underlying device.
     pub fn get_ref(&self) -> &D {
-        &self.inner
+        &self.0.get_ref().0
     }
 
     /// Discards cached contents before mutably borrowing the device.
     pub fn get_mut(&mut self) -> &mut D {
-        self.clear();
-        &mut self.inner
+        &mut self.0.get_mut().0
     }
 
     /// Returns the underlying device. No flush is needed for this adapter.
     pub fn into_inner(self) -> D {
-        self.inner
+        self.0.into_inner().0
     }
 }
 
@@ -592,245 +550,23 @@ impl<D: ErrorType> ErrorType for ReadAhead<D> {
 
 #[cfg(feature = "alloc")]
 impl<D: BlockDevice> BlockDevice for ReadAhead<D> {
-    fn block_size(&self) -> BlockSize { self.inner.block_size() }
-    fn physical_block_size(&self) -> BlockSize { self.inner.physical_block_size() }
-    fn block_count(&self) -> u64 { self.inner.block_count() }
-    fn max_block_count(&self) -> u64 { self.inner.max_block_count() }
-    fn disk_offset(&self) -> u64 { self.inner.disk_offset() }
-    fn writable(&self) -> bool { self.inner.writable() }
+    fn block_size(&self) -> BlockSize { self.get_ref().block_size() }
+    fn physical_block_size(&self) -> BlockSize { self.get_ref().physical_block_size() }
+    fn block_count(&self) -> u64 { self.get_ref().block_count() }
+    fn max_block_count(&self) -> u64 { self.get_ref().max_block_count() }
+    fn disk_offset(&self) -> u64 { self.get_ref().disk_offset() }
+    fn writable(&self) -> bool { self.get_ref().writable() }
 
     async fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
-        let size = self.inner.block_size().get() as usize;
-        let (slot, fetched) = match self.windows.plan(self.inner.block_size(), self.inner.block_count(), first, buf) {
-            crate::read_ahead::Plan::Hit => return Ok(()),
-            crate::read_ahead::Plan::Bypass => return self.inner.read_blocks(first, buf).await,
-            crate::read_ahead::Plan::Fetch { slot, fetched } => (slot, fetched),
-        };
-        if let Err(error) = self.inner.read_blocks(first, self.windows.target(slot, fetched)).await {
-            if fetched * size == buf.len() { return Err(error); }
-            return self.inner.read_blocks(first, buf).await;
-        }
-        self.windows.fill(slot, fetched, first.get(), buf);
-        Ok(())
+        self.0.read_blocks(first, buf).run_immediate()
     }
 
     async fn write_blocks(&mut self, first: BlockIndex, buf: &[u8]) -> Result<(), Error<Self::Error>> {
-        self.windows.invalidate(self.inner.block_size().get() as usize, first.get(), buf.len());
-        self.inner.write_blocks(first, buf).await
+        self.0.write_blocks(first, buf).run_immediate()
     }
 
     async fn flush(&mut self) -> Result<(), Error<Self::Error>> {
-        self.inner.flush().await
-    }
-}
-
-/// A write-back LRU cache of whole blocks.
-///
-/// Writes stay in memory until [`flush`](BlockDevice::flush), eviction or
-/// [`finish`](Self::finish). Dropping the cache discards unflushed writes.
-/// Flush writes each run of consecutive dirty blocks in one device call.
-///
-/// The first write goes straight to the device, so a device that refuses
-/// writes says so on that call rather than at a later flush. Requests outside
-/// the device bypass the cache and fail with the device's own error. Requests
-/// of at least `capacity` blocks also go straight to the device, since caching
-/// them would evict everything else; reads still see cached dirty blocks.
-/// Before a write goes straight to the device, the dirty blocks it covers are
-/// written back and every cached copy of them is dropped, so a failed write
-/// leaves no stale block for a later flush. A failed write may already have
-/// replaced some of the blocks it covers; earlier writes to the others survive.
-#[cfg(feature = "alloc")]
-#[derive(Debug)]
-pub struct Cache<D> {
-    inner: D,
-    state: crate::cache::CacheState,
-    written: bool,
-}
-
-#[cfg(feature = "alloc")]
-impl<D: BlockDevice> Cache<D> {
-    /// Caches up to `capacity` blocks of `inner`. A capacity of zero is treated as one.
-    pub fn new(inner: D, capacity: usize) -> Self {
-        let block_size = inner.block_size().get() as usize;
-        Self { inner, state: crate::cache::CacheState::new(capacity, block_size), written: false }
-    }
-
-    /// Whether any cached block has unflushed writes.
-    pub fn is_dirty(&self) -> bool {
-        self.state.is_dirty()
-    }
-
-    /// Flushes every dirty block and returns the underlying device. On
-    /// failure the cache comes back with the error, still holding the blocks
-    /// it could not write, so the caller can retry or recover them.
-    ///
-    /// # Errors
-    ///
-    /// Returns the cache and the flush error, preserving blocks that could
-    /// not be written. Completed writes are not rolled back.
-    #[allow(clippy::result_large_err)]
-    pub async fn finish(mut self) -> Result<D, (Self, Error<D::Error>)> {
-        match self.flush().await {
-            Ok(()) => Ok(self.inner),
-            Err(error) => Err((self, error)),
-        }
-    }
-
-    /// Returns the underlying device, discarding unflushed writes.
-    pub fn into_inner(self) -> D {
-        self.inner
-    }
-
-    /// Borrows the underlying device.
-    pub fn get_ref(&self) -> &D {
-        &self.inner
-    }
-
-    /// Drops the cached blocks that have no unflushed writes before mutably
-    /// borrowing the device, so later reads see changes made through it.
-    /// Dirty blocks stay and overwrite the device at the next flush. The
-    /// device must keep its block size.
-    pub fn get_mut(&mut self) -> &mut D {
-        self.state.drop_clean();
-        &mut self.inner
-    }
-
-    /// Most blocks the cache holds.
-    pub fn capacity(&self) -> usize {
-        self.state.capacity()
-    }
-
-    async fn slot_for(&mut self, index: u64, load: bool) -> Result<usize, Error<D::Error>> {
-        if let Some(slot) = self.state.lookup(index) {
-            return Ok(slot);
-        }
-        let slot = match self.state.victim() {
-            Some(slot) => {
-                if let Some(evicted) = self.state.dirty_index(slot) {
-                    self.write_back(evicted).await?;
-                }
-                slot
-            }
-            None => self.state.grow(),
-        };
-        self.state.forget(slot);
-        if load {
-            self.inner.read_blocks(BlockIndex::new(index), self.state.data_mut(slot)).await?;
-        }
-        self.state.assign(slot, index);
-        Ok(slot)
-    }
-
-    async fn write_back(&mut self, index: u64) -> Result<(), Error<D::Error>> {
-        let slot = self.state.peek(index).unwrap_or_default();
-        self.inner.write_blocks(BlockIndex::new(index), self.state.data(slot)).await?;
-        self.state.clean_range(index, 1);
-        Ok(())
-    }
-
-    fn in_range(&self, first: BlockIndex, len: usize) -> bool {
-        check_blocks::<Infallible>(self.inner.block_size(), self.inner.block_count(), first, len).is_ok()
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl<D: ErrorType> ErrorType for Cache<D> {
-    type Error = D::Error;
-}
-
-#[cfg(feature = "alloc")]
-impl<D: BlockDevice> BlockDevice for Cache<D> {
-    fn block_size(&self) -> BlockSize {
-        self.inner.block_size()
-    }
-
-    fn physical_block_size(&self) -> BlockSize {
-        self.inner.physical_block_size()
-    }
-
-    fn block_count(&self) -> u64 {
-        self.inner.block_count()
-    }
-
-    fn max_block_count(&self) -> u64 {
-        self.inner.max_block_count()
-    }
-
-    fn disk_offset(&self) -> u64 {
-        self.inner.disk_offset()
-    }
-
-    fn writable(&self) -> bool {
-        self.inner.writable()
-    }
-
-    async fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
-        if !self.in_range(first, buf.len()) {
-            return self.inner.read_blocks(first, buf).await;
-        }
-        let size = self.inner.block_size().get() as usize;
-        let count = buf.len() / size;
-        if count >= self.state.capacity() {
-            self.inner.read_blocks(first, buf).await?;
-            self.state.overlay_dirty(first.get(), buf);
-            return Ok(());
-        }
-        let mut i = 0;
-        while i < count {
-            let index = first.get() + i as u64;
-            if let Some(slot) = self.state.lookup(index) {
-                buf[i * size..(i + 1) * size].copy_from_slice(self.state.data(slot));
-                i += 1;
-                continue;
-            }
-            let end = self.state.uncached_end(first.get(), i, count);
-            self.inner.read_blocks(BlockIndex::new(index), &mut buf[i * size..end * size]).await?;
-            for k in i..end {
-                let slot = match self.slot_for(first.get() + k as u64, false).await {
-                    Ok(slot) => slot,
-                    Err(err) if err.kind() == ErrorKind::ReadOnly => continue,
-                    Err(err) => return Err(err),
-                };
-                self.state.data_mut(slot).copy_from_slice(&buf[k * size..(k + 1) * size]);
-            }
-            i = end;
-        }
-        Ok(())
-    }
-
-    async fn write_blocks(
-        &mut self,
-        first: BlockIndex,
-        buf: &[u8],
-    ) -> Result<(), Error<Self::Error>> {
-        let size = self.inner.block_size().get() as usize;
-        let count = buf.len() / size;
-        if !self.written || !self.in_range(first, buf.len()) || count >= self.state.capacity() {
-            loop {
-                let Some(index) = self.state.dirty_in(first.get(), count).next() else { break };
-                self.write_back(index).await?;
-            }
-            self.state.invalidate(first.get(), count);
-            self.inner.write_blocks(first, buf).await?;
-            self.written = true;
-            return Ok(());
-        }
-        for (i, chunk) in buf.chunks_exact(size).enumerate() {
-            let slot = self.slot_for(first.get() + i as u64, false).await?;
-            self.state.data_mut(slot).copy_from_slice(chunk);
-            self.state.mark_dirty(slot);
-        }
-        Ok(())
-    }
-
-    async fn flush(&mut self) -> Result<(), Error<Self::Error>> {
-        while let Some(start) = self.state.first_dirty() {
-            let len = self.state.dirty_run(start);
-            let run = self.state.gather(start, len);
-            self.inner.write_blocks(BlockIndex::new(start), run).await?;
-            self.state.clean_range(start, len);
-        }
-        self.inner.flush().await
+        self.0.flush().run_immediate()
     }
 }
 

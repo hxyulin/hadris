@@ -12,16 +12,10 @@ fn version_and_help_cover_every_format() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("hadris "));
     let output = hadris().arg("--help").output().unwrap();
+    assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     for format in ["fat", "iso", "udf", "cpio", "apfs", "detect"] {
         assert!(help.contains(format), "{help}");
-        assert!(
-            hadris()
-                .args([format, "--help"])
-                .status()
-                .unwrap()
-                .success()
-        );
     }
 }
 

@@ -304,59 +304,13 @@ impl<'a> BTreeNode<'a> {
                 "variable-size B-tree entries",
             ));
         }
-        let toc_start = self.table_offset as usize;
-        let toc_end = toc_start
-            .checked_add(self.table_length as usize)
-            .ok_or(crate::ApfsError::AddressOverflow)?;
-        if toc_end > self.data.len() || self.key_count as usize > self.table_length as usize / 4 {
-            return Err(crate::ApfsError::InputTooSmall);
-        }
-        let key_space_start = toc_end;
-        // Only leaf entries use the tree's declared leaf value size. Non-leaf
-        // (index) node entries always store an 8-byte child object identifier,
-        // regardless of the leaf value size recorded in `btree_info_t`.
+        // Index values are 8-byte child object identifiers.
         let value_size = if self.is_leaf() {
             info.fixed.value_size as usize
         } else {
             8
         };
-        let mut entries = alloc::vec::Vec::with_capacity(self.key_count as usize);
-        for i in 0..self.key_count as usize {
-            let off = toc_start + i * 4;
-            let key_off = u16::from_le_bytes(crate::types::take(self.data, off)?) as usize;
-            let value_off = u16::from_le_bytes(crate::types::take(self.data, off + 2)?) as usize;
-            let key_start = key_space_start
-                .checked_add(key_off)
-                .ok_or(crate::ApfsError::AddressOverflow)?;
-            let key_end = key_start
-                .checked_add(info.fixed.key_size as usize)
-                .ok_or(crate::ApfsError::AddressOverflow)?;
-            let value_space_end = if self.is_root() {
-                self.data
-                    .len()
-                    .checked_sub(BTreeInfo::SIZE)
-                    .ok_or(crate::ApfsError::InputTooSmall)?
-            } else {
-                self.data.len()
-            };
-            let value_start = value_space_end
-                .checked_sub(value_off)
-                .ok_or(crate::ApfsError::InputTooSmall)?;
-            let value_end = value_start
-                .checked_add(value_size)
-                .ok_or(crate::ApfsError::AddressOverflow)?;
-            entries.push(FixedEntry {
-                key: self
-                    .data
-                    .get(key_start..key_end)
-                    .ok_or(crate::ApfsError::InputTooSmall)?,
-                value: self
-                    .data
-                    .get(value_start..value_end)
-                    .ok_or(crate::ApfsError::InputTooSmall)?,
-            });
-        }
-        Ok(entries)
+        self.entries(Some((info.fixed.key_size as usize, value_size)))
     }
 
     /// Iterates variable-size entries from this node.
@@ -367,50 +321,51 @@ impl<'a> BTreeNode<'a> {
     /// an offset overflows.
     #[cfg(feature = "alloc")]
     pub fn variable_entries(&self) -> crate::Result<alloc::vec::Vec<FixedEntry<'a>>> {
-        let toc_start = self.table_offset as usize;
+        self.entries(None)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn entries(
+        &self,
+        fixed: Option<(usize, usize)>,
+    ) -> crate::Result<alloc::vec::Vec<FixedEntry<'a>>> {
+        use crate::ApfsError::{AddressOverflow, InputTooSmall};
+
+        let toc_start = usize::from(self.table_offset);
         let toc_end = toc_start
-            .checked_add(self.table_length as usize)
-            .ok_or(crate::ApfsError::AddressOverflow)?;
-        if toc_end > self.data.len() || self.key_count as usize > self.table_length as usize / 8 {
-            return Err(crate::ApfsError::InputTooSmall);
+            .checked_add(usize::from(self.table_length))
+            .ok_or(AddressOverflow)?;
+        let width = if fixed.is_some() { 4 } else { 8 };
+        let count = self.key_count as usize;
+        let toc = self.data.get(toc_start..toc_end).ok_or(InputTooSmall)?;
+        if count > toc.len() / width {
+            return Err(InputTooSmall);
         }
-        let key_space_start = toc_end;
-        let mut entries = alloc::vec::Vec::with_capacity(self.key_count as usize);
-        for i in 0..self.key_count as usize {
-            let off = toc_start + i * 8;
-            let key_off = u16::from_le_bytes(crate::types::take(self.data, off)?) as usize;
-            let key_len = u16::from_le_bytes(crate::types::take(self.data, off + 2)?) as usize;
-            let value_off = u16::from_le_bytes(crate::types::take(self.data, off + 4)?) as usize;
-            let value_len = u16::from_le_bytes(crate::types::take(self.data, off + 6)?) as usize;
-            let key_start = key_space_start
-                .checked_add(key_off)
-                .ok_or(crate::ApfsError::AddressOverflow)?;
-            let key_end = key_start
-                .checked_add(key_len)
-                .ok_or(crate::ApfsError::AddressOverflow)?;
-            let value_space_end = if self.is_root() {
-                self.data
-                    .len()
-                    .checked_sub(BTreeInfo::SIZE)
-                    .ok_or(crate::ApfsError::InputTooSmall)?
-            } else {
-                self.data.len()
+        let trailer = if self.is_root() { BTreeInfo::SIZE } else { 0 };
+        let mut entries = alloc::vec::Vec::with_capacity(count);
+        for entry in toc.chunks_exact(width).take(count) {
+            let field = |at| {
+                crate::types::take(entry, at)
+                    .map(u16::from_le_bytes)
+                    .map(usize::from)
             };
-            let value_start = value_space_end
-                .checked_sub(value_off)
-                .ok_or(crate::ApfsError::InputTooSmall)?;
-            let value_end = value_start
-                .checked_add(value_len)
-                .ok_or(crate::ApfsError::AddressOverflow)?;
+            let key_off = field(0)?;
+            let (key_len, value_off, value_len) = match fixed {
+                Some((key, value)) => (key, field(2)?, value),
+                None => (field(2)?, field(4)?, field(6)?),
+            };
+            let key_start = toc_end.checked_add(key_off).ok_or(AddressOverflow)?;
+            let key_end = key_start.checked_add(key_len).ok_or(AddressOverflow)?;
+            let value_start = self
+                .data
+                .len()
+                .checked_sub(trailer)
+                .and_then(|end| end.checked_sub(value_off))
+                .ok_or(InputTooSmall)?;
+            let value_end = value_start.checked_add(value_len).ok_or(AddressOverflow)?;
             entries.push(FixedEntry {
-                key: self
-                    .data
-                    .get(key_start..key_end)
-                    .ok_or(crate::ApfsError::InputTooSmall)?,
-                value: self
-                    .data
-                    .get(value_start..value_end)
-                    .ok_or(crate::ApfsError::InputTooSmall)?,
+                key: self.data.get(key_start..key_end).ok_or(InputTooSmall)?,
+                value: self.data.get(value_start..value_end).ok_or(InputTooSmall)?,
             });
         }
         Ok(entries)

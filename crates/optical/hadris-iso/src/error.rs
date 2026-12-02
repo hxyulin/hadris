@@ -77,67 +77,50 @@ pub enum Detail {
 }
 
 impl Detail {
-    const fn description(self) -> &'static str {
-        match self {
-            Self::DescriptorHeader => "invalid volume descriptor header",
-            Self::NoPrimaryDescriptor => "no primary volume descriptor",
-            Self::Terminator => "invalid volume descriptor set terminator",
-            Self::BlockSize => "unsupported logical or device block size",
-            Self::DescriptorFields => "volume descriptor fields disagree",
-            Self::DirectoryRecord => "invalid directory record",
-            Self::MultiExtent => "invalid multi-extent file",
-            Self::OutsideImage => "a pointer lies outside the image",
-            Self::Interleaved => "interleaved or multi-volume file",
-            Self::SystemUse => "invalid system use area",
-            Self::BootCatalog => "invalid El Torito boot catalog",
-            Self::NoNamespace => "the image has no tree for this namespace",
-            Self::BootImage => "boot image missing or unfit for its entry",
-            Self::BootInfoTable => "boot image too small for a boot information table",
-            Self::CatalogPath => "invalid boot catalog path",
-            Self::Relocation => "directory tree too deep or relocation directory clashes",
-            Self::Identifier => "volume identifier too long",
-            Self::ImageTooLarge => "image exceeds a 32-bit block count",
-            Self::HybridBoot => "hybrid boot options do not fit the image",
-            Self::Content => "a file changed after it was measured",
-            Self::StoredContent => "stored content lives on another device",
-            Self::OutputBlockSize => "output block size does not divide 2048",
-            Self::Session => "session cannot be written on this image",
-        }
-    }
-}
-
-impl fmt::Display for Detail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.description())
-    }
-}
-
-impl Detail {
-    const ALL: [Self; 23] = [
-        Self::DescriptorHeader,
-        Self::NoPrimaryDescriptor,
-        Self::Terminator,
-        Self::BlockSize,
-        Self::DescriptorFields,
-        Self::DirectoryRecord,
-        Self::MultiExtent,
-        Self::OutsideImage,
-        Self::Interleaved,
-        Self::SystemUse,
-        Self::BootCatalog,
-        Self::NoNamespace,
-        Self::BootImage,
-        Self::BootInfoTable,
-        Self::CatalogPath,
-        Self::Relocation,
-        Self::Identifier,
-        Self::ImageTooLarge,
-        Self::HybridBoot,
-        Self::Content,
-        Self::StoredContent,
-        Self::OutputBlockSize,
-        Self::Session,
+    const DETAILS: [(Self, &'static str); 23] = [
+        (Self::DescriptorHeader, "invalid volume descriptor header"),
+        (Self::NoPrimaryDescriptor, "no primary volume descriptor"),
+        (Self::Terminator, "invalid volume descriptor set terminator"),
+        (Self::BlockSize, "unsupported logical or device block size"),
+        (Self::DescriptorFields, "volume descriptor fields disagree"),
+        (Self::DirectoryRecord, "invalid directory record"),
+        (Self::MultiExtent, "invalid multi-extent file"),
+        (Self::OutsideImage, "a pointer lies outside the image"),
+        (Self::Interleaved, "interleaved or multi-volume file"),
+        (Self::SystemUse, "invalid system use area"),
+        (Self::BootCatalog, "invalid El Torito boot catalog"),
+        (
+            Self::NoNamespace,
+            "the image has no tree for this namespace",
+        ),
+        (Self::BootImage, "boot image missing or unfit for its entry"),
+        (
+            Self::BootInfoTable,
+            "boot image too small for a boot information table",
+        ),
+        (Self::CatalogPath, "invalid boot catalog path"),
+        (
+            Self::Relocation,
+            "directory tree too deep or relocation directory clashes",
+        ),
+        (Self::Identifier, "volume identifier too long"),
+        (Self::ImageTooLarge, "image exceeds a 32-bit block count"),
+        (Self::HybridBoot, "hybrid boot options do not fit the image"),
+        (Self::Content, "a file changed after it was measured"),
+        (
+            Self::StoredContent,
+            "stored content lives on another device",
+        ),
+        (
+            Self::OutputBlockSize,
+            "output block size does not divide 2048",
+        ),
+        (Self::Session, "session cannot be written on this image"),
     ];
+
+    const fn description(self) -> &'static str {
+        Self::DETAILS[self as usize - 1].1
+    }
 
     /// The detail an ISO 9660 operation recorded on `err`, if any.
     pub fn of<E>(err: &Error<E>) -> Option<Self> {
@@ -146,8 +129,8 @@ impl Detail {
 
     /// The detail `code` stands for, when it is one of this crate's codes.
     pub fn from_code(code: DetailCode) -> Option<Self> {
-        let code = code.code_in(DOMAIN)?;
-        Self::ALL.into_iter().find(|detail| *detail as u16 == code)
+        let index = usize::from(code.code_in(DOMAIN)?.checked_sub(1)?);
+        Self::DETAILS.get(index).map(|&(detail, _)| detail)
     }
 
     /// The code this detail is recorded with, in the `hadris-iso` domain.
@@ -169,6 +152,12 @@ impl Detail {
     }
 }
 
+impl fmt::Display for Detail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.description())
+    }
+}
+
 impl From<Detail> for DetailCode {
     fn from(detail: Detail) -> Self {
         detail.code()
@@ -181,11 +170,11 @@ mod tests {
 
     #[test]
     fn details_round_trip_through_their_codes() {
-        for detail in Detail::ALL {
+        for (detail, _) in Detail::DETAILS {
             let err: Error<()> = Error::new(ErrorKind::Corrupt, "").with_detail(detail.code());
             assert_eq!(Detail::of(&err), Some(detail));
         }
-        let foreign = DetailCode::new("another-crate", Detail::ALL[0] as u16);
+        let foreign = DetailCode::new("another-crate", Detail::DescriptorHeader as u16);
         assert_eq!(Detail::from_code(foreign), None);
     }
 
@@ -216,7 +205,7 @@ mod tests {
             (Detail::OutputBlockSize, 22),
             (Detail::Session, 23),
         ];
-        assert_eq!(pinned.len(), Detail::ALL.len());
+        assert_eq!(pinned.len(), Detail::DETAILS.len());
         for (detail, number) in pinned {
             let code = DetailCode::new("hadris-iso", number);
             assert_eq!(detail.code(), code);

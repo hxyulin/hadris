@@ -3,12 +3,36 @@ use super::filesystem::FileSystem;
 use super::volume::Volume;
 use super::walk::Walk;
 use crate::{
-    DirCursor, DirEntry, Error, ErrorKind, FsResult, Metadata, NodeId, OpenOptions, SetAttr,
+    DirCursor, DirEntry, Error, ErrorKind, FsResult, Metadata, NodeId, OpenOptions, SetAttr, WalkEntry,
 };
 use alloc::vec::Vec;
 use hadris_io::SeekFrom;
 
 io_transform! {
+
+/// A volume pin that also owns an open when `CLOSE` is set.
+pub(super) struct Pinned<F: FileSystem, const CLOSE: bool = false> {
+    pub(super) vol: Volume<F>,
+    node: Option<NodeId>,
+}
+
+impl<F: FileSystem, const CLOSE: bool> Pinned<F, CLOSE> {
+    pub(super) fn new(vol: Volume<F>, node: NodeId) -> Self {
+        Self { vol, node: Some(node) }
+    }
+
+    pub(super) fn node(&self) -> NodeId {
+        self.node.expect("released pin")
+    }
+}
+
+impl<F: FileSystem, const CLOSE: bool> Drop for Pinned<F, CLOSE> {
+    fn drop(&mut self) {
+        if let Some(node) = self.node {
+            self.vol.release(node, CLOSE);
+        }
+    }
+}
 
 /// An open file of a [`Volume`], with its own position.
 ///
@@ -24,21 +48,19 @@ io_transform! {
 /// traits, and in the sync mode the `std::io` traits.
 #[must_use = "dropping a file closes it without reporting errors"]
 pub struct File<F: FileSystem> {
-    vol: Volume<F>,
-    node: NodeId,
+    pin: Pinned<F, true>,
     pos: u64,
     options: OpenOptions,
-    open: bool,
 }
 
 impl<F: FileSystem> File<F> {
     pub(super) fn new(vol: Volume<F>, node: NodeId, options: OpenOptions) -> Self {
-        Self { vol, node, pos: 0, options, open: true }
+        Self { pin: Pinned::new(vol, node), pos: 0, options }
     }
 
     /// The file's node.
     pub fn node(&self) -> NodeId {
-        self.node
+        self.pin.node()
     }
 
     /// Reads at the position and advances it.
@@ -48,11 +70,7 @@ impl<F: FileSystem> File<F> {
     /// Returns [`ErrorKind::InvalidInput`] if reading was not enabled.
     /// Propagates filesystem and device errors; `buf` may be partly modified.
     pub async fn read(&mut self, buf: &mut [u8]) -> FsResult<usize, F::DeviceError> {
-        if !self.options.is_read() {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let (vol, node, pos) = (&self.vol, self.node, self.pos);
-        let n = watched!(vol, { vol.enter().await?.read(node, pos, buf).await })?;
+        let n = self.read_at(self.pos, buf).await?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -69,7 +87,7 @@ impl<F: FileSystem> File<F> {
         if !self.options.is_write() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (vol, node, append, pos) = (&self.vol, self.node, self.options.is_append(), &mut self.pos);
+        let (vol, node, append, pos) = (&self.pin.vol, self.pin.node(), self.options.is_append(), &mut self.pos);
         watched!(vol, {
             let mut fs = vol.enter().await?;
             if append {
@@ -91,7 +109,7 @@ impl<F: FileSystem> File<F> {
         if !self.options.is_read() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        watched!(self.vol, { self.vol.enter().await?.read(self.node, offset, buf).await })
+        watched!(self.pin.vol, { self.pin.vol.enter().await?.read(self.node(), offset, buf).await })
     }
 
     /// Writes at `offset` without moving the position, as `pwrite`, also in
@@ -106,7 +124,7 @@ impl<F: FileSystem> File<F> {
         if !self.options.is_write() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        watched!(self.vol, { self.vol.enter().await?.write(self.node, offset, buf).await })
+        watched!(self.pin.vol, { self.pin.vol.enter().await?.write(self.node(), offset, buf).await })
     }
 
     /// Changes the file's times, permissions, owner or attributes. It needs
@@ -118,7 +136,7 @@ impl<F: FileSystem> File<F> {
     /// Returns an error if the mount is read-only, the requested attributes
     /// cannot be stored, or the filesystem or device fails.
     pub async fn set_attr(&self, changes: &SetAttr) -> FsResult<(), F::DeviceError> {
-        watched!(self.vol, { self.vol.enter().await?.setattr(self.node, changes).await })
+        watched!(self.pin.vol, { self.pin.vol.enter().await?.setattr(self.node(), changes).await })
     }
 
     /// Moves the position and returns it.
@@ -146,7 +164,7 @@ impl<F: FileSystem> File<F> {
         if !self.options.is_write() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (vol, node) = (&self.vol, self.node);
+        let (vol, node) = (&self.pin.vol, self.pin.node());
         watched!(vol, { vol.enter().await?.truncate(node, len).await })
     }
 
@@ -156,7 +174,7 @@ impl<F: FileSystem> File<F> {
     ///
     /// Propagates errors from [`FileSystem::stat`].
     pub async fn metadata(&self) -> FsResult<Metadata, F::DeviceError> {
-        watched!(self.vol, { self.vol.enter().await?.stat(self.node).await })
+        watched!(self.pin.vol, { self.pin.vol.enter().await?.stat(self.node()).await })
     }
 
     /// Makes the file durable, as `fsync` does.
@@ -165,7 +183,7 @@ impl<F: FileSystem> File<F> {
     ///
     /// Propagates errors from [`FileSystem::fsync`].
     pub async fn sync_all(&self) -> FsResult<(), F::DeviceError> {
-        watched!(self.vol, { self.vol.enter().await?.fsync(self.node).await })
+        watched!(self.pin.vol, { self.pin.vol.enter().await?.fsync(self.node()).await })
     }
 
     /// Closes the file, publishing its size and times. It does not flush the
@@ -176,11 +194,11 @@ impl<F: FileSystem> File<F> {
     /// Propagates errors from [`FileSystem::close`] or from entering a
     /// failed volume. The handle is consumed even when closing fails.
     pub async fn close(mut self) -> FsResult<(), F::DeviceError> {
-        let (vol, node, open) = (&self.vol, self.node, &mut self.open);
+        let (vol, node, pin) = (&self.pin.vol, self.pin.node(), &mut self.pin.node);
         watched!(vol, {
             let mut fs = vol.enter().await?;
             let mut held = vol.hold_file(node);
-            *open = false;
+            *pin = None;
             let closed = fs.close(node).await;
             held.closed();
             held.forget(&mut *fs);
@@ -192,18 +210,10 @@ impl<F: FileSystem> File<F> {
 impl<F: FileSystem> core::fmt::Debug for File<F> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("File")
-            .field("node", &self.node)
+            .field("node", &self.node())
             .field("pos", &self.pos)
             .field("options", &self.options)
             .finish_non_exhaustive()
-    }
-}
-
-impl<F: FileSystem> Drop for File<F> {
-    fn drop(&mut self) {
-        if self.open {
-            self.vol.release(self.node, true);
-        }
     }
 }
 
@@ -238,15 +248,14 @@ impl<F: FileSystem> io::Seek for File<F> {
 /// An `Iterator` in the sync mode; call [`next_entry`](Self::next_entry) in
 /// the async mode. Fuses after an error.
 pub struct ReadDir<F: FileSystem> {
-    vol: Volume<F>,
-    dir: NodeId,
+    pin: Pinned<F>,
     cursor: DirCursor,
     done: bool,
 }
 
 impl<F: FileSystem> ReadDir<F> {
     pub(super) fn new(vol: Volume<F>, dir: NodeId) -> Self {
-        Self { vol, dir, cursor: DirCursor::START, done: false }
+        Self { pin: Pinned::new(vol, dir), cursor: DirCursor::START, done: false }
     }
 
     /// Opens the file `entry`, listed by this `ReadDir`, as
@@ -257,7 +266,7 @@ impl<F: FileSystem> ReadDir<F> {
     /// Returns the validation, lookup, and open errors documented on
     /// [`Volume::open_node`].
     pub async fn open(&self, entry: &DirEntry, options: OpenOptions) -> FsResult<File<F>, F::DeviceError> {
-        self.vol.open_node(self.dir, entry, options).await
+        self.pin.vol.open_node(self.pin.node(), entry, options).await
     }
 
     /// The next entry, or `None` at the end or after an error.
@@ -270,42 +279,28 @@ impl<F: FileSystem> ReadDir<F> {
         if self.done {
             return None;
         }
-        let (vol, dir, cursor) = (&self.vol, self.dir, self.cursor);
+        let (vol, dir, cursor) = (&self.pin.vol, self.pin.node(), self.cursor);
         let next = watched!(vol, {
             match vol.enter().await {
                 Ok(mut fs) => fs.readdir(dir, cursor).await,
                 Err(err) => Err(err),
             }
         });
-        match next {
-            Ok(Some(entry)) => {
-                self.cursor = entry.next_cursor();
-                Some(Ok(entry))
-            }
-            Ok(None) => {
-                self.done = true;
-                None
-            }
-            Err(err) => {
-                self.done = true;
-                Some(Err(err))
-            }
+        if let Ok(Some(entry)) = &next {
+            self.cursor = entry.next_cursor();
+        } else {
+            self.done = true;
         }
+        next.transpose()
     }
 }
 
 impl<F: FileSystem> core::fmt::Debug for ReadDir<F> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReadDir")
-            .field("dir", &self.dir)
+            .field("dir", &self.pin.node())
             .field("cursor", &self.cursor)
             .finish_non_exhaustive()
-    }
-}
-
-impl<F: FileSystem> Drop for ReadDir<F> {
-    fn drop(&mut self) {
-        self.vol.release(self.dir, false);
     }
 }
 
@@ -322,12 +317,8 @@ impl<F: FileSystem> Drop for ReadDir<F> {
 /// 1024 levels deep with [`ErrorKind::LimitExceeded`]. Fuses after an
 /// error.
 pub struct WalkDir<F: FileSystem> {
-    vol: Volume<F>,
-    top: NodeId,
-    walk: Walk<'static>,
-    path: Vec<u8>,
-    ends: Vec<usize>,
-    parents: Vec<NodeId>,
+    pin: Pinned<F>,
+    paths: PathWalk,
 }
 
 /// One entry of a [`WalkDir`].
@@ -378,70 +369,76 @@ impl core::fmt::Debug for WalkDirEntry {
     }
 }
 
-impl<F: FileSystem> WalkDir<F> {
-    pub(super) fn new(vol: Volume<F>, top: NodeId, path: &[u8]) -> Self {
+/// Paths of the current entry and its directory ancestors.
+pub(super) struct PathWalk {
+    pub(super) walk: Walk<'static>,
+    pub(super) path: Vec<u8>,
+    ancestors: Vec<usize>,
+}
+
+impl PathWalk {
+    pub(super) fn new(top: NodeId, path: &[u8]) -> Self {
         let mut base = path.to_vec();
         while base.last() == Some(&b'/') {
             base.pop();
         }
         Self {
-            vol,
-            top,
             walk: Walk::new(top),
-            ends: alloc::vec![base.len()],
-            parents: alloc::vec![top],
+            ancestors: alloc::vec![base.len()],
             path: base,
         }
     }
 
+    pub(super) fn directory_path(&self) -> &[u8] {
+        &self.path[..self.ancestors[self.walk.depth() - 1]]
+    }
+
+    pub(super) fn advance(&mut self, found: &WalkEntry) -> NodeId {
+        let depth = found.depth() as usize;
+        let entry = found.entry();
+        self.ancestors.truncate(depth);
+        self.path.truncate(self.ancestors[depth - 1]);
+        self.path.push(b'/');
+        self.path.extend_from_slice(entry.name().as_bytes());
+        if entry.file_type().is_dir() {
+            self.ancestors.push(self.path.len());
+        }
+        self.walk.current().expect("a yielded entry has a parent").0
+    }
+}
+
+impl<F: FileSystem> WalkDir<F> {
+    pub(super) fn new(vol: Volume<F>, top: NodeId, path: &[u8]) -> Self {
+        Self { pin: Pinned::new(vol, top), paths: PathWalk::new(top, path) }
+    }
+
     /// Stops the walk from descending into the directory just returned.
     pub fn skip_dir(&mut self) {
-        self.walk.skip_dir();
+        self.paths.walk.skip_dir();
     }
 
     /// The next entry, or `None` at the end or after an error.
     pub async fn next_entry(&mut self) -> Option<FsResult<WalkDirEntry, F::DeviceError>> {
-        let (vol, walk) = (&self.vol, &mut self.walk);
+        let (vol, walk) = (&self.pin.vol, &mut self.paths.walk);
         let next = watched!(vol, {
             match vol.enter().await {
                 Ok(mut fs) => walk.next(&mut *fs).await,
                 Err(err) => Err(err),
             }
         });
-        let found = match next {
-            Ok(Some(found)) => found,
-            Ok(None) => return None,
-            Err(err) => return Some(Err(err)),
-        };
-        let depth = found.depth();
-        let entry = *found.entry();
-        let parent = depth as usize - 1;
-        self.ends.truncate(depth as usize);
-        self.parents.truncate(depth as usize);
-        self.path.truncate(self.ends[parent]);
-        self.path.push(b'/');
-        self.path.extend_from_slice(entry.name().as_bytes());
-        let dir = self.parents[parent];
-        if entry.file_type().is_dir() {
-            self.ends.push(self.path.len());
-            self.parents.push(entry.node());
-        }
-        Some(Ok(WalkDirEntry { path: self.path.clone(), dir, entry, depth }))
+        Some(next.transpose()?.map(|found| {
+            let dir = self.paths.advance(&found);
+            WalkDirEntry { path: self.paths.path.clone(), dir, entry: *found.entry(), depth: found.depth() }
+        }))
     }
 }
 
 impl<F: FileSystem> core::fmt::Debug for WalkDir<F> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WalkDir")
-            .field("top", &self.top)
-            .field("walk", &self.walk)
+            .field("top", &self.pin.node())
+            .field("walk", &self.paths.walk)
             .finish_non_exhaustive()
-    }
-}
-
-impl<F: FileSystem> Drop for WalkDir<F> {
-    fn drop(&mut self) {
-        self.vol.release(self.top, false);
     }
 }
 

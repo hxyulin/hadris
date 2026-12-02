@@ -18,6 +18,16 @@ fn layout_error(err: LayoutError) -> ErrorKind {
     }
 }
 
+pub(crate) fn sector_size(requested: Option<u32>, block_size: u32) -> Result<u32, ErrorKind> {
+    match requested.unwrap_or(match block_size {
+        512 | 1024 | 2048 | 4096 => block_size,
+        _ => 512,
+    }) {
+        size @ (512 | 1024 | 2048 | 4096) => Ok(size),
+        _ => Err(ErrorKind::InvalidInput),
+    }
+}
+
 /// The bytes of the volume `options` asks for on a device of `block_count`
 /// blocks of `block_size` bytes that can grow to `max_block_count`.
 pub(crate) fn volume_bytes(
@@ -100,13 +110,7 @@ pub(crate) fn prepare<D: BlockDevice>(
     if !matches!(options.media, 0xF0 | 0xF8..=0xFF) {
         return Err(ErrorKind::InvalidInput);
     }
-    let sector_size = options.sector_size.unwrap_or(match block_size {
-        512 | 1024 | 2048 | 4096 => block_size as u32,
-        _ => 512,
-    });
-    if !matches!(sector_size, 512 | 1024 | 2048 | 4096) {
-        return Err(ErrorKind::InvalidInput);
-    }
+    let sector_size = sector_size(options.sector_size, block_size as u32)?;
     let bytes = volume_bytes(
         options.size,
         block_size as u64,
@@ -178,15 +182,7 @@ io_transform! {
 /// not mount.
 #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::fat", level = "trace", skip_all))]
 pub async fn format<D: BlockDevice>(dev: &mut D, options: &FatOptions) -> FsResult<Geometry, D::Error> {
-    Ok(format_volume(dev, options).await?.0)
-}
-
-/// [`format`], also returning the volume's length in bytes.
-pub(crate) async fn format_volume<D: BlockDevice>(
-    dev: &mut D,
-    options: &FatOptions,
-) -> FsResult<(Geometry, u64), D::Error> {
-    format_prepared(dev, options, prepare(dev, options)?).await
+    Ok(format_prepared(dev, options, prepare(dev, options)?).await?.0)
 }
 
 pub(crate) async fn format_prepared<D: BlockDevice>(dev: &mut D, options: &FatOptions, prepared: Prepared) -> FsResult<(Geometry, u64), D::Error> {
@@ -194,13 +190,12 @@ pub(crate) async fn format_prepared<D: BlockDevice>(dev: &mut D, options: &FatOp
     let mut block = new_block(dev.block_size().get() as usize)?;
     let volume = layout.total_sectors() as u64 * u64::from(layout.sector_size());
     let geometry = rawio::mkfs(dev, &mut block, &layout, &fields, options.time).await?;
-    grow(dev, &mut block, volume).await?;
-    dev.flush().await?;
+    finish_format(dev, &mut block, volume).await?;
     Ok((geometry, volume))
 }
 
-/// Grows a device shorter than `volume` bytes by writing its last block.
-pub(crate) async fn grow<D: BlockDevice>(
+/// Writes the last block if needed to grow the device, then flushes it.
+pub(crate) async fn finish_format<D: BlockDevice>(
     dev: &mut D,
     block: &mut hadris_fat_raw::io::BlockBuf,
     volume: u64,
@@ -210,7 +205,7 @@ pub(crate) async fn grow<D: BlockDevice>(
         let last = volume.div_ceil(size) * size - size;
         rawio::write_zeros(dev, block, last, size as usize).await?;
     }
-    Ok(())
+    dev.flush().await
 }
 
 }
@@ -228,14 +223,13 @@ async_only! {
 
 alloc_tree! {
 mod tree {
-    use alloc::collections::BTreeMap;
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use hadris_fs::{DateTime, FileType, MountOptions, Node, PathError, Report, SetAttr, Tree};
+    use hadris_fs::{DateTime, FileType, MountOptions, PathError, Report, Tree};
 
     use super::super::FatFs;
-    use super::super::fsapi::{ContentReader, copy_tree};
+    use super::super::fsapi::{ContentReader, FileSystem, copy_tree_with_default_time};
     use super::super::storage::BlockDevice;
     use super::{format_prepared, prepare};
     use crate::FatOptions;
@@ -248,54 +242,14 @@ mod tree {
         base.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ tree.fingerprint()
     }
 
-    /// `tree` with `time` for each time its nodes leave unset, after
-    /// checking that this mode reads every file.
-    pub(crate) fn stamped(tree: &Tree, time: DateTime) -> Result<Tree, PathError> {
-        let stamp = |attrs: &SetAttr| {
-            let mut attrs = *attrs;
-            if attrs.created().is_none() {
-                attrs = attrs.with_created(time);
-            }
-            if attrs.modified().is_none() {
-                attrs = attrs.with_modified(time);
-            }
-            if attrs.accessed().is_none() {
-                attrs = attrs.with_accessed(time);
-            }
-            attrs
-        };
-        let mut out = Tree::new();
-        out.replace(
-            "",
-            Node::dir().with_attrs(stamp(tree.root().node().attrs())),
-        )?;
-        let mut first: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        let mut pending = vec![(tree.root(), Vec::new())];
-        while let Some((dir, prefix)) = pending.pop() {
-            for (name, child) in dir.children() {
-                let mut path = prefix.clone();
-                if !path.is_empty() {
-                    path.push(b'/');
-                }
-                path.extend_from_slice(name.as_bytes());
-                if let Some(target) = first.get(&child.id()) {
-                    out.link(target, &path)?;
-                    continue;
-                }
-                let node = child.node();
-                if let Some(content) = node.content() {
-                    ContentReader::check(content).map_err(|err| err.with_path(&path))?;
-                }
-                out.insert(&path, node.clone().with_attrs(stamp(node.attrs())))?;
-                if node.file_type() == FileType::Dir {
-                    pending.push((child, path.clone()));
-                }
-                if child.links() > 1 {
-                    first.insert(child.id(), path);
-                }
+    pub(crate) fn check_contents(tree: &Tree) -> Result<(), PathError> {
+        for (path, entry) in tree.leaf_paths() {
+            if let Some(content) = entry.node().content() {
+                ContentReader::check(content)
+                    .map_err(|err| err.with_path(path.strip_prefix(b"/").unwrap_or(&path)))?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub(crate) struct Capacity {
@@ -314,24 +268,22 @@ mod tree {
         slots: impl Fn(&str) -> Result<u32, hadris_fs::ErrorKind>,
     ) -> Result<(), PathError> {
         use alloc::collections::BTreeSet;
-        use hadris_fs::{ErrorKind, Name, TreeEntry};
-        struct Frame<'a> {
-            children: Vec<(&'a Name, TreeEntry<'a>)>,
-            next: usize,
+        use hadris_fs::ErrorKind;
+        struct Frame<I> {
+            children: I,
             entries: u64,
             path: Vec<u8>,
         }
         let no_space = || PathError::new(ErrorKind::NoSpace, "tree does not fit the volume");
         let mut stack = vec![Frame {
-            children: tree.root().children().collect(),
-            next: 0,
+            children: tree.root().children(),
             entries: capacity.root_entries,
             path: Vec::new(),
         }];
         let mut copied = BTreeSet::new();
         let mut used = 0u64;
         while let Some(frame) = stack.last_mut() {
-            let Some(&(name, entry)) = frame.children.get(frame.next) else {
+            let Some((name, entry)) = frame.children.next() else {
                 let frame = stack.pop().unwrap();
                 if let Some(limit) = capacity.root_slots.filter(|_| stack.is_empty()) {
                     if frame.entries > limit {
@@ -347,7 +299,6 @@ mod tree {
                 }
                 continue;
             };
-            frame.next += 1;
             let kind = entry.node().file_type();
             if !matches!(kind, FileType::Dir | FileType::File)
                 || (kind == FileType::File && entry.links() > 1 && !copied.insert(entry.id()))
@@ -371,8 +322,7 @@ mod tree {
             }
             if kind == FileType::Dir {
                 stack.push(Frame {
-                    children: entry.children().collect(),
-                    next: 0,
+                    children: entry.children(),
                     entries: capacity.subdir_entries,
                     path,
                 });
@@ -397,6 +347,20 @@ mod tree {
     }
 
     io_transform! {
+
+    pub(crate) async fn populate<F: FileSystem>(tree: &Tree, fs: F, time: DateTime) -> Result<(F, Report), PathError> {
+        let root = fs.root();
+        sync_only! {
+            let mut fs = fs;
+            let report = copy_tree_with_default_time(tree, &mut fs, root, Some(time)).await?;
+        }
+        async_only! {
+            let volume = hadris_fs::async_::Volume::new(fs);
+            let report = copy_tree_with_default_time(tree, &volume, root, Some(time)).await?;
+            let fs = volume.into_inner().await.map_err(|_| PathError::new(hadris_fs::ErrorKind::Busy, "copy volume is still shared"))?;
+        }
+        Ok((fs, report))
+    }
 
     /// Formats `out` as [`format`](super::format) does and copies `tree`
     /// into the new volume with `copy_tree`, then unmounts it.
@@ -431,10 +395,10 @@ mod tree {
     /// The async mode requires pointer-sized atomics for cancellation cleanup.
     pub async fn write<D: BlockDevice>(mut out: D, tree: &Tree, options: &FatOptions) -> Result<Report, PathError> {
         let options = options.with_seed(tree_seed(options.time, options.seed, tree));
-        let tree = stamped(tree, options.time)?;
+        check_contents(tree)?;
         let prepared = prepare(&out, &options)?;
         let layout = &prepared.layout;
-        check_capacity(&tree, Capacity {
+        check_capacity(tree, Capacity {
             cluster: u64::from(layout.cluster_size()), clusters: u64::from(layout.clusters()),
             root_slots: (layout.kind() != crate::FatKind::Fat32).then_some(u64::from(layout.root_entries())),
             root_entries: u64::from(options.label.is_some()), subdir_entries: 2,
@@ -442,13 +406,7 @@ mod tree {
         }, |name| crate::names::NewName::new(name, MountOptions::new().code_page(), hadris_fat_raw::fold_unicode).map(|name| name.slots()))?;
         let (_, volume) = format_prepared(&mut out, &options, prepared).await?;
         let fs = FatFs::mount(out, MountOptions::new()).await?;
-        let root = fs.root();
-        sync_only! { let mut fs = fs; let mut report = copy_tree(&tree, &mut fs, root).await?; }
-        async_only! {
-            let target_volume = hadris_fs::async_::Volume::new(fs);
-            let mut report = copy_tree(&tree, &target_volume, root).await?;
-            let fs = target_volume.into_inner().await.map_err(|_| PathError::new(hadris_fs::ErrorKind::Busy, "copy volume is still shared"))?;
-        }
+        let (fs, mut report) = populate(tree, fs, options.time).await?;
         fs.unmount().await?;
         report.set_size(volume);
         Ok(report)
@@ -460,4 +418,4 @@ mod tree {
 }
 
 alloc_tree! { pub use tree::write; }
-alloc_tree! { pub(crate) use tree::{Capacity, check_capacity, stamped, tree_seed}; }
+alloc_tree! { pub(crate) use tree::{Capacity, check_capacity, check_contents, populate, tree_seed}; }

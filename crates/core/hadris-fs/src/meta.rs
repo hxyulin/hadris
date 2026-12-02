@@ -293,43 +293,33 @@ impl Metadata {
     }
 
     /// Sets the creation time.
-    pub const fn with_created(self, time: DateTime) -> Self {
-        Self {
-            created: Some(time),
-            ..self
-        }
+    pub const fn with_created(mut self, time: DateTime) -> Self {
+        self.created = Some(time);
+        self
     }
 
     /// Sets the modification time.
-    pub const fn with_modified(self, time: DateTime) -> Self {
-        Self {
-            modified: Some(time),
-            ..self
-        }
+    pub const fn with_modified(mut self, time: DateTime) -> Self {
+        self.modified = Some(time);
+        self
     }
 
     /// Sets the access time.
-    pub const fn with_accessed(self, time: DateTime) -> Self {
-        Self {
-            accessed: Some(time),
-            ..self
-        }
+    pub const fn with_accessed(mut self, time: DateTime) -> Self {
+        self.accessed = Some(time);
+        self
     }
 
     /// Sets the metadata change time.
-    pub const fn with_changed(self, time: DateTime) -> Self {
-        Self {
-            changed: Some(time),
-            ..self
-        }
+    pub const fn with_changed(mut self, time: DateTime) -> Self {
+        self.changed = Some(time);
+        self
     }
 
     /// Sets the owner.
-    pub const fn with_owner(self, owner: Owner) -> Self {
-        Self {
-            owner: Some(owner),
-            ..self
-        }
+    pub const fn with_owner(mut self, owner: Owner) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     /// Sets the DOS-style attributes.
@@ -348,11 +338,9 @@ impl Metadata {
     }
 
     /// Sets the device number.
-    pub const fn with_device(self, device: DeviceNumber) -> Self {
-        Self {
-            device: Some(device),
-            ..self
-        }
+    pub const fn with_device(mut self, device: DeviceNumber) -> Self {
+        self.device = Some(device);
+        self
     }
 }
 
@@ -377,6 +365,21 @@ pub struct SetAttr {
 }
 
 impl SetAttr {
+    #[cfg(any(
+        all(feature = "std", feature = "sync"),
+        all(feature = "alloc", feature = "async", target_has_atomic = "ptr")
+    ))]
+    pub(crate) const fn from_metadata(meta: &Metadata) -> Self {
+        Self {
+            accessed: meta.accessed,
+            modified: meta.modified,
+            created: meta.created,
+            permissions: Some(meta.permissions),
+            owner: meta.owner,
+            attributes: Some(meta.attributes),
+        }
+    }
+
     /// Creates an empty change set.
     pub const fn new() -> Self {
         Self {
@@ -390,51 +393,39 @@ impl SetAttr {
     }
 
     /// Sets the access time.
-    pub const fn with_accessed(self, time: DateTime) -> Self {
-        Self {
-            accessed: Some(time),
-            ..self
-        }
+    pub const fn with_accessed(mut self, time: DateTime) -> Self {
+        self.accessed = Some(time);
+        self
     }
 
     /// Sets the modification time.
-    pub const fn with_modified(self, time: DateTime) -> Self {
-        Self {
-            modified: Some(time),
-            ..self
-        }
+    pub const fn with_modified(mut self, time: DateTime) -> Self {
+        self.modified = Some(time);
+        self
     }
 
     /// Sets the creation time.
-    pub const fn with_created(self, time: DateTime) -> Self {
-        Self {
-            created: Some(time),
-            ..self
-        }
+    pub const fn with_created(mut self, time: DateTime) -> Self {
+        self.created = Some(time);
+        self
     }
 
     /// Sets the permissions.
-    pub const fn with_permissions(self, permissions: Permissions) -> Self {
-        Self {
-            permissions: Some(permissions),
-            ..self
-        }
+    pub const fn with_permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = Some(permissions);
+        self
     }
 
     /// Sets the owner.
-    pub const fn with_owner(self, owner: Owner) -> Self {
-        Self {
-            owner: Some(owner),
-            ..self
-        }
+    pub const fn with_owner(mut self, owner: Owner) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     /// Replaces the DOS attributes; read `stat` first to change one bit.
-    pub const fn with_attributes(self, attributes: Attributes) -> Self {
-        Self {
-            attributes: Some(attributes),
-            ..self
-        }
+    pub const fn with_attributes(mut self, attributes: Attributes) -> Self {
+        self.attributes = Some(attributes);
+        self
     }
 
     /// Returns the access time to set.

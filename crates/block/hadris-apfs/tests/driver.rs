@@ -106,6 +106,37 @@ fn duplicate_xattrs_fail_enumeration_and_named_reads() {
 }
 
 #[test]
+fn truncated_extent_damages_only_its_inode() {
+    let mut fs = mount(truncated_extent_image());
+    let root = fs.root();
+    let damaged = fs.lookup(root, Name::new("file0.txt")).unwrap();
+    let volume = fs.volume_superblock().clone();
+    let container = fs.container_mut();
+    let inode = container
+        .inode_record(&volume, damaged.get())
+        .unwrap()
+        .unwrap();
+    let error = container
+        .file_extents(&volume, inode.private_id)
+        .unwrap_err();
+    assert_eq!(
+        hadris_apfs::Detail::of(&error),
+        Some(hadris_apfs::Detail::Structure)
+    );
+
+    let mut buf = [0xA5; 16];
+    let error = fs.read(damaged, 0, &mut buf).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Corrupt);
+    assert_eq!(hadris_apfs::Detail::of(&error), None);
+    assert_eq!(buf, [0xA5; 16]);
+    assert_eq!(fs.stat(damaged).unwrap_err().kind(), ErrorKind::Corrupt);
+
+    let intact = fs.lookup(root, Name::new("file1.txt")).unwrap();
+    let n = fs.read(intact, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &file_contents(1)[..n]);
+}
+
+#[test]
 fn volume_extent_preflight_follows_zero_byte_reads() {
     let mut container = hadris_apfs::sync::Container::open(device(build_image())).unwrap();
     let checkpoint = container.latest_superblock().unwrap();
@@ -1004,6 +1035,33 @@ fn mount_takes_the_newest_valid_checkpoint_in_the_whole_descriptor_area() {
 
     let image = checkpoint_image(&[(23, 2, None, false), (22, 6, Some(0xAA), true)]);
     assert_eq!(latest_xid(image), 1);
+}
+
+#[test]
+fn checkpoint_maps_wrap_and_keep_the_direct_read_validation_order() {
+    let mut image = checkpoint_image(&[]);
+    for (block, oid, address) in [(23, 18_u64, 1), (21, 1, 18)] {
+        let bytes = &mut image[block * BLOCK..(block + 1) * BLOCK];
+        bytes[8..16].copy_from_slice(&(block as u64).to_le_bytes());
+        bytes[24..28].copy_from_slice(&0x4000_000c_u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[64..72].copy_from_slice(&oid.to_le_bytes());
+        reseal(&mut image, block, 72, address);
+    }
+    let mut container = hadris_apfs::sync::Container::open(device(image)).unwrap();
+    let mut checkpoint = container.superblock().clone();
+    checkpoint.checkpoint_descriptor_area_length = 2;
+    let mappings = container.checkpoint_mappings(&checkpoint).unwrap();
+    let addresses: Vec<_> = mappings.iter().map(|mapping| mapping.address).collect();
+    assert_eq!(addresses, [1, 18]);
+
+    checkpoint.object_map_oid = 18;
+    let object_map = container.object_map(&checkpoint).unwrap();
+    assert_eq!(object_map.object.identifier, 1);
+
+    checkpoint.space_manager_oid = 1;
+    let error = container.space_manager_summary(&checkpoint).unwrap_err();
+    assert_eq!(error.message(), "space manager object type");
 }
 
 fn reseal(image: &mut [u8], block: usize, offset: usize, value: u64) {

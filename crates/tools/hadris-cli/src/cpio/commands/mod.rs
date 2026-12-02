@@ -23,19 +23,38 @@ use hadris_io::StdIo;
 pub type Input = StdIo<BufReader<Box<dyn Read>>>;
 
 fn open_reader(path: &Path) -> Result<CpioReader<Input>> {
-    let input: Box<dyn Read> = if path.as_os_str() == "-" {
-        Box::new(io::stdin())
-    } else {
-        Box::new(
-            File::open(path)
-                .with_context(|| format!("Failed to open archive: {}", path.display()))?,
-        )
-    };
-    Ok(reader(input))
+    Ok(reader(match archive_file(path)? {
+        Some(file) => Box::new(file),
+        None => Box::new(io::stdin()),
+    }))
+}
+
+fn archive_file(path: &Path) -> Result<Option<File>> {
+    if path.as_os_str() == "-" {
+        return Ok(None);
+    }
+    File::open(path)
+        .map(Some)
+        .with_context(|| format!("Failed to open archive: {}", path.display()))
 }
 
 fn reader(input: Box<dyn Read>) -> CpioReader<Input> {
     CpioReader::new(StdIo::new(BufReader::new(input)))
+}
+
+fn entry_chunks(
+    entry: &mut Entry<'_, Input>,
+    buf: &mut [u8],
+    read_error: &'static str,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    loop {
+        let n = hadris_io::sync::Read::read(entry, buf).context(read_error)?;
+        if n == 0 {
+            return Ok(());
+        }
+        consume(&buf[..n])?;
+    }
 }
 
 /// Calls `each` with every entry of every concatenated segment, as the

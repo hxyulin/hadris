@@ -2,8 +2,8 @@ use std::io::{self, Write};
 
 use anyhow::{Context, Result};
 
-use super::super::args::CatArgs;
 use super::{copy_file, open};
+use crate::optical::CatArgs;
 
 /// Print file contents to stdout
 pub fn cat(args: CatArgs) -> Result<()> {

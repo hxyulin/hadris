@@ -13,8 +13,12 @@ pub(super) fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
     path.split(|&b| b == b'/').filter(|c| !c.is_empty())
 }
 
-/// Whether a later `..` in `rest` removes the component just before it.
-pub(super) fn cancelled<'a>(rest: impl Iterator<Item = &'a [u8]>) -> bool {
+/// Whether lexical resolution skips `component`.
+pub(super) fn skip_lexical<'a>(component: &[u8], rest: impl Iterator<Item = &'a [u8]>) -> bool {
+    matches!(component, b"." | b"..") || cancelled(rest)
+}
+
+fn cancelled<'a>(rest: impl Iterator<Item = &'a [u8]>) -> bool {
     let mut depth = 0usize;
     for component in rest {
         match component {
@@ -97,6 +101,14 @@ impl<F: FileSystem + ?Sized> Drop for Pins<'_, F> {
 
 io_transform! {
 
+pub(super) async fn check_directory<F: FileSystem + ?Sized>(fs: &mut F, node: NodeId) -> FsResult<(), F::DeviceError> {
+    if fs.stat(node).await?.file_type().is_dir() {
+        Ok(())
+    } else {
+        Err(ErrorKind::NotADirectory.into())
+    }
+}
+
 /// The default of [`FileSystem::resolve`].
 pub(super) async fn resolve<F: FileSystem + ?Sized>(
     fs: &mut F,
@@ -114,7 +126,7 @@ async fn lexical<F: FileSystem + ?Sized>(fs: &mut F, path: &[u8]) -> FsResult<No
     let mut pins = Pins::new(fs);
     let mut rest = components(path);
     while let Some(component) = rest.next() {
-        if matches!(component, b"." | b"..") || cancelled(rest.clone()) {
+        if skip_lexical(component, rest.clone()) {
             continue;
         }
         let found = pins.fs.lookup(pins.current, Name::new(component)).await?;
@@ -158,9 +170,7 @@ async fn posix<F: FileSystem + ?Sized>(
         pos = end;
         let component = &pending[from..end];
         if component == b"." {
-            if !pins.fs.stat(pins.current).await?.file_type().is_dir() {
-                return Err(ErrorKind::NotADirectory.into());
-            }
+            check_directory(pins.fs, pins.current).await?;
             continue;
         }
         if component == b".." {
@@ -200,23 +210,10 @@ async fn posix<F: FileSystem + ?Sized>(
         spliced = Some(start);
         pos = 0;
     }
-    if want_dir && !pins.fs.stat(pins.current).await?.file_type().is_dir() {
-        return Err(ErrorKind::NotADirectory.into());
+    if want_dir {
+        check_directory(pins.fs, pins.current).await?;
     }
     Ok(pins.keep())
-}
-
-/// Resolves the parent of `path` with `how` and returns it pinned, with the
-/// last name.
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-pub(super) async fn resolve_parent<'p, F: FileSystem + ?Sized>(
-    fs: &mut F,
-    path: &'p [u8],
-    how: Resolve,
-) -> FsResult<(NodeId, &'p Name), F::DeviceError> {
-    let (parent, name) = split_parent(path)?;
-    Ok((fs.resolve(parent, how).await?, name))
 }
 
 /// Writes all of `buf` to `node` at `offset`.

@@ -9,17 +9,18 @@ use hadris_fs::{
 };
 
 use super::block_io::{BlockBuf, new_block, read_bytes, write_bytes};
-use super::exio;
 use super::fsapi::FileSystem;
 use super::storage::BlockDevice;
+use super::{exio, mutation, read};
 use hadris_fat_raw::exfat::io::{BootRegion, ClusterState, DirWalk, ExFat, Extent, Upcase};
 use hadris_fat_raw::exfat::{self as raw, ENTRY_SIZE, MAX_SET, NameUnits, RawEntry};
 use hadris_fat_raw::name as names;
 
+use crate::exfat::entry::{self, ATTR_MAPPED, Alloc};
 use crate::exfat::{Geometry, Guid, VolumeLabel, entry_guid, guid_entry, le16, le32, le64};
-use crate::free_slots::FreeSlots;
+use crate::free_slots::{FreeSlots, SlotRuns};
 use crate::table::{RESERVED, ROOT, Table, entry_name, node_id};
-use crate::{DirectorySpace, permissions, push_run, read_only_bit};
+use crate::{DirectorySpace, ExtentRuns, permissions, read_only_bit};
 use hadris_fat_raw::io::{ChainPos, Held};
 
 /// A node id holds the slot of its File entry, the entry's byte offset
@@ -42,14 +43,6 @@ const ROOT_ENTRY: u64 = 0;
 const UNKNOWN_PARENT: u64 = u64::MAX;
 /// The deepest directory the tree searches enter.
 pub(super) const MAX_DEPTH: usize = 64;
-/// The attribute bits [`Attributes`] maps to.
-const ATTR_MAPPED: [(u16, Attributes); 4] = [
-    (raw::ATTR_READ_ONLY, Attributes::READ_ONLY),
-    (raw::ATTR_HIDDEN, Attributes::HIDDEN),
-    (raw::ATTR_SYSTEM, Attributes::SYSTEM),
-    (raw::ATTR_ARCHIVE, Attributes::ARCHIVE),
-];
-
 /// State of a pinned node.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Node {
@@ -72,13 +65,14 @@ pub(super) struct Node {
 
 impl Node {
     fn from_set(set: &Set, parent: u64) -> Self {
+        let alloc = set.alloc();
         Self {
             entry: set.offset,
             parent,
-            first: set.first(),
+            first: alloc.first,
             len: set.data_len(),
             valid: set.valid_len().min(set.data_len()),
-            contiguous: set.flags() & raw::NO_FAT_CHAIN != 0,
+            contiguous: alloc.contiguous,
             dir: set.is_dir(),
             hint: ChainPos::NONE,
         }
@@ -90,14 +84,6 @@ impl Node {
             contiguous: self.contiguous,
         }
     }
-}
-
-/// Where a file's or directory's clusters are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Alloc {
-    /// 0 when nothing is allocated.
-    first: u32,
-    contiguous: bool,
 }
 
 /// Where a directory's entries live.
@@ -148,10 +134,6 @@ impl Set {
         self.attributes() & raw::ATTR_DIRECTORY != 0
     }
 
-    pub(super) fn flags(&self) -> u8 {
-        self.raw[1][1]
-    }
-
     pub(super) fn first(&self) -> u32 {
         le32(&self.raw[1], 20)
     }
@@ -169,10 +151,7 @@ impl Set {
     }
 
     fn alloc(&self) -> Alloc {
-        Alloc {
-            first: self.first(),
-            contiguous: self.flags() & raw::NO_FAT_CHAIN != 0,
-        }
+        Alloc::from_entry(&self.raw[1])
     }
 
     /// The name's length in code units, from the Stream Extension entry.
@@ -201,13 +180,7 @@ impl Set {
             .filter(|entry| {
                 entry[0] & raw::IMPORTANCE_BENIGN != 0 && entry[1] & raw::ALLOCATION_POSSIBLE != 0
             })
-            .map(|entry| {
-                let alloc = Alloc {
-                    first: le32(entry, 20),
-                    contiguous: entry[1] & raw::NO_FAT_CHAIN != 0,
-                };
-                (alloc, le64(entry, 24))
-            })
+            .map(|entry| (Alloc::from_entry(entry), le64(entry, 24)))
     }
 }
 
@@ -247,38 +220,20 @@ fn tag_bits(end: u64) -> u32 {
 /// Whether the entries form a File entry set with a Stream Extension, the
 /// File Name entries its name length needs, and a valid checksum.
 pub(super) fn parse_set(entries: &[RawEntry]) -> bool {
-    let Some(primary) = entries.first() else {
+    let Some(count) = entries.first().and_then(entry::set_count) else {
         return false;
     };
-    if primary[0] != raw::ENTRY_FILE || !(2..MAX_SET).contains(&(primary[1] as usize)) {
-        return false;
-    }
-    let count = 1 + primary[1] as usize;
     let Some(set) = entries.get(..count) else {
         return false;
     };
-    let stream = &set[1];
-    let len = stream[3] as usize;
-    if stream[0] != raw::ENTRY_STREAM || len == 0 {
+    let Some(name_end) = entry::name_end(&set[1], count) else {
         return false;
-    }
-    let entries_needed = len.div_ceil(raw::NAME_UNITS_PER_ENTRY);
-    if 2 + entries_needed > count {
-        return false;
-    }
-    if set[2..2 + entries_needed]
-        .iter()
-        .any(|entry| entry[0] != raw::ENTRY_NAME)
-    {
-        return false;
-    }
-    if set[2 + entries_needed..]
-        .iter()
-        .any(|entry| entry[0] & raw::CATEGORY_SECONDARY == 0 || entry[0] & raw::IN_USE == 0)
-    {
-        return false;
-    }
-    raw::set_checksum(set) == le16(primary, 2)
+    };
+    set.iter()
+        .enumerate()
+        .skip(2)
+        .all(|(index, part)| entry::valid_secondary(part, index, name_end))
+        && raw::set_checksum(set) == le16(&set[0], 2)
 }
 
 /// A named entry set found by a directory scan.
@@ -349,39 +304,8 @@ struct Growth {
     added: u32,
 }
 
-/// What links the chain of a [`Pending`] into the volume.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Owner {
-    /// Nothing does.
-    None,
-    /// The FAT entry of this cluster.
-    Cluster(u32),
-    /// The FAT entry of this cluster, a file's last before growth whose new
-    /// size is not yet recorded, or after a shrink: recovery cuts the chain
-    /// there.
-    Tail(u32),
-    /// The entry set at this byte offset, of a node that stays.
-    Entry(u64),
-    /// The entry set at this byte offset, of a node being removed.
-    Removed(u64),
-    /// A shrink to `len` bytes that the entry set at `entry` may not record
-    /// yet: once it records `len`, recovery cuts the chain at `tail`, or
-    /// frees the run when `tail` is 0, and leaves the file whole otherwise.
-    Cut { entry: u64, len: u64, tail: u32 },
-}
-
-/// Clusters an unfinished operation holds: allocated but not yet linked,
-/// or unlinked but not yet freed. The next writing operation frees them
-/// unless `owner` links `head`, or the first cluster of `run`, on disk.
-#[derive(Debug, Clone, Copy)]
-struct Pending {
-    /// The chain, and one more chain, allocated or being freed, that the
-    /// chain does not reach: a single cluster, or one that leads into it.
-    held: Held,
-    owner: Owner,
-    /// Clusters of a contiguous (`NoFatChain`) allocation being freed.
-    run: Run,
-}
+type Owner = mutation::Owner<u64>;
+type Pending = crate::Pending<Owner, HeldAllocation>;
 
 /// The `count` clusters from `first`.
 #[derive(Debug, Clone, Copy)]
@@ -390,24 +314,30 @@ struct Run {
     count: u32,
 }
 
-impl Run {
-    const NONE: Self = Self { first: 0, count: 0 };
+#[derive(Debug, Clone, Copy)]
+enum HeldAllocation {
+    Chain(Held),
+    Run(Run),
+}
+
+impl From<Held> for HeldAllocation {
+    fn from(held: Held) -> Self {
+        Self::Chain(held)
+    }
 }
 
 impl Pending {
-    const fn chain(head: u32, owner: Owner) -> Self {
+    const fn run(first: u32, count: u32, owner: Owner) -> Self {
         Self {
-            held: Held::new(head, 0),
+            held: HeldAllocation::Run(Run { first, count }),
             owner,
-            run: Run::NONE,
         }
     }
 
-    const fn run(first: u32, count: u32, owner: Owner) -> Self {
-        Self {
-            held: Held::NONE,
-            owner,
-            run: Run { first, count },
+    fn chain_mut(&mut self) -> Option<&mut Held> {
+        match &mut self.held {
+            HeldAllocation::Chain(held) => Some(held),
+            HeldAllocation::Run(_) => None,
         }
     }
 }
@@ -449,32 +379,7 @@ impl SetPending {
 }
 
 fn metadata(node: &Node, set: &Set, zone: Option<i16>) -> Metadata {
-    let primary = &set.raw[0];
-    let mut attributes = Attributes::NONE;
-    for (bit, flag) in ATTR_MAPPED {
-        if set.attributes() & bit != 0 {
-            attributes |= flag;
-        }
-    }
-    let (file_type, len) = if node.dir {
-        (FileType::Dir, 0)
-    } else {
-        (FileType::File, node.len)
-    };
-    let read_only = attributes.contains(Attributes::READ_ONLY);
-    let mut meta = Metadata::new(file_type, permissions(node.dir, read_only))
-        .with_len(len)
-        .with_attributes(attributes);
-    if let Some(time) = raw::decode_time(le32(primary, 8), primary[20], primary[22], zone) {
-        meta = meta.with_created(time);
-    }
-    if let Some(time) = raw::decode_time(le32(primary, 12), primary[21], primary[23], zone) {
-        meta = meta.with_modified(time);
-    }
-    if let Some(time) = raw::decode_time(le32(primary, 16), 0, primary[24], zone) {
-        meta = meta.with_accessed(time);
-    }
-    meta
+    entry::metadata(&set.raw[0], node.dir, node.len, zone)
 }
 
 fn set_read_only(primary: &mut RawEntry, read_only: bool) {
@@ -884,46 +789,24 @@ impl<D: BlockDevice> ExFatFs<D> {
         if alloc.first == 0 || out.is_empty() {
             return Ok(0);
         }
-        let cluster_size = self.vol.geometry().cluster_size();
+        let size = self.vol.geometry().cluster_size();
         let mut cluster = self.check_cluster(alloc.first)?;
-        let mut count = 0usize;
-        if alloc.contiguous {
-            let clusters = len.div_ceil(cluster_size);
-            if clusters == 0 {
-                return Ok(0);
-            }
-            let last = u32::try_from(cluster as u64 + clusters - 1).map_err(|_| ErrorKind::Corrupt)?;
+        let mut runs = ExtentRuns::new(out, from, len, valid);
+        let clusters = len.div_ceil(size);
+        if alloc.contiguous && clusters > 0 {
+            let last = u32::try_from(u64::from(cluster) + clusters - 1).map_err(|_| ErrorKind::Corrupt)?;
             self.check_cluster(last)?;
-            push_run(out, &mut count, (0, self.cluster_at(cluster)?, clusters * cluster_size), from, len, valid);
-            return Ok(count);
-        }
-        let mut run: Option<(u64, u64, u64)> = None;
-        let mut index = 0u64;
-        while index.saturating_mul(cluster_size) < len {
-            let at = self.cluster_at(cluster)?;
-            run = match run {
-                Some((file, disk, bytes)) if disk + bytes == at => Some((file, disk, bytes + cluster_size)),
-                Some(done) => {
-                    if push_run(out, &mut count, done, from, len, valid) {
-                        return Ok(count);
-                    }
-                    Some((index * cluster_size, at, cluster_size))
+            runs.add(0, self.cluster_at(cluster)?, clusters * size);
+        } else {
+            for index in 0..clusters {
+                if runs.add_cluster(index, self.cluster_at(cluster)?, size, self.vol.geometry().max_cluster())? {
+                    break;
                 }
-                None => Some((index * cluster_size, at, cluster_size)),
-            };
-            index += 1;
-            if index > self.vol.geometry().cluster_count() as u64 {
-                return Err(ErrorKind::Corrupt.into());
-            }
-            match self.next_cluster(cluster).await? {
-                Some(next) => cluster = self.check_cluster(next)?,
-                None => break,
+                let Some(next) = self.next_cluster(cluster).await? else { break };
+                cluster = next;
             }
         }
-        if let Some(done) = run {
-            push_run(out, &mut count, done, from, len, valid);
-        }
-        Ok(count)
+        Ok(runs.finish())
     }
 
     /// Locates `node`'s on-disk records: its entry set, one range per run
@@ -977,26 +860,24 @@ impl<D: BlockDevice> ExFatFs<D> {
         self.prepare().await?;
         let sector = self.vol.geometry().sector_size();
         let region = raw::BOOT_REGION_SECTORS * sector;
+        let serial_bytes = serial.to_le_bytes();
         for base in [region, 0] {
             let mut sum = 0u32;
             let mut chunk = [0u8; 512];
-            for index in 0..raw::BOOT_REGION_SECTORS - 1 {
-                let mut done = 0;
-                while done < sector {
-                    let n = (sector - done).min(chunk.len() as u64) as usize;
-                    let at = base + index * sector + done;
-                    self.get_bytes(at, &mut chunk[..n]).await?;
-                    if index == 0 && done == 0 {
-                        chunk[SERIAL_AT..SERIAL_AT + 4].copy_from_slice(&serial.to_le_bytes());
-                    }
-                    sum = raw::boot_checksum(sum, if done == 0 { index } else { index.max(1) }, &chunk[..n]);
-                    done += n as u64;
-                }
-            }
-            self.put_bytes(base + SERIAL_AT as u64, &serial.to_le_bytes()).await?;
             let checksum_at = base + (raw::BOOT_REGION_SECTORS - 1) * sector;
-            for word in 0..sector / 4 {
-                self.put_bytes(checksum_at + word * 4, &sum.to_le_bytes()).await?;
+            for at in (base..checksum_at).step_by(chunk.len()) {
+                self.get_bytes(at, &mut chunk).await?;
+                sum = if at == base {
+                    chunk[SERIAL_AT..SERIAL_AT + serial_bytes.len()].copy_from_slice(&serial_bytes);
+                    raw::boot_checksum(sum, 0, &chunk)
+                } else {
+                    raw::table_checksum(sum, &chunk)
+                };
+            }
+            self.put_bytes(base + SERIAL_AT as u64, &serial_bytes).await?;
+            let checksum = sum.to_le_bytes();
+            for at in (checksum_at..base + region).step_by(checksum.len()) {
+                self.put_bytes(at, &checksum).await?;
             }
         }
         self.vol.set_volume_serial(serial);
@@ -1014,26 +895,14 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// partial changes; call [`sync`](Self::sync) for durability.
     pub async fn set_label(&mut self, label: Option<VolumeLabel>) -> FsResult<(), D::Error> {
         self.prepare().await?;
-        let mut entry = [0u8; ENTRY_SIZE];
-        entry[0] = raw::ENTRY_LABEL;
-        if let Some(label) = &label {
-            entry[1] = label.as_utf16().len() as u8;
-            for (index, unit) in label.as_utf16().iter().enumerate() {
-                entry[2 + index * 2..4 + index * 2].copy_from_slice(&unit.to_le_bytes());
-            }
-        }
+        let entry = entry::label_entry(label.as_ref());
         if let Some((offset, _)) = self.find_root_entry(raw::ENTRY_LABEL).await? {
             return self.put_bytes(offset, &entry).await;
         }
         if label.is_none() {
             return Ok(());
         }
-        let start = self.root_start();
-        let plan = self.plan(start, None, 1, None).await?;
-        let mut set = [[0u8; ENTRY_SIZE]; MAX_SET];
-        set[0] = entry;
-        self.insert(start, ROOT_ENTRY, &plan, &set[..1], SetWrite::Insert).await?;
-        Ok(())
+        self.insert_root_entry(&entry).await
     }
 
     /// Sets the Volume GUID, or removes the root directory's Volume GUID
@@ -1065,11 +934,13 @@ impl<D: BlockDevice> ExFatFs<D> {
         if let Some((offset, _)) = found {
             return self.put_bytes(offset, &entry).await;
         }
+        self.insert_root_entry(&entry).await
+    }
+
+    async fn insert_root_entry(&mut self, entry: &RawEntry) -> FsResult<(), D::Error> {
         let start = self.root_start();
         let plan = self.plan(start, None, 1, None).await?;
-        let mut set = [[0u8; ENTRY_SIZE]; MAX_SET];
-        set[0] = entry;
-        self.insert(start, ROOT_ENTRY, &plan, &set[..1], SetWrite::Insert).await?;
+        self.insert(start, ROOT_ENTRY, &plan, core::slice::from_ref(entry), SetWrite::Insert).await?;
         Ok(())
     }
 
@@ -1314,8 +1185,7 @@ impl<D: BlockDevice> ExFatFs<D> {
                     let at = [self.pending_at(0), self.pending_at(1)];
                     self.writable()?;
                     let written = exio::write_set(&mut self.dev, &mut self.block, &mut self.vol, &at, &[primary, stream]).await;
-                    self.note_refusal(&written);
-                    written?;
+                    crate::note_refusal(&mut self.read_only, written)?;
                     self.reload_dir(at[0], &stream);
                 }
             }
@@ -1388,16 +1258,17 @@ impl<D: BlockDevice> ExFatFs<D> {
         let Some(mut pending) = self.pending else {
             return Ok(());
         };
-        if let Owner::Cut { entry, len, tail } = pending.owner {
+        if let Owner::Cut { entry, size: len, tail } = pending.owner {
             if !self.shrunk(entry, len).await? {
                 self.pending = None;
                 return Ok(());
             }
             pending.owner = if tail == 0 { Owner::None } else { Owner::Tail(tail) };
         }
-        let run = pending.run.count != 0;
-        let head = if run { pending.run.first } else { pending.held.head() };
-        let extra = pending.held.extra();
+        let head = match pending.held {
+            HeldAllocation::Chain(held) => held.head(),
+            HeldAllocation::Run(run) => run.first,
+        };
         let mut owned = head != 0 && self.links(pending.owner, head).await?;
         if let Owner::Tail(tail) = pending.owner
             && owned
@@ -1421,15 +1292,9 @@ impl<D: BlockDevice> ExFatFs<D> {
                 owner: Owner::None,
                 ..pending
             });
-            if run {
-                self.free_run(head, pending.run.count).await?;
-            } else {
-                if extra != 0 {
-                    self.reclaim(extra, head).await?;
-                }
-                if head != 0 {
-                    self.reclaim(head, 0).await?;
-                }
+            match pending.held {
+                HeldAllocation::Chain(held) => self.reclaim(held).await?,
+                HeldAllocation::Run(run) => self.free_run(head, run.count).await?,
             }
         }
         self.pending = None;
@@ -1496,7 +1361,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             self.clean_node(id);
             if let Some(node) = self.nodes.get_mut(id) {
                 node.first = set.first();
-                node.contiguous = set.flags() & raw::NO_FAT_CHAIN != 0;
+                node.contiguous = set.alloc().contiguous;
                 node.len = set.data_len();
                 node.valid = set.valid_len().min(set.data_len());
                 node.hint = ChainPos::NONE;
@@ -1508,25 +1373,11 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// Frees the clusters of a chain from `head` for as long as they are
     /// allocated, stopping at a free cluster, the end, or a link out of
     /// range. `keep` stays pending once the chain ends.
-    async fn reclaim(&mut self, head: u32, keep: u32) -> FsResult<(), D::Error> {
-        let mut cluster = head;
-        for _ in 0..self.vol.geometry().cluster_count() {
-            if !self.vol.geometry().is_cluster(cluster) || !self.bit(cluster).await? {
-                break;
-            }
-            let next = Some(self.fat_entry(cluster).await?).filter(|&next| self.vol.geometry().is_cluster(next));
-            self.pending = Some(Pending {
-                held: Held::new(next.unwrap_or(keep), cluster),
-                owner: Owner::None,
-                run: Run::NONE,
-            });
-            self.set_bit(cluster, ClusterState::Free).await?;
-            match next {
-                Some(next) => cluster = next,
-                None => break,
-            }
-        }
-        Ok(())
+    async fn reclaim(&mut self, held: Held) -> FsResult<(), D::Error> {
+        mutation::reclaim(
+            &mut self.dev, &mut self.block, mutation::Allocation::ExFat(&mut self.vol),
+            &mut self.read_only, held, |held| self.pending = Some(Pending { held: held.into(), owner: Owner::None }),
+        ).await
     }
 
     /// Drops the table state of a node whose entry was just removed. A node
@@ -1545,10 +1396,8 @@ impl<D: BlockDevice> ExFatFs<D> {
     }
 
     fn clean_node(&mut self, id: NodeId) {
-        let entry = self.nodes.get(id).map(|node| node.entry);
-        self.nodes.clean(id);
-        if let Some(entry) = entry && self.nodes.get(id).is_none() {
-            self.unindex_moved(entry, id);
+        if let Some(node) = self.nodes.clean(id) {
+            self.unindex_moved(node.entry, id);
         }
     }
 
@@ -1558,20 +1407,11 @@ impl<D: BlockDevice> ExFatFs<D> {
         }
     }
 
-    fn note_refusal<V>(&mut self, result: &FsResult<V, D::Error>) {
-        if let Err(err) = result
-            && err.kind() == ErrorKind::ReadOnly
-        {
-            self.read_only = true;
-        }
-    }
-
     pub(super) async fn put(&mut self, offset: u64, data: Option<&[u8]>, len: u64) -> FsResult<(), D::Error> {
         self.begin_write().await?;
         let len = usize::try_from(len).map_err(|_| ErrorKind::LimitExceeded)?;
         let result = write_bytes(&mut self.dev, &mut self.block, offset, data, len).await;
-        self.note_refusal(&result);
-        result
+        crate::note_refusal(&mut self.read_only, result)
     }
 
     /// Fails on a read-only volume, and sets `VolumeDirty` before the first
@@ -1580,21 +1420,11 @@ impl<D: BlockDevice> ExFatFs<D> {
         self.writable()?;
         self.check_ownership().await?;
         let result = exio::begin_write(&mut self.dev, &mut self.block, &mut self.vol).await;
-        self.note_refusal(&result);
-        result
+        crate::note_refusal(&mut self.read_only, result)
     }
 
     async fn put_bytes(&mut self, offset: u64, data: &[u8]) -> FsResult<(), D::Error> {
         self.put(offset, Some(data), data.len() as u64).await
-    }
-
-    async fn flush_device(&mut self) -> FsResult<(), D::Error> {
-        if self.read_only {
-            return Ok(());
-        }
-        let result = self.dev.flush().await;
-        self.note_refusal(&result);
-        result
     }
 
     pub(super) async fn get_bytes(&mut self, offset: u64, out: &mut [u8]) -> FsResult<(), D::Error> {
@@ -1660,12 +1490,11 @@ impl<D: BlockDevice> ExFatFs<D> {
     ) -> FsResult<(), D::Error> {
         match id {
             Some(id) if alloc == state.alloc() => {
-                if let Some(node) = self.nodes.get_mut(id) {
+                self.nodes.update_dirty(id, |node| {
                     node.len = len;
                     node.valid = valid;
                     node.hint = hint;
-                }
-                self.nodes.mark_dirty(id);
+                });
                 Ok(())
             }
             _ => self.store(id, state, alloc, len, valid, hint).await,
@@ -1673,12 +1502,8 @@ impl<D: BlockDevice> ExFatFs<D> {
     }
 
     async fn flush_node(&mut self, id: NodeId) -> FsResult<(), D::Error> {
-        match self.nodes.get(id).copied() {
-            Some(node) if self.nodes.is_dirty(id) => {
-                self.store(Some(id), &node, node.alloc(), node.len, node.valid, node.hint).await
-            }
-            _ => Ok(()),
-        }
+        let Some(node) = self.nodes.get_dirty(id).copied() else { return Ok(()) };
+        self.store(Some(id), &node, node.alloc(), node.len, node.valid, node.hint).await
     }
 
     /// Writes the first `count` entries of `set` back, the File entry last.
@@ -1697,8 +1522,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         let mut entries = set.raw;
         self.writable()?;
         let result = exio::clear_set(&mut self.dev, &mut self.block, &mut self.vol, &set.at[..set.count], &mut entries[..set.count]).await;
-        self.note_refusal(&result);
-        result?;
+        crate::note_refusal(&mut self.read_only, result)?;
         self.pending_set = None;
         Ok(())
     }
@@ -1707,8 +1531,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     async fn put_entries(&mut self, at: &[u64], entries: &[RawEntry]) -> FsResult<(), D::Error> {
         self.writable()?;
         let result = exio::write_set(&mut self.dev, &mut self.block, &mut self.vol, at, entries).await;
-        self.note_refusal(&result);
-        result
+        crate::note_refusal(&mut self.read_only, result)
     }
 
     /// The table id and state of a node that is not the root.
@@ -1716,10 +1539,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         if id == ROOT {
             return Err(ErrorKind::InvalidHandle.into());
         }
-        if let Some(node) = self.nodes.get(id) {
-            if self.nodes.is_unlinked(id) {
-                return Err(ErrorKind::NotFound.into());
-            }
+        if let Some(node) = self.nodes.get_linked(id)? {
             return Ok((Some(id), *node));
         }
         let mut set = Set::new();
@@ -1957,10 +1777,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     pub(super) async fn set_at(&mut self, offset: u64, set: &mut Set) -> FsResult<(), D::Error> {
         let mut primary = [0u8; ENTRY_SIZE];
         self.get_bytes(offset, &mut primary).await?;
-        if primary[0] != raw::ENTRY_FILE || !(2..MAX_SET).contains(&(primary[1] as usize)) {
-            return Err(ErrorKind::Corrupt.into());
-        }
-        let count = 1 + primary[1] as usize;
+        let count = entry::set_count(&primary).ok_or(ErrorKind::Corrupt)?;
         for contiguous in [false, true] {
             set.offset = offset;
             set.count = count;
@@ -2007,10 +1824,9 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// Reads the entry set whose File entry is directory slot `slot` into
     /// `set`. False when the entries there are not a valid set.
     async fn read_set(&mut self, walk: &mut DirWalk, slot: u32, primary: RawEntry, offset: u64, set: &mut Set) -> FsResult<bool, D::Error> {
-        let count = 1 + primary[1] as usize;
-        if !(3..=MAX_SET).contains(&count) {
+        let Some(count) = entry::set_count(&primary) else {
             return Ok(false);
-        }
+        };
         set.offset = offset;
         set.count = count;
         set.raw[0] = primary;
@@ -2028,17 +1844,13 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// Scans from `slot` to the next valid File entry set, reads it into
     /// `set`, and leaves `slot` after it. Returns the set's slot.
     async fn next_set(&mut self, walk: &mut DirWalk, slot: &mut u32, set: &mut Set) -> FsResult<Option<u32>, D::Error> {
-        while let Some(offset) = self.slot_offset(walk, *slot).await? {
+        while let Some((offset, entry)) = read::next_entry(
+            &mut self.dev, &mut self.block, self.vol.geometry(), walk, slot, raw::ENTRY_FILE,
+        ).await? {
             let at = *slot;
-            let mut entry = [0u8; ENTRY_SIZE];
-            self.get_bytes(offset, &mut entry).await?;
-            match entry[0] {
-                raw::ENTRY_END => return Ok(None),
-                raw::ENTRY_FILE if self.read_set(walk, at, entry, offset, set).await? => {
-                    *slot = at + set.count as u32;
-                    return Ok(Some(at));
-                }
-                _ => {}
+            if self.read_set(walk, at, entry, offset, set).await? {
+                *slot = at + set.count as u32;
+                return Ok(Some(at));
             }
             *slot = at + 1;
         }
@@ -2079,27 +1891,23 @@ impl<D: BlockDevice> ExFatFs<D> {
         let hash = self.name_hash(query).await?;
         let mut walk = walk(start);
         let mut slot = 0;
-        while let Some(offset) = self.slot_offset(&mut walk, slot).await? {
+        while let Some((offset, entry)) = read::next_entry(
+            &mut self.dev, &mut self.block, self.vol.geometry(), &mut walk, &mut slot, raw::ENTRY_FILE,
+        ).await? {
             let at = slot;
             slot += 1;
-            let mut entry = [0u8; ENTRY_SIZE];
-            self.get_bytes(offset, &mut entry).await?;
-            match entry[0] {
-                raw::ENTRY_END => break,
-                raw::ENTRY_FILE if self.may_be_named(&mut walk, at, query, hash).await? => {
-                    if !self.read_set(&mut walk, at, entry, offset, &mut found.set).await? {
-                        continue;
-                    }
-                    if self.named(&found.set, query).await? {
-                        found.slot = at;
-                        found.hint = walk.pos();
-                        found.exact = found.set.name_units().eq(query.as_slice().iter().copied());
-                        return Ok(true);
-                    }
-                    slot = at + found.set.count as u32;
-                }
-                _ => {}
+            if !self.may_be_named(&mut walk, at, query, hash).await?
+                || !self.read_set(&mut walk, at, entry, offset, &mut found.set).await?
+            {
+                continue;
             }
+            if self.named(&found.set, query).await? {
+                found.slot = at;
+                found.hint = walk.pos();
+                found.exact = found.set.name_units().eq(query.as_slice().iter().copied());
+                return Ok(true);
+            }
+            slot = at + found.set.count as u32;
         }
         Ok(false)
     }
@@ -2124,19 +1932,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// The first in-use root directory entry of type `kind`, with its
     /// byte offset.
     async fn find_root_entry(&mut self, kind: u8) -> FsResult<Option<(u64, RawEntry)>, D::Error> {
-        let mut walk = walk(self.root_start());
-        let mut slot = 0;
-        while let Some(offset) = self.slot_offset(&mut walk, slot).await? {
-            let mut entry = [0u8; ENTRY_SIZE];
-            self.get_bytes(offset, &mut entry).await?;
-            match entry[0] {
-                raw::ENTRY_END => break,
-                found if found == kind => return Ok(Some((offset, entry))),
-                _ => {}
-            }
-            slot += 1;
-        }
-        Ok(None)
+        read::root_entry(&mut self.dev, &mut self.block, self.vol.geometry(), kind).await
     }
 
     async fn dir_is_empty(&mut self, alloc: Alloc, len: u64) -> FsResult<bool, D::Error> {
@@ -2268,8 +2064,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         let mut walk = walk(dir);
         let mut slot = 0u32;
         let mut end = false;
-        let (mut run_start, mut run_len) = (0, 0);
-        let mut found = None;
+        let mut runs = SlotRuns::default();
         let mut scanned = Set::new();
         while let Some(offset) = self.slot_offset(&mut walk, slot).await? {
             let reused = reuse.is_some_and(|set| set.at[..set.count].contains(&offset));
@@ -2300,44 +2095,26 @@ impl<D: BlockDevice> ExFatFs<D> {
             } else {
                 entry[0] & raw::IN_USE == 0
             };
-            if free {
-                if run_len == 0 {
-                    run_start = slot;
-                    if let Some(index) = &mut append {
-                        index.free.begin_run(slot, walk.pos());
-                    }
-                }
-                run_len += 1;
-                if run_len == needed && found.is_none() {
-                    found = Some(run_start);
-                }
-            } else {
-                if let Some(index) = &mut append {
-                    index.free.record_run(run_len);
-                }
-                run_len = 0;
+            if let Some(index) = &mut append {
+                index.free.visit(slot, walk.pos(), free, runs.len);
             }
+            runs.visit(slot, needed, free);
             slot += advance;
-            if found.is_some() && (end || check.is_none()) {
+            if runs.fit.is_some() && (end || check.is_none()) {
                 break;
             }
         }
-        let start = found.unwrap_or(if run_len == 0 { slot } else { run_start });
+        let start = runs.fit.unwrap_or(slot - runs.len);
         let mut hint = walk.pos();
         if let Some(mut index) = append {
-            if run_len == 0 {
-                index.free.begin_run(slot, hint);
-            }
-            if let Ok((_, position)) = index.free.first_fit(needed) {
-                hint = position;
-            }
+            hint = index.free.end_scan(slot, hint, runs.len, needed);
             self.append = Some(index);
         }
-        if found.is_some() {
+        if runs.fit.is_some() {
             return Ok(Plan { start, grow: 0, hint });
         }
         let per_cluster = (self.vol.geometry().cluster_size() / ENTRY_SIZE as u64) as u32;
-        let grow = (needed - run_len).div_ceil(per_cluster);
+        let grow = (needed - runs.len).div_ceil(per_cluster);
         let size_after = ((start as u64 + needed as u64) * ENTRY_SIZE as u64).div_ceil(self.vol.geometry().cluster_size())
             * self.vol.geometry().cluster_size();
         if size_after > raw::MAX_DIRECTORY_SIZE {
@@ -2526,8 +2303,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             let tail = self.contiguous_tail(node)?;
             self.writable()?;
             let linked = exio::link_run(&mut self.dev, &mut self.block, &mut self.vol, node.first, tail - node.first + 1).await;
-            self.note_refusal(&linked);
-            linked?;
+            crate::note_refusal(&mut self.read_only, linked)?;
             tail
         } else {
             let clusters = node.len.div_ceil(self.vol.geometry().cluster_size());
@@ -2624,7 +2400,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             let attributes = le16(&primary, 4) | raw::ATTR_ARCHIVE;
             primary[4..6].copy_from_slice(&attributes.to_le_bytes());
         }
-        if id.is_some_and(|id| self.nodes.is_dirty(id)) {
+        if id.and_then(|id| self.nodes.get_dirty(id)).is_some() {
             let now = self.now();
             stamp(&mut primary, MODIFIED, now);
             stamp(&mut primary, ACCESSED, now);
@@ -2770,8 +2546,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     pub(super) async fn set_fat(&mut self, cluster: u32, value: u32) -> FsResult<(), D::Error> {
         self.writable()?;
         let result = exio::set(&mut self.dev, &mut self.block, &mut self.vol, cluster, value).await;
-        self.note_refusal(&result);
-        result
+        crate::note_refusal(&mut self.read_only, result)
     }
 
     /// The stored FAT entry of `cluster`.
@@ -2783,42 +2558,11 @@ impl<D: BlockDevice> ExFatFs<D> {
         exio::next(&mut self.dev, &mut self.block, self.vol.geometry(), cluster).await
     }
 
-    /// The position of cluster `want` of an allocation, walked from `hint`
-    /// when it is not past `want`. A chain that ends first or loops fails
-    /// with [`ErrorKind::Corrupt`].
-    async fn locate_cluster(&mut self, alloc: Alloc, hint: ChainPos, want: u32) -> FsResult<ChainPos, D::Error> {
-        if alloc.contiguous {
-            let cluster = alloc.first.checked_add(want).ok_or(ErrorKind::Corrupt)?;
-            return Ok(ChainPos::new(want, self.check_cluster(cluster)?));
-        }
-        let mut at = if hint.cluster() != 0 && hint.index() <= want {
-            hint
-        } else {
-            ChainPos::start(self.check_cluster(alloc.first)?)
-        };
-        while at.index() < want {
-            let next = self.next_cluster(at.cluster()).await?.ok_or(ErrorKind::Corrupt)?;
-            if !at.advance(next) {
-                return Err(ErrorKind::Corrupt.into());
-            }
-        }
-        Ok(at)
-    }
-
     /// Clears the bitmap bits of the `count` clusters from `first`.
     async fn free_run(&mut self, first: u32, count: u32) -> FsResult<(), D::Error> {
         self.writable()?;
         let result = exio::set_bits(&mut self.dev, &mut self.block, &mut self.vol, first, count, ClusterState::Free).await;
-        self.note_refusal(&result);
-        result
-    }
-
-    /// Reads bitmap bytes from `pos`, at most to the end of a cluster.
-    async fn set_bit(&mut self, cluster: u32, state: ClusterState) -> FsResult<(), D::Error> {
-        self.writable()?;
-        let result = exio::set_bit(&mut self.dev, &mut self.block, &mut self.vol, cluster, state).await;
-        self.note_refusal(&result);
-        result
+        crate::note_refusal(&mut self.read_only, result)
     }
 
     /// Allocates a chain of `count` clusters, zeroed when `zero` is set, and
@@ -2832,10 +2576,9 @@ impl<D: BlockDevice> ExFatFs<D> {
         } else if let Err(err) = self.writable() {
             Err(err.into())
         } else {
-            let held = self.pending.as_mut().map(|pending| &mut pending.held);
+            let held = self.pending.as_mut().and_then(Pending::chain_mut);
             let result = exio::allocate_run(&mut self.dev, &mut self.block, &mut self.vol, held, count).await;
-            self.note_refusal(&result);
-            result
+            crate::note_refusal(&mut self.read_only, result)
         };
         if allocated.is_err() {
             let _ = self.recover().await;
@@ -2846,50 +2589,37 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// Allocates a chain of `count` zeroed clusters one by one, recording
     /// them in the pending allocation.
     async fn allocate_zeroed(&mut self, count: u32) -> FsResult<u32, D::Error> {
-        let (mut first, mut last) = (0, 0);
+        let mut last = 0;
         for _ in 0..count {
             self.writable()?;
-            let held = self.pending.as_mut().map(|pending| &mut pending.held);
+            let held = self.pending.as_mut().and_then(Pending::chain_mut);
             let result = exio::allocate(&mut self.dev, &mut self.block, &mut self.vol, held).await;
-            self.note_refusal(&result);
-            let cluster = result?;
+            let cluster = crate::note_refusal(&mut self.read_only, result)?;
             let at = self.cluster_at(cluster)?;
             self.put(at, None, self.vol.geometry().cluster_size()).await?;
             if last != 0 {
                 self.set_fat(last, cluster).await?;
-                if let Some(pending) = self.pending.as_mut() {
-                    pending.held.set_extra(0);
+                if let Some(held) = self.pending.as_mut().and_then(Pending::chain_mut) {
+                    held.set_extra(0);
                 }
-            }
-            if first == 0 {
-                first = cluster;
             }
             last = cluster;
         }
-        Ok(first)
+        Ok(self.pending.as_mut().and_then(Pending::chain_mut).map_or(0, |held| held.head()))
     }
 
     /// Frees the chain at `first`, which nothing links any more: every
     /// bitmap bit, following the FAT. Clears `pending`; on failure what is
     /// left of the chain stays pending.
     async fn free_chain(&mut self, first: u32) -> FsResult<(), D::Error> {
-        let held = self.pending.map_or(Held::NONE, |pending| pending.held);
         self.writable()?;
-        let pending = self.pending.insert(Pending {
-            held,
-            owner: Owner::None,
-            run: Run::NONE,
-        });
-        let result = exio::free_chain(&mut self.dev, &mut self.block, &mut self.vol, &mut pending.held, first).await;
-        self.note_refusal(&result);
-        result?;
+        let held = self.pending.as_mut().and_then(Pending::chain_mut).copied().unwrap_or(Held::NONE);
+        let pending = self.pending.insert(Pending { held: held.into(), owner: Owner::None });
+        let held = pending.chain_mut().expect("recorded chain");
+        let result = exio::free_chain(&mut self.dev, &mut self.block, &mut self.vol, held, first).await;
+        crate::note_refusal(&mut self.read_only, result)?;
         self.pending = None;
         Ok(())
-    }
-
-    /// Whether the bitmap marks `cluster` used.
-    async fn bit(&mut self, cluster: u32) -> FsResult<bool, D::Error> {
-        exio::bit(&mut self.dev, &mut self.block, &mut self.vol, cluster).await
     }
 
     /// Frees an allocation of `len` bytes.
@@ -2981,6 +2711,32 @@ impl<D: BlockDevice> ExFatFs<D> {
         }
     }
 
+    async fn write_or_extend(
+        &mut self, id: Option<NodeId>, state: &Node, end: u64, write: Option<(u64, &[u8])>,
+    ) -> FsResult<(), D::Error> {
+        let growth = self.cover(state, end).await?;
+        let mut hint = if growth.alloc == state.alloc() { state.hint } else { ChainPos::NONE };
+        let mut valid = state.valid;
+        if let Some((offset, buf)) = write {
+            for (at, len, data) in mutation::write_regions(valid, offset, end - offset, Some(buf)) {
+                match self.fill(growth.alloc, hint, at, data, len).await {
+                    Ok(last) => hint = last,
+                    Err(err) => {
+                        self.undo_growth(growth).await;
+                        return Err(err);
+                    }
+                }
+            }
+            valid = valid.max(end);
+        }
+        if let Err(err) = self.publish(id, state, growth.alloc, state.len.max(end), valid, hint).await {
+            self.undo_growth(growth).await;
+            return Err(err);
+        }
+        self.pending = None;
+        Ok(())
+    }
+
     /// Writes `len` bytes of `data`, or zeros, at byte `pos` of an
     /// allocation, and returns a hint for the last cluster written.
     async fn fill(&mut self, alloc: Alloc, hint: ChainPos, pos: u64, data: Option<&[u8]>, len: u64) -> FsResult<ChainPos, D::Error> {
@@ -2992,12 +2748,10 @@ impl<D: BlockDevice> ExFatFs<D> {
         let mut done = 0u64;
         while done < len {
             let at = pos + done;
-            hint = self.locate_cluster(alloc, hint, (at / cluster_size) as u32).await?;
-            let within = at % cluster_size;
-            let n = (cluster_size - within).min(len - done);
-            let offset = self.cluster_at(hint.cluster())? + within;
+            let position = ((at / cluster_size) as u32, at % cluster_size);
             let max = usize::try_from(len - done).unwrap_or(usize::MAX);
-            let n = self.run(alloc, &mut hint, n as usize, max).await? as u64;
+            let (offset, n) = read::span(&mut self.dev, &mut self.block, self.vol.geometry(), alloc, &mut hint, position, max).await?;
+            let n = n as u64;
             let chunk = data.map(|data| &data[done as usize..(done + n) as usize]);
             self.put(offset, chunk, n).await?;
             done += n;
@@ -3005,32 +2759,6 @@ impl<D: BlockDevice> ExFatFs<D> {
         Ok(hint)
     }
 
-    /// Extends `n` bytes that start in the cluster at `at` of an
-    /// allocation over the clusters that follow it on disk and in the
-    /// allocation, up to `max` bytes, so they take one device call. Returns
-    /// the length and leaves `at` at the run's last cluster.
-    async fn run(&mut self, alloc: Alloc, at: &mut ChainPos, mut n: usize, max: usize) -> FsResult<usize, D::Error> {
-        let cluster_size = self.vol.geometry().cluster_size() as usize;
-        if alloc.contiguous {
-            let extra = u32::try_from((max - n).div_ceil(cluster_size)).map_err(|_| ErrorKind::Corrupt)?;
-            let cluster = at.cluster().checked_add(extra).ok_or(ErrorKind::Corrupt)?;
-            let index = at.index().checked_add(extra).ok_or(ErrorKind::Corrupt)?;
-            *at = ChainPos::new(index, self.check_cluster(cluster)?);
-            return Ok(max);
-        }
-        while n < max {
-            match self.next_cluster(at.cluster()).await? {
-                Some(next) if next == at.cluster() + 1 => {
-                    if !at.advance(next) {
-                        return Err(ErrorKind::Corrupt.into());
-                    }
-                    n = n.saturating_add(cluster_size).min(max);
-                }
-                _ => break,
-            }
-        }
-        Ok(n)
-    }
 }
 
 impl<D: BlockDevice> ExFatFs<D> {
@@ -3130,10 +2858,8 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// `close`, `fsync` or `sync`; a removed node leaves the table with its
     /// last pin.
     pub fn forget(&mut self, node: NodeId, count: u64) {
-        let entry = self.nodes.get(node).map(|node| node.entry);
-        self.nodes.forget(node, count);
-        if let Some(entry) = entry && self.nodes.get(node).is_none() {
-            self.unindex_moved(entry, node);
+        if let Some(state) = self.nodes.forget(node, count) {
+            self.unindex_moved(state.entry, node);
         }
     }
 
@@ -3293,33 +3019,11 @@ impl<D: BlockDevice> ExFatFs<D> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::exfat", level = "trace", skip_all, fields(node = ?node, offset = offset, bytes = buf.len())))]
     pub async fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
         let (_, state) = self.file_node(node).await?;
-        if offset >= state.len || buf.is_empty() {
-            return Ok(0);
-        }
-        let count = (state.len - offset).min(buf.len() as u64) as usize;
-        let cluster_size = self.vol.geometry().cluster_size();
-        let mut index = ChainPos::NONE;
-        let mut hint = state.hint;
-        let mut done = 0;
-        while done < count {
-            let pos = offset + done as u64;
-            let within = pos % cluster_size;
-            let n = ((cluster_size - within) as usize).min(count - done);
-            let out = &mut buf[done..done + n];
-            if pos >= state.valid {
-                out.fill(0);
-                done += n;
-            } else {
-                let valid = (state.valid - pos).min((count - done) as u64) as usize;
-                index = self.locate_cluster(state.alloc(), hint, (pos / cluster_size) as u32).await?;
-                let at = self.cluster_at(index.cluster())? + within;
-                let n = self.run(state.alloc(), &mut index, n.min(valid), valid).await?;
-                hint = index;
-                read_bytes(&mut self.dev, &mut self.block, at, &mut buf[done..done + n]).await?;
-                done += n;
-            }
-        }
-        if index.cluster() != 0
+        let reader = read::FileRead { alloc: state.alloc(), len: state.len, valid: state.valid, hint: state.hint };
+        let (count, index) = reader.read(
+            &mut self.dev, &mut self.block, self.vol.geometry(), read::ReadOffset::Wrapping(offset), buf,
+        ).await?;
+        if let Some(index) = index
             && let Some(state) = self.nodes.get_mut(node)
         {
             state.hint = index;
@@ -3354,12 +3058,13 @@ impl<D: BlockDevice> ExFatFs<D> {
             Some(wanted) => Some(read_only_bit(state.dir, wanted).ok_or(ErrorKind::Unsupported)?),
             None => None,
         };
-        if !self.nodes.is_dirty(node) && changes.is_empty() {
+        let dirty = self.nodes.get_dirty(node).is_some();
+        if !dirty && changes.is_empty() {
             return Ok(());
         }
         let mut set = Set::new();
         self.set_at(state.entry, &mut set).await?;
-        if self.nodes.is_dirty(node) {
+        if dirty {
             self.touch(&mut set, &state, state.alloc(), state.len, state.valid);
         }
         if let Some(attributes) = changes.attributes() {
@@ -3405,31 +3110,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             return Ok(0);
         }
         let end = offset.checked_add(buf.len() as u64).ok_or(ErrorKind::FileTooLarge)?;
-        let growth = self.cover(&state, end).await?;
-        let hint = if growth.alloc == state.alloc() { state.hint } else { ChainPos::NONE };
-        let filled = if offset > state.valid {
-            self.fill(growth.alloc, hint, state.valid, None, offset - state.valid).await
-        } else {
-            Ok(hint)
-        };
-        let written = match filled {
-            Ok(hint) => self.fill(growth.alloc, hint, offset, Some(buf), buf.len() as u64).await,
-            Err(err) => Err(err),
-        };
-        let hint = match written {
-            Ok(hint) => hint,
-            Err(err) => {
-                self.undo_growth(growth).await;
-                return Err(err);
-            }
-        };
-        let len = state.len.max(end);
-        let valid = state.valid.max(end);
-        if let Err(err) = self.publish(id, &state, growth.alloc, len, valid, hint).await {
-            self.undo_growth(growth).await;
-            return Err(err);
-        }
-        self.pending = None;
+        self.write_or_extend(id, &state, end, Some((offset, buf))).await?;
         Ok(buf.len())
     }
 
@@ -3451,14 +3132,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         self.prepare().await?;
         let (id, state) = self.file_node(node).await?;
         if len > state.len {
-            let growth = self.cover(&state, len).await?;
-            let hint = if growth.alloc == state.alloc() { state.hint } else { ChainPos::NONE };
-            if let Err(err) = self.publish(id, &state, growth.alloc, len, state.valid, hint).await {
-                self.undo_growth(growth).await;
-                return Err(err);
-            }
-            self.pending = None;
-            return Ok(());
+            return self.write_or_extend(id, &state, len, None).await;
         }
         if len == state.len {
             return Ok(());
@@ -3475,13 +3149,15 @@ impl<D: BlockDevice> ExFatFs<D> {
         if shrinks && keep == 0 {
             self.pending = self.held_alloc(&state, Owner::Entry(state.entry))?;
         } else if shrinks && state.contiguous {
-            let cut = Owner::Cut { entry: state.entry, len, tail: 0 };
+            let cut = Owner::Cut { entry: state.entry, size: len, tail: 0 };
             self.pending = Some(Pending::run(state.first + keep, had - keep, cut));
         } else if shrinks {
-            let last = self.locate_cluster(state.alloc(), ChainPos::NONE, keep - 1).await?.cluster();
+            let last = read::locate(
+                &mut self.dev, &mut self.block, self.vol.geometry(), state.alloc(), ChainPos::NONE, keep - 1,
+            ).await?.cluster();
             if let Some(next) = self.next_cluster(last).await? {
                 tail = Some((last, next));
-                let cut = Owner::Cut { entry: state.entry, len, tail: last };
+                let cut = Owner::Cut { entry: state.entry, size: len, tail: last };
                 self.pending = Some(Pending::chain(next, cut));
             }
         }
@@ -3516,7 +3192,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::exfat", level = "trace", skip_all, fields(node = ?node)))]
     pub async fn fsync(&mut self, node: NodeId) -> FsResult<(), D::Error> {
         self.publish_node(node).await?;
-        self.flush_device().await
+        mutation::flush_device(&mut self.dev, &mut self.read_only).await
     }
 
     /// Creates the empty file `name` in `dir` and pins it.
@@ -3690,20 +3366,18 @@ impl<D: BlockDevice> ExFatFs<D> {
             }
         }
         if let Some(err) = corrupt {
-            self.flush_device().await?;
+            mutation::flush_device(&mut self.dev, &mut self.read_only).await?;
             return Err(err);
         }
         if self.vol.allocation_changed() {
             exio::count_free(&mut self.dev, &mut self.block, &mut self.vol).await?;
             self.writable()?;
             let written = exio::write_percent_in_use(&mut self.dev, &mut self.block, &mut self.vol).await;
-            self.note_refusal(&written);
-            written?;
+            crate::note_refusal(&mut self.read_only, written)?;
         }
         let cleared = exio::clear_dirty(&mut self.dev, &mut self.block, &mut self.vol).await;
-        self.note_refusal(&cleared);
-        cleared?;
-        self.flush_device().await
+        crate::note_refusal(&mut self.read_only, cleared)?;
+        mutation::flush_device(&mut self.dev, &mut self.read_only).await
     }
 
     /// Resolves a path relative to the filesystem root.

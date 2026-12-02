@@ -8,7 +8,7 @@ use hadris_storage::BlockSize;
 use crate::codec::FIRST_LOGICAL;
 use crate::error::{Detail, TableError};
 use crate::raw::{self, RawMbr, RawMbrEntry};
-use crate::{Gpt, GptCopy, Hybrid, Mbr, MbrType, Partition, TableKind};
+use crate::{Gpt, GptCopy, Hybrid, Mbr, Partition, TableKind};
 
 /// The partition table of a disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,10 +116,7 @@ impl Disk {
     }
 
     pub(crate) fn from_disk(table: PartitionTable, record: &RawMbr) -> Self {
-        let mut bootstrap = [0; 446];
-        bootstrap[..440].copy_from_slice(&record.bootstrap);
-        bootstrap[440..444].copy_from_slice(&record.disk_signature);
-        bootstrap[444..].copy_from_slice(&record.reserved);
+        let bootstrap = bytemuck::bytes_of(record)[..446].try_into().unwrap();
         Self { table, bootstrap }
     }
 
@@ -205,15 +202,14 @@ impl Disk {
         };
         let (gpt, entries) = match &self.table {
             PartitionTable::Mbr(mbr) => {
-                for (lba, record) in mbr.ebr_records() {
+                mbr.visit_ebrs(|lba, record| {
                     runs.push(Run::owned(lba, padded(bytemuck::bytes_of(&record))));
-                }
+                });
                 (None, *mbr.primary_entries())
             }
             PartitionTable::Gpt(gpt) => {
-                let size = gpt.block_count().saturating_sub(1).min(u64::from(u32::MAX)) as u32;
                 let mut entries = [RawMbrEntry::default(); 4];
-                entries[0] = RawMbrEntry::new(MbrType::GPT_PROTECTIVE.code(), 1, size);
+                entries[0] = RawMbrEntry::protective(gpt.block_count().saturating_sub(1));
                 (Some(gpt), entries)
             }
             PartitionTable::Hybrid(hybrid) => (Some(hybrid.gpt()), *hybrid.entries()),
@@ -226,31 +222,23 @@ impl Disk {
             } else {
                 Cow::Owned(padded(&array))
             };
-            runs.push(Run {
-                lba: gpt.backup_entries_lba(),
-                bytes: array.clone(),
-            });
-            let backup = gpt.header(GptCopy::Backup, crc);
-            runs.push(Run::owned(
-                gpt.backup_lba(),
-                padded(bytemuck::bytes_of(&backup)),
-            ));
-            runs.push(Run {
-                lba: gpt.primary_entries_lba(),
-                bytes: array,
-            });
-            let primary = gpt.header(GptCopy::Primary, crc);
-            runs.push(Run::owned(1, padded(bytemuck::bytes_of(&primary))));
+            for (copy, bytes) in [(GptCopy::Backup, array.clone()), (GptCopy::Primary, array)] {
+                let header = gpt.header(copy, crc);
+                runs.push(Run {
+                    lba: header.partition_entry_lba(),
+                    bytes,
+                });
+                runs.push(Run::owned(
+                    header.my_lba(),
+                    padded(bytemuck::bytes_of(&header)),
+                ));
+            }
         }
         let mut record = RawMbr {
             entries,
             ..RawMbr::default()
         };
-        record.bootstrap.copy_from_slice(&self.bootstrap[..440]);
-        record
-            .disk_signature
-            .copy_from_slice(&self.bootstrap[440..444]);
-        record.reserved.copy_from_slice(&self.bootstrap[444..]);
+        bytemuck::bytes_of_mut(&mut record)[..446].copy_from_slice(&self.bootstrap);
         runs.push(Run::owned(0, padded(bytemuck::bytes_of(&record))));
         Runs {
             inner: runs.into_iter(),
@@ -340,34 +328,25 @@ impl Iterator for Partitions<'_> {
     type Item = Partition;
 
     fn next(&mut self) -> Option<Partition> {
-        match self.inner {
-            Inner::Mbr(mbr) => {
-                let end = FIRST_LOGICAL + mbr.logical_count();
-                while self.next < end {
-                    let index = self.next;
-                    self.next += 1;
-                    let Some(partition) = mbr.entry(index) else {
-                        continue;
-                    };
-                    let extended = index < FIRST_LOGICAL
-                        && matches!(partition.kind(), crate::PartitionKind::Mbr(k) if k.is_extended());
-                    if !extended {
-                        return Some(partition);
-                    }
-                }
-                None
-            }
-            Inner::Gpt(gpt) => {
-                while self.next < gpt.entry_count() {
-                    let index = self.next;
-                    self.next += 1;
-                    if let Some(partition) = gpt.entry(index) {
-                        return Some(partition);
-                    }
-                }
-                None
+        let end = match self.inner {
+            Inner::Mbr(mbr) => FIRST_LOGICAL + mbr.logical_count(),
+            Inner::Gpt(gpt) => gpt.entry_count(),
+        };
+        while self.next < end {
+            let index = self.next;
+            self.next += 1;
+            let partition = match self.inner {
+                Inner::Mbr(mbr) => mbr.entry(index).filter(|partition| {
+                    index >= FIRST_LOGICAL
+                        || !matches!(partition.kind(), crate::PartitionKind::Mbr(k) if k.is_extended())
+                }),
+                Inner::Gpt(gpt) => gpt.entry(index),
+            };
+            if partition.is_some() {
+                return partition;
             }
         }
+        None
     }
 }
 

@@ -10,6 +10,8 @@ Each published package owns its version and may be released independently.
 
 ### Added
 
+- **hadris-storage:** `BlockCache` provides a bounded LRU cache of whole blocks
+  for callers that handle device reads and writes themselves.
 - **hadris-cli:** `udf info --recording-space` can query a Linux optical drive
   for remaining recording space on supported single-track CD-R and BD-R discs.
 

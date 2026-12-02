@@ -68,61 +68,47 @@ pub enum Detail {
 }
 
 impl Detail {
-    const fn description(self) -> &'static str {
-        match self {
-            Self::RecognitionSequence => "no NSR descriptor in the volume recognition sequence",
-            Self::Anchor => "no valid anchor volume descriptor pointer",
-            Self::DescriptorSequence => "incomplete volume descriptor sequence",
-            Self::Descriptor => "invalid descriptor tag",
-            Self::BlockSize => "unsupported logical or device block size",
-            Self::PartitionMap => "unsupported partition map",
-            Self::Partition => "a partition reference or extent is out of bounds",
-            Self::FileSet => "invalid file set descriptor",
-            Self::Icb => "invalid file entry",
-            Self::AllocationDescriptor => "invalid allocation descriptors",
-            Self::FileIdentifier => "invalid file identifier descriptor",
-            Self::PathComponent => "invalid symbolic link path components",
-            Self::OutsideImage => "a structure lies outside the device",
-            Self::Identifier => "volume identifier too long",
-            Self::ImageTooLarge => "image exceeds 32-bit block numbers",
-            Self::Timestamp => "time outside the years 1 to 9999",
-            Self::Content => "a file changed after it was measured",
-            Self::StoredContent => "stored content does not fit the volume",
-            Self::OutputBlockSize => "output block size does not divide 2048",
-            Self::Revision => "unsupported UDF revision",
-        }
-    }
-}
-
-impl fmt::Display for Detail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.description())
-    }
-}
-
-impl Detail {
-    const ALL: [Self; 20] = [
-        Self::RecognitionSequence,
-        Self::Anchor,
-        Self::DescriptorSequence,
-        Self::Descriptor,
-        Self::BlockSize,
-        Self::PartitionMap,
-        Self::Partition,
-        Self::FileSet,
-        Self::Icb,
-        Self::AllocationDescriptor,
-        Self::FileIdentifier,
-        Self::PathComponent,
-        Self::OutsideImage,
-        Self::Identifier,
-        Self::ImageTooLarge,
-        Self::Timestamp,
-        Self::Content,
-        Self::StoredContent,
-        Self::OutputBlockSize,
-        Self::Revision,
+    const DETAILS: [(Self, &'static str); 20] = [
+        (
+            Self::RecognitionSequence,
+            "no NSR descriptor in the volume recognition sequence",
+        ),
+        (Self::Anchor, "no valid anchor volume descriptor pointer"),
+        (
+            Self::DescriptorSequence,
+            "incomplete volume descriptor sequence",
+        ),
+        (Self::Descriptor, "invalid descriptor tag"),
+        (Self::BlockSize, "unsupported logical or device block size"),
+        (Self::PartitionMap, "unsupported partition map"),
+        (
+            Self::Partition,
+            "a partition reference or extent is out of bounds",
+        ),
+        (Self::FileSet, "invalid file set descriptor"),
+        (Self::Icb, "invalid file entry"),
+        (Self::AllocationDescriptor, "invalid allocation descriptors"),
+        (Self::FileIdentifier, "invalid file identifier descriptor"),
+        (Self::PathComponent, "invalid symbolic link path components"),
+        (Self::OutsideImage, "a structure lies outside the device"),
+        (Self::Identifier, "volume identifier too long"),
+        (Self::ImageTooLarge, "image exceeds 32-bit block numbers"),
+        (Self::Timestamp, "time outside the years 1 to 9999"),
+        (Self::Content, "a file changed after it was measured"),
+        (
+            Self::StoredContent,
+            "stored content does not fit the volume",
+        ),
+        (
+            Self::OutputBlockSize,
+            "output block size does not divide 2048",
+        ),
+        (Self::Revision, "unsupported UDF revision"),
     ];
+
+    const fn description(self) -> &'static str {
+        Self::DETAILS[self as usize - 1].1
+    }
 
     /// The detail a UDF operation recorded on `err`, if any.
     pub fn of<E>(err: &Error<E>) -> Option<Self> {
@@ -131,8 +117,8 @@ impl Detail {
 
     /// The detail `code` stands for, when it is one of this crate's codes.
     pub fn from_code(code: DetailCode) -> Option<Self> {
-        let code = code.code_in(DOMAIN)?;
-        Self::ALL.into_iter().find(|detail| *detail as u16 == code)
+        let index = usize::from(code.code_in(DOMAIN)?.checked_sub(1)?);
+        Self::DETAILS.get(index).map(|&(detail, _)| detail)
     }
 
     /// The code this detail is recorded with, in the `hadris-udf` domain.
@@ -154,6 +140,12 @@ impl Detail {
     }
 }
 
+impl fmt::Display for Detail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.description())
+    }
+}
+
 impl From<Detail> for DetailCode {
     fn from(detail: Detail) -> Self {
         detail.code()
@@ -166,11 +158,11 @@ mod tests {
 
     #[test]
     fn details_round_trip_through_their_codes() {
-        for detail in Detail::ALL {
+        for (detail, _) in Detail::DETAILS {
             let err: Error<()> = Error::new(ErrorKind::Corrupt, "").with_detail(detail.code());
             assert_eq!(Detail::of(&err), Some(detail));
         }
-        let foreign = DetailCode::new("another-crate", Detail::ALL[0] as u16);
+        let foreign = DetailCode::new("another-crate", Detail::RecognitionSequence as u16);
         assert_eq!(Detail::from_code(foreign), None);
     }
 
@@ -198,7 +190,7 @@ mod tests {
             (Detail::OutputBlockSize, 19),
             (Detail::Revision, 20),
         ];
-        assert_eq!(pinned.len(), Detail::ALL.len());
+        assert_eq!(pinned.len(), Detail::DETAILS.len());
         for (detail, number) in pinned {
             let code = DetailCode::new("hadris-udf", number);
             assert_eq!(detail.code(), code);

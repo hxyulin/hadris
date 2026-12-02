@@ -2,6 +2,13 @@ use hadris_io::{Error, ErrorKind, Location};
 
 use crate::{BlockIndex, BlockSize};
 
+#[cfg(any(feature = "sync", feature = "async"))]
+pub(crate) trait DevicePointer: core::ops::DerefMut {}
+#[cfg(any(feature = "sync", feature = "async"))]
+impl<T: ?Sized> DevicePointer for &mut T {}
+#[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
+impl<T: ?Sized> DevicePointer for alloc::boxed::Box<T> {}
+
 /// Byte storage backing a [`MemDevice`].
 ///
 /// Implemented for `&[u8]` (read-only), `&mut [u8]`, `[u8; N]` and, with

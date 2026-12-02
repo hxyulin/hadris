@@ -1,5 +1,5 @@
 use hadris_fs::{Durability, FsResult};
-use hadris_storage::BlockIndex;
+use hadris_storage::{BlockIndex, ByteCursor};
 
 use super::storage::BlockDevice;
 use crate::io::BlockBuf;
@@ -25,14 +25,10 @@ pub async fn barrier<D: BlockDevice>(dev: &mut D, durability: Durability) -> FsR
 /// Propagates device read errors, including an invalid block index or buffer size. On
 /// failure the cached block is invalidated and its bytes may be partly changed.
 pub async fn load<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, index: u64) -> FsResult<(), D::Error> {
-    if block.cached == Some(index) {
-        return Ok(());
+    if block.cached() != Some(index) {
+        dev.read_blocks(BlockIndex::new(index), block.contents_mut()).await?;
+        block.cached = Some(index);
     }
-    block.cached = None;
-    let size = block.size;
-    dev.read_blocks(BlockIndex::new(index), &mut block.data[..size])
-        .await?;
-    block.cached = Some(index);
     Ok(())
 }
 
@@ -44,9 +40,8 @@ pub async fn load<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, index: u64)
 /// Propagates device write errors, including an invalid block index or buffer size. A
 /// failed write invalidates the cached block and may have changed the device.
 pub async fn store<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, index: u64) -> FsResult<(), D::Error> {
-    block.cached = None;
-    let size = block.size;
-    dev.write_blocks(BlockIndex::new(index), &block.data[..size]).await?;
+    block.invalidate();
+    dev.write_blocks(BlockIndex::new(index), block.contents()).await?;
     block.cached = Some(index);
     Ok(())
 }
@@ -62,32 +57,22 @@ pub async fn read_bytes<D: BlockDevice>(
     dev: &mut D,
     block: &mut BlockBuf,
     offset: u64,
-    out: &mut [u8],
+    mut out: &mut [u8],
 ) -> FsResult<(), D::Error> {
-    if out.is_empty() {
-        return Ok(());
-    }
     let size = block.size;
-    let mut index = offset / size as u64;
-    let mut at = (offset % size as u64) as usize;
-    let mut out = out;
+    let mut cursor = ByteCursor::new(offset, size);
     while !out.is_empty() {
-        let blocks = if at == 0 { out.len() / size } else { 0 };
-        if blocks > 0 {
-            let first = BlockIndex::new(index);
-            index = index.wrapping_add(blocks as u64);
-            let (chunk, tail) = out.split_at_mut(blocks * size);
-            out = tail;
-            dev.read_blocks(first, chunk).await?;
-            continue;
+        if let Some(index) = cursor.partial_block(out.len(), size) {
+            load(dev, block, index).await?;
         }
-        load(dev, block, index).await?;
-        let n = (size - at).min(out.len());
-        let (chunk, tail) = out.split_at_mut(n);
-        chunk.copy_from_slice(&block.data[at..at + n]);
+        let (first, part) = cursor.take(out.len(), size, usize::MAX);
+        let (bytes, tail) = out.split_at_mut(part.len());
         out = tail;
-        index += 1;
-        at = 0;
+        if part.start != 0 || part.len() < size {
+            bytes.copy_from_slice(&block.contents()[part]);
+        } else {
+            dev.read_blocks(first, bytes).await?;
+        }
     }
     Ok(())
 }
@@ -129,56 +114,43 @@ pub(super) async fn put<D: BlockDevice>(
     dev: &mut D,
     block: &mut BlockBuf,
     offset: u64,
-    data: Option<&[u8]>,
-    len: usize,
+    mut data: Option<&[u8]>,
+    mut len: usize,
 ) -> FsResult<(), D::Error> {
-    if len == 0 {
-        return Ok(());
-    }
     let size = block.size;
-    let mut index = offset / size as u64;
-    let mut at = (offset % size as u64) as usize;
-    let mut data = data;
-    let mut remaining = len;
-    while remaining > 0 {
-        let blocks = if at == 0 { remaining / size } else { 0 };
-        if blocks > 0 {
-            let blocks = if data.is_none() { blocks.min(block.capacity() / size) } else { blocks };
-            let chunk = blocks * size;
-            let bytes = match data {
-                Some(bytes) => {
-                    if block.cached.is_some_and(|cached| cached >= index && cached - index < blocks as u64) {
-                        block.cached = None;
+    let mut cursor = ByteCursor::new(offset, size);
+    while len > 0 {
+        let max_blocks = if data.is_none() { block.capacity() / size } else { usize::MAX };
+        let (first, part) = cursor.take(len, size, max_blocks);
+        let index = first.get();
+        let n = part.len();
+        if part.start != 0 || n < size {
+            load(dev, block, index).await?;
+            let out = &mut block.contents_mut()[part];
+            match data {
+                Some(data) => out.copy_from_slice(&data[..n]),
+                None => out.fill(0),
+            }
+            dev.write_blocks(first, block.contents()).await?;
+            block.cached = Some(index);
+        } else {
+            let source = match data {
+                Some(data) => {
+                    if block.cached.is_some_and(|cached| cached >= index && cached - index < (n / size) as u64) {
+                        block.invalidate();
                     }
-                    data = Some(&bytes[chunk..]);
-                    &bytes[..chunk]
+                    &data[..n]
                 }
                 None => {
-                    block.scratch(chunk).fill(0);
-                    &block.data[..chunk]
+                    let scratch = block.scratch(n);
+                    scratch.fill(0);
+                    scratch
                 }
             };
-            let first = BlockIndex::new(index);
-            remaining -= chunk;
-            index = index.wrapping_add(blocks as u64);
-            dev.write_blocks(first, bytes).await?;
-            continue;
+            dev.write_blocks(first, source).await?;
         }
-        let n = (size - at).min(remaining);
-        load(dev, block, index).await?;
-        block.cached = None;
-        match data {
-            Some(bytes) => {
-                block.data[at..at + n].copy_from_slice(&bytes[..n]);
-                data = Some(&bytes[n..]);
-            }
-            None => block.data[at..at + n].fill(0),
-        }
-        dev.write_blocks(BlockIndex::new(index), &block.data[..size]).await?;
-        block.cached = Some(index);
-        remaining -= n;
-        index += 1;
-        at = 0;
+        data = data.map(|data| &data[n..]);
+        len -= n;
     }
     Ok(())
 }

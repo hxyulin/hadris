@@ -1,13 +1,61 @@
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use hadris_fat_raw::io::ChainPos;
+use hadris_fat_raw::{ENTRY_SIZE, Geometry, MAX_DIR_ENTRIES, io::DirStart};
+use hadris_fs::ErrorKind;
 
+/// The first run that fits, and the length of the current free suffix.
+#[derive(Default)]
+pub(crate) struct SlotRuns {
+    pub(crate) fit: Option<u32>,
+    pub(crate) len: u32,
+}
+
+impl SlotRuns {
+    pub(crate) fn visit(&mut self, slot: u32, needed: u32, free: bool) {
+        if free {
+            self.len += 1;
+            if self.len == needed && self.fit.is_none() {
+                self.fit = Some(slot + 1 - self.len);
+            }
+        } else {
+            self.len = 0;
+        }
+    }
+
+    pub(crate) fn fat_space(
+        &self,
+        dir: DirStart,
+        geo: &Geometry,
+        slot: u32,
+        needed: u32,
+        hint: ChainPos,
+    ) -> Result<(u32, u32, u32), ErrorKind> {
+        if let Some(start) = self.fit {
+            return Ok((start, 0, 0));
+        }
+        let start = slot - self.len;
+        if matches!(dir, DirStart::Fixed { .. })
+            || u64::from(start) + u64::from(needed) > u64::from(MAX_DIR_ENTRIES)
+        {
+            return Err(ErrorKind::NoSpace);
+        }
+        let slots_per_cluster = geo.cluster_size() / ENTRY_SIZE as u32;
+        let shift = geo.cluster_shift() - ENTRY_SIZE.trailing_zeros();
+        let grow = (needed - self.len + slots_per_cluster - 1) >> shift;
+        Ok((start, grow, hint.cluster()))
+    }
+}
+
+#[cfg(feature = "alloc")]
 struct Run {
     start: u32,
     len: u32,
     hint: ChainPos,
 }
 
+#[cfg(feature = "alloc")]
 pub(crate) struct FreeSlots {
     runs: Vec<Run>,
     tail: (u32, ChainPos),
@@ -15,6 +63,7 @@ pub(crate) struct FreeSlots {
     omitted: Option<(u32, ChainPos)>,
 }
 
+#[cfg(feature = "alloc")]
 impl FreeSlots {
     const LIMIT: usize = 128;
 
@@ -26,11 +75,31 @@ impl FreeSlots {
         }
     }
 
-    pub(crate) fn begin_run(&mut self, slot: u32, hint: ChainPos) {
-        self.tail = (slot, hint);
+    pub(crate) fn visit(&mut self, slot: u32, hint: ChainPos, free: bool, previous_len: u32) {
+        if free {
+            if previous_len == 0 {
+                self.tail = (slot, hint);
+            }
+        } else {
+            self.record_run(previous_len);
+        }
     }
 
-    pub(crate) fn record_run(&mut self, len: u32) {
+    pub(crate) fn end_scan(
+        &mut self,
+        slot: u32,
+        hint: ChainPos,
+        len: u32,
+        needed: u32,
+    ) -> ChainPos {
+        if len == 0 {
+            self.tail = (slot, hint);
+        }
+        self.first_fit(needed)
+            .map_or(hint, |(_, position)| position)
+    }
+
+    fn record_run(&mut self, len: u32) {
         if len == 0 {
             return;
         }

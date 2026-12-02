@@ -7,9 +7,16 @@ macro_rules! io_transform {
 #[allow(clippy::duplicate_mod)]
 #[path = "api.rs"]
 mod api;
-pub use api::{BlockDevice, ByteView, StreamDevice, StreamWrite};
+pub use api::{BlockDevice, ByteView, StreamDevice, StreamWrite, read_bytes};
 #[cfg(feature = "alloc")]
-pub use api::{Cache, ReadAhead};
+#[path = "sync_cache.rs"]
+mod cache;
+#[cfg(feature = "alloc")]
+pub use api::ReadAhead;
+#[doc(hidden)]
+pub use api::{write_sectors, zero_sectors};
+#[cfg(feature = "alloc")]
+pub use cache::Cache;
 
 #[cfg(all(test, feature = "std"))]
 mod device_tests {

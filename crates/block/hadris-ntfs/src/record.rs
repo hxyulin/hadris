@@ -139,6 +139,22 @@ pub(crate) enum Body<'a> {
     NonResident(NonResident<'a>),
 }
 
+impl<'a> Body<'a> {
+    pub(crate) fn start_vcn(self) -> u64 {
+        match self {
+            Self::Resident(_) => 0,
+            Self::NonResident(nr) => nr.start_vcn,
+        }
+    }
+
+    pub(crate) fn non_resident(self, error: Detail) -> Result<NonResident<'a>, Detail> {
+        match self {
+            Self::NonResident(body) => Ok(body),
+            Self::Resident(_) => Err(error),
+        }
+    }
+}
+
 /// One attribute of an MFT record, borrowed from the record.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Attr<'a> {
@@ -291,42 +307,34 @@ pub(crate) fn find_attr<'a>(
     kind: u32,
     name: &[u8],
 ) -> Result<Option<Attr<'a>>, Detail> {
-    for attr in Attrs::new(record)? {
-        let attr = attr?;
-        if attr.kind == kind && attr.name == name {
-            return Ok(Some(attr));
-        }
-    }
-    Ok(None)
+    Ok(find(record, kind, |attr| attr.name == name)?.map(|(_, attr)| attr))
 }
 
-/// Finds the instance of an attribute that starts at `start_vcn`; a
-/// resident attribute starts at 0.
-pub(crate) fn find_instance<'a>(
+/// Finds the first extent or resident value and its ordinal in the record.
+pub(crate) fn first_instance<'a>(
     record: &'a [u8],
     kind: u32,
     name: &[u8],
-    start_vcn: u64,
-) -> Result<Option<Attr<'a>>, Detail> {
-    for attr in Attrs::new(record)? {
-        let attr = attr?;
-        let start = match attr.body {
-            Body::Resident(_) => 0,
-            Body::NonResident(nr) => nr.start_vcn,
-        };
-        if attr.kind == kind && attr.name == name && start == start_vcn {
-            return Ok(Some(attr));
-        }
-    }
-    Ok(None)
+) -> Result<Option<(usize, Attr<'a>)>, Detail> {
+    find(record, kind, |attr| {
+        attr.name == name && attr.body.start_vcn() == 0
+    })
 }
 
 /// Finds the attribute of `kind` with instance number `id`.
 pub(crate) fn find_id(record: &[u8], kind: u32, id: u16) -> Result<Option<Attr<'_>>, Detail> {
-    for attr in Attrs::new(record)? {
+    Ok(find(record, kind, |attr| attr.id == id)?.map(|(_, attr)| attr))
+}
+
+fn find(
+    record: &[u8],
+    kind: u32,
+    matches: impl Fn(&Attr<'_>) -> bool,
+) -> Result<Option<(usize, Attr<'_>)>, Detail> {
+    for (ordinal, attr) in Attrs::new(record)?.enumerate() {
         let attr = attr?;
-        if attr.kind == kind && attr.id == id {
-            return Ok(Some(attr));
+        if attr.kind == kind && matches(&attr) {
+            return Ok(Some((ordinal, attr)));
         }
     }
     Ok(None)
@@ -387,6 +395,28 @@ pub(crate) fn list_entry(buf: &[u8]) -> Result<ListEntry<'_>, Detail> {
 pub(crate) struct Run {
     pub(crate) lcn: Option<u64>,
     pub(crate) len: u64,
+}
+
+impl Run {
+    pub(crate) fn end(self, start: u64, cluster_size: u64) -> Result<u64, Detail> {
+        self.len
+            .checked_mul(cluster_size)
+            .and_then(|bytes| start.checked_add(bytes))
+            .ok_or(Detail::DataRun)
+    }
+
+    pub(crate) fn allocated(self, total_clusters: u64) -> Result<Option<u64>, Detail> {
+        match self.lcn {
+            Some(lcn)
+                if lcn
+                    .checked_add(self.len)
+                    .is_none_or(|end| end > total_clusters) =>
+            {
+                Err(Detail::OutsideVolume)
+            }
+            lcn => Ok(lcn),
+        }
+    }
 }
 
 /// Decodes mapping pairs. Each run's LCN is relative to the previous one.
@@ -516,6 +546,25 @@ pub(crate) fn file_name(value: &[u8]) -> Result<FileName<'_>, Detail> {
 pub(crate) struct IndexNode {
     pub(crate) first: usize,
     pub(crate) end: usize,
+}
+
+impl IndexNode {
+    pub(crate) fn entries(
+        self,
+        buf: &[u8],
+        offset: usize,
+    ) -> impl Iterator<Item = Result<IndexEntry<'_>, Detail>> {
+        let mut at = Some(if offset == 0 { self.first } else { offset });
+        core::iter::from_fn(move || {
+            let entry = index_entry(buf, self, at?);
+            at = entry
+                .as_ref()
+                .ok()
+                .filter(|entry| entry.entry.is_some())
+                .map(|entry| entry.next);
+            Some(entry)
+        })
+    }
 }
 
 /// Reads the node header at `header` of an `$INDEX_ROOT` value (0x10) or
@@ -924,9 +973,13 @@ mod tests {
         let last = index_entry(&buf, node, 16).unwrap();
         assert!(last.entry.is_none());
         assert_eq!(last.next, 32);
+        assert_eq!(node.entries(&buf, 0).count(), 1);
         buf[16 + 8..16 + 10].copy_from_slice(&64u16.to_le_bytes());
         assert_eq!(index_entry(&buf, node, 16).err(), Some(Detail::Index));
         assert_eq!(index_entry(&buf, node, 8).err(), Some(Detail::Index));
+        let mut entries = node.entries(&buf, 8);
+        assert_eq!(entries.next().unwrap().unwrap_err(), Detail::Index);
+        assert!(entries.next().is_none());
         assert_eq!(
             index_entry(&buf, node, usize::MAX).err(),
             Some(Detail::Index)

@@ -75,60 +75,62 @@ pub enum Detail {
 }
 
 impl Detail {
-    const ALL: [Self; 24] = [
-        Self::BootSector,
-        Self::BootChecksum,
-        Self::BackupBootRegion,
-        Self::UpcaseTable,
-        Self::SetChecksum,
-        Self::NameHash,
-        Self::ValidDataLength,
-        Self::Bitmap,
-        Self::InvalidCluster,
-        Self::BrokenChain,
-        Self::CyclicChain,
-        Self::CrossLink,
-        Self::LostClusters,
-        Self::BadName,
-        Self::Dirty,
-        Self::PercentInUse,
-        Self::FatEntries,
-        Self::RootEntry,
-        Self::EntrySet,
-        Self::DirectorySize,
-        Self::BadCluster,
-        Self::SizeMismatch,
-        Self::TooDeep,
-        Self::LimitExceeded,
+    const DETAILS: [(Self, &'static str); 24] = [
+        (Self::BootSector, "invalid boot sector"),
+        (Self::BootChecksum, "boot region checksum does not match"),
+        (
+            Self::BackupBootRegion,
+            "backup boot region differs from the main one",
+        ),
+        (Self::UpcaseTable, "invalid up-case table"),
+        (Self::SetChecksum, "entry set checksum does not match"),
+        (Self::NameHash, "name hash does not match the name"),
+        (
+            Self::ValidDataLength,
+            "valid data length exceeds the data length",
+        ),
+        (Self::Bitmap, "allocation bitmap is missing or wrong"),
+        (
+            Self::InvalidCluster,
+            "allocation starts at an invalid cluster",
+        ),
+        (
+            Self::BrokenChain,
+            "chain links to a free, reserved or out-of-range cluster",
+        ),
+        (Self::CyclicChain, "chain links back to itself"),
+        (Self::CrossLink, "cluster is in more than one allocation"),
+        (
+            Self::LostClusters,
+            "allocated clusters no allocation reaches",
+        ),
+        (Self::BadName, "invalid name"),
+        (Self::Dirty, "volume is marked dirty"),
+        (Self::PercentInUse, "PercentInUse is wrong"),
+        (
+            Self::FatEntries,
+            "FAT entries 0 and 1 are not the media type and end marks",
+        ),
+        (
+            Self::RootEntry,
+            "misplaced or repeated root directory entry",
+        ),
+        (Self::EntrySet, "incomplete entry set"),
+        (Self::DirectorySize, "invalid directory size"),
+        (Self::BadCluster, "chain runs into a bad cluster"),
+        (
+            Self::SizeMismatch,
+            "allocation length does not match the data length",
+        ),
+        (Self::TooDeep, "directory nested too deep to check"),
+        (
+            Self::LimitExceeded,
+            "tree is too cross-linked to check; the walk stopped",
+        ),
     ];
 
     pub(crate) const fn description(self) -> &'static str {
-        match self {
-            Self::BootSector => "invalid boot sector",
-            Self::BootChecksum => "boot region checksum does not match",
-            Self::BackupBootRegion => "backup boot region differs from the main one",
-            Self::UpcaseTable => "invalid up-case table",
-            Self::SetChecksum => "entry set checksum does not match",
-            Self::NameHash => "name hash does not match the name",
-            Self::ValidDataLength => "valid data length exceeds the data length",
-            Self::Bitmap => "allocation bitmap is missing or wrong",
-            Self::InvalidCluster => "allocation starts at an invalid cluster",
-            Self::BrokenChain => "chain links to a free, reserved or out-of-range cluster",
-            Self::CyclicChain => "chain links back to itself",
-            Self::CrossLink => "cluster is in more than one allocation",
-            Self::LostClusters => "allocated clusters no allocation reaches",
-            Self::BadName => "invalid name",
-            Self::Dirty => "volume is marked dirty",
-            Self::PercentInUse => "PercentInUse is wrong",
-            Self::FatEntries => "FAT entries 0 and 1 are not the media type and end marks",
-            Self::RootEntry => "misplaced or repeated root directory entry",
-            Self::EntrySet => "incomplete entry set",
-            Self::DirectorySize => "invalid directory size",
-            Self::BadCluster => "chain runs into a bad cluster",
-            Self::SizeMismatch => "allocation length does not match the data length",
-            Self::TooDeep => "directory nested too deep to check",
-            Self::LimitExceeded => "tree is too cross-linked to check; the walk stopped",
-        }
+        Self::DETAILS[self as usize - 1].1
     }
 
     /// The detail an exFAT operation recorded on `err`, if any.
@@ -138,8 +140,8 @@ impl Detail {
 
     /// The detail `code` stands for, when it is one of these codes.
     pub fn from_code(code: DetailCode) -> Option<Self> {
-        let code = code.code_in(DOMAIN)?;
-        Self::ALL.into_iter().find(|detail| *detail as u16 == code)
+        let index = usize::from(code.code_in(DOMAIN)?.checked_sub(1)?);
+        Self::DETAILS.get(index).map(|&(detail, _)| detail)
     }
 
     /// The code this detail is recorded with, in the `hadris-fat::exfat`
@@ -177,7 +179,7 @@ mod tests {
 
     #[test]
     fn details_round_trip_through_their_codes() {
-        for (index, detail) in Detail::ALL.into_iter().enumerate() {
+        for (index, (detail, _)) in Detail::DETAILS.into_iter().enumerate() {
             assert_eq!(detail as usize, index + 1);
             let err: Error<()> = Error::new(ErrorKind::Corrupt, "").with_detail(detail.code());
             assert_eq!(Detail::of(&err), Some(detail));
@@ -215,7 +217,7 @@ mod tests {
             (Detail::TooDeep, 23),
             (Detail::LimitExceeded, 24),
         ];
-        assert_eq!(pinned.len(), Detail::ALL.len());
+        assert_eq!(pinned.len(), Detail::DETAILS.len());
         for (detail, number) in pinned {
             let code = DetailCode::new("hadris-fat::exfat", number);
             assert_eq!(detail.code(), code);

@@ -66,52 +66,46 @@ pub enum Detail {
 }
 
 impl Detail {
-    const ALL: [Self; 20] = [
-        Self::BootSector,
-        Self::BackupBootSector,
-        Self::ReservedEntries,
-        Self::FsInfo,
-        Self::FreeCount,
-        Self::FatCopiesDiffer,
-        Self::InvalidCluster,
-        Self::BrokenChain,
-        Self::CyclicChain,
-        Self::SizeMismatch,
-        Self::CrossLink,
-        Self::LostClusters,
-        Self::DotEntries,
-        Self::BadName,
-        Self::LfnChecksum,
-        Self::OrphanLfn,
-        Self::Dirty,
-        Self::BadCluster,
-        Self::DirectorySize,
-        Self::Label,
+    const DETAILS: [(Self, &'static str); 20] = [
+        (Self::BootSector, "invalid boot sector"),
+        (
+            Self::BackupBootSector,
+            "backup boot sector differs from the boot sector",
+        ),
+        (
+            Self::ReservedEntries,
+            "FAT entries 0 and 1 are not the media byte and end marks",
+        ),
+        (Self::FsInfo, "invalid FSInfo sector"),
+        (Self::FreeCount, "FSInfo free count is wrong"),
+        (Self::FatCopiesDiffer, "FAT copies differ"),
+        (Self::InvalidCluster, "chain starts at an invalid cluster"),
+        (
+            Self::BrokenChain,
+            "chain links to a free, reserved or out-of-range cluster",
+        ),
+        (Self::CyclicChain, "chain links back to itself"),
+        (
+            Self::SizeMismatch,
+            "chain length does not match the file size",
+        ),
+        (Self::CrossLink, "cluster is in more than one chain"),
+        (Self::LostClusters, "allocated clusters no chain reaches"),
+        (Self::DotEntries, "missing or wrong dot entry"),
+        (Self::BadName, "invalid short name"),
+        (
+            Self::LfnChecksum,
+            "long name checksum does not match its short entry",
+        ),
+        (Self::OrphanLfn, "long name fragments without a short entry"),
+        (Self::Dirty, "volume was not unmounted cleanly"),
+        (Self::BadCluster, "chain runs into a bad cluster"),
+        (Self::DirectorySize, "directory entry records a size"),
+        (Self::Label, "misplaced volume label entry"),
     ];
 
     pub(crate) const fn description(self) -> &'static str {
-        match self {
-            Self::BootSector => "invalid boot sector",
-            Self::BackupBootSector => "backup boot sector differs from the boot sector",
-            Self::ReservedEntries => "FAT entries 0 and 1 are not the media byte and end marks",
-            Self::FsInfo => "invalid FSInfo sector",
-            Self::FreeCount => "FSInfo free count is wrong",
-            Self::FatCopiesDiffer => "FAT copies differ",
-            Self::InvalidCluster => "chain starts at an invalid cluster",
-            Self::BrokenChain => "chain links to a free, reserved or out-of-range cluster",
-            Self::CyclicChain => "chain links back to itself",
-            Self::SizeMismatch => "chain length does not match the file size",
-            Self::CrossLink => "cluster is in more than one chain",
-            Self::LostClusters => "allocated clusters no chain reaches",
-            Self::DotEntries => "missing or wrong dot entry",
-            Self::BadName => "invalid short name",
-            Self::LfnChecksum => "long name checksum does not match its short entry",
-            Self::OrphanLfn => "long name fragments without a short entry",
-            Self::Dirty => "volume was not unmounted cleanly",
-            Self::BadCluster => "chain runs into a bad cluster",
-            Self::DirectorySize => "directory entry records a size",
-            Self::Label => "misplaced volume label entry",
-        }
+        Self::DETAILS[self as usize - 1].1
     }
 
     /// The detail a FAT operation recorded on `err`, if any.
@@ -121,8 +115,8 @@ impl Detail {
 
     /// The detail `code` stands for, when it is one of these codes.
     pub fn from_code(code: DetailCode) -> Option<Self> {
-        let code = code.code_in(DOMAIN)?;
-        Self::ALL.into_iter().find(|detail| *detail as u16 == code)
+        let index = usize::from(code.code_in(DOMAIN)?.checked_sub(1)?);
+        Self::DETAILS.get(index).map(|&(detail, _)| detail)
     }
 
     /// The code this detail is recorded with, in the `hadris-fat` domain.
@@ -166,7 +160,7 @@ mod tests {
 
     #[test]
     fn details_round_trip_through_their_codes() {
-        for (index, detail) in Detail::ALL.into_iter().enumerate() {
+        for (index, (detail, _)) in Detail::DETAILS.into_iter().enumerate() {
             assert_eq!(detail as usize, index + 1);
             let err: Error<()> = Error::new(ErrorKind::Corrupt, "").with_detail(detail.code());
             assert_eq!(Detail::of(&err), Some(detail));
@@ -206,7 +200,7 @@ mod tests {
             (Detail::DirectorySize, 19),
             (Detail::Label, 20),
         ];
-        assert_eq!(pinned.len(), Detail::ALL.len());
+        assert_eq!(pinned.len(), Detail::DETAILS.len());
         for (detail, number) in pinned {
             let code = DetailCode::new("hadris-fat", number);
             assert_eq!(detail.code(), code);

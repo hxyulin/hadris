@@ -360,18 +360,24 @@ fn bootstrap_and_disk_signature_survive_a_rewrite() {
 
 #[test]
 fn runs_are_whole_blocks_and_end_with_block_zero() {
-    for size in [B512, B4K] {
-        let disk = DiskLayout::gpt(disk_guid())
+    for (size, count) in [(B512, 128), (B4K, 128), (B512, 5), (B4K, 5)] {
+        let mut disk = DiskLayout::gpt(disk_guid())
             .partition(PartitionSpec::new(types::BASIC_DATA, Size::Remaining))
             .build(4096, size)
             .unwrap();
+        let PartitionTable::Gpt(gpt) = disk.table_mut() else {
+            panic!()
+        };
+        gpt.set_entry_count(count).unwrap();
         let runs: Vec<_> = disk.runs().collect();
-        assert_eq!(runs.len(), 5);
+        let array_blocks = (count as u64 * u64::from(hadris_part::raw::GPT_ENTRY_SIZE))
+            .div_ceil(u64::from(size.get()));
+        let blocks: Vec<_> = runs.iter().map(|run| run.lba()).collect();
+        assert_eq!(blocks, [4095 - array_blocks, 4095, 2, 1, 0]);
+        assert_eq!(runs[0].bytes(), runs[2].bytes());
         for run in &runs {
             assert_eq!(run.bytes().len() % size.get() as usize, 0);
         }
-        assert_eq!(runs.last().unwrap().lba(), 0);
-        assert_eq!(runs[1].lba(), 4095);
     }
     let gpt = DiskLayout::gpt(disk_guid()).build(4096, B512).unwrap();
     let PartitionTable::Gpt(gpt) = gpt.table() else {

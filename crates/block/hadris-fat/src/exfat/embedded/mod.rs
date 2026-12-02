@@ -118,47 +118,17 @@ impl Head {
         le64(&self.stream, 8).min(self.len())
     }
 
-    pub(crate) fn contiguous(&self) -> bool {
-        self.stream[1] & raw::NO_FAT_CHAIN != 0
+    pub(crate) fn alloc(&self) -> super::entry::Alloc {
+        super::entry::Alloc::from_entry(&self.stream)
     }
 
     pub(crate) fn as_dir(&self) -> Dir {
-        Dir::new(self.first(), self.len(), self.contiguous())
+        let alloc = self.alloc();
+        Dir::new(alloc.first, self.len(), alloc.contiguous)
     }
 
     fn metadata(&self, zone: Option<i16>) -> Metadata {
-        let primary = &self.primary;
-        let mut attributes = Attributes::NONE;
-        for (bit, flag) in [
-            (raw::ATTR_READ_ONLY, Attributes::READ_ONLY),
-            (raw::ATTR_HIDDEN, Attributes::HIDDEN),
-            (raw::ATTR_SYSTEM, Attributes::SYSTEM),
-            (raw::ATTR_ARCHIVE, Attributes::ARCHIVE),
-        ] {
-            if self.attributes() & bit != 0 {
-                attributes |= flag;
-            }
-        }
-        let dir = self.is_dir();
-        let (file_type, len) = if dir {
-            (FileType::Dir, 0)
-        } else {
-            (FileType::File, self.len())
-        };
-        let read_only = attributes.contains(Attributes::READ_ONLY);
-        let mut meta = Metadata::new(file_type, crate::names::permissions(dir, read_only))
-            .with_len(len)
-            .with_attributes(attributes);
-        if let Some(time) = raw::decode_time(le32(primary, 8), primary[20], primary[22], zone) {
-            meta = meta.with_created(time);
-        }
-        if let Some(time) = raw::decode_time(le32(primary, 12), primary[21], primary[23], zone) {
-            meta = meta.with_modified(time);
-        }
-        if let Some(time) = raw::decode_time(le32(primary, 16), 0, primary[24], zone) {
-            meta = meta.with_accessed(time);
-        }
-        meta
+        super::entry::metadata(&self.primary, self.is_dir(), self.len(), zone)
     }
 }
 
@@ -240,10 +210,6 @@ impl<'a> Entry<'a> {
     }
 }
 
-pub(crate) fn metadata(head: &Head, zone: Option<i16>) -> Metadata {
-    head.metadata(zone)
-}
-
 /// One open file.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FileSlot {
@@ -272,6 +238,7 @@ pub mod sync {
         ($($item:tt)*) => { hadris_macros::strip_async!{ $($item)* } };
     }
 
+    use crate::exfat::sync::read;
     use hadris_fat_raw::exfat::io::sync as exio;
     use hadris_fat_raw::io::sync as rawio;
     use hadris_storage::sync as storage;
@@ -294,6 +261,7 @@ pub mod async_ {
         ($($item:tt)*) => { $($item)* };
     }
 
+    use crate::exfat::async_::read;
     use hadris_fat_raw::exfat::io::async_ as exio;
     use hadris_fat_raw::io::async_ as rawio;
     use hadris_storage::async_ as storage;

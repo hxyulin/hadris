@@ -8,7 +8,9 @@ use crate::date;
 use crate::detail::Detail;
 use crate::dirent::{ATTR_VOLUME_ID, ENTRY_FREE, ENTRY_SIZE};
 use crate::entry::{ChainError, FIRST_DATA_CLUSTER, FatKind};
-use crate::io::{BlockBuf, ChainPos, ClusterGroup, DirStart, DirWalk, Dirty, Fat, Held};
+use crate::io::{
+    BlockBuf, ChainPos, ClusterGroup, ClusterOrder, DirStart, DirWalk, Dirty, Fat, Held,
+};
 use crate::layout::{self, BACKUP_BOOT_SECTOR, BootFields, FS_INFO_SECTOR, Layout, ROOT_CLUSTER};
 use crate::slot::{MAX_DIR_ENTRIES, ShortEntry, Slot};
 
@@ -39,14 +41,6 @@ fn block_base(fat: &Fat, size: u64, cluster: u32) -> u32 {
     let at = base + geo.kind().entry_offset(cluster);
     let start = (at / size * size).saturating_sub(base);
     (start / geo.kind().entry_len() as u64) as u32
-}
-
-fn after(fat: &Fat, cluster: u32) -> u32 {
-    if cluster == fat.geo.max_cluster() {
-        FIRST_DATA_CLUSTER
-    } else {
-        cluster + 1
-    }
 }
 
 io_transform! {
@@ -456,16 +450,13 @@ pub async fn allocate<D: BlockDevice>(
     fat: &mut Fat,
     held: Option<&mut Held>,
 ) -> FsResult<u32, D::Error> {
-    let cluster = find_free(dev, block, fat).await?;
+    let (order, step) = find_free(dev, block, fat, 1).await?;
+    let cluster = order.at(step);
     if let Some(held) = held {
-        if held.head == 0 {
-            held.head = cluster;
-        } else {
-            held.extra = cluster;
-        }
+        held.record_cluster(cluster);
     }
     set(dev, block, fat, cluster, fat.geo.kind().end_of_chain()).await?;
-    fat.next_free = after(fat, cluster);
+    fat.next_free = order.after(cluster);
     fat.info_dirty = true;
     Ok(cluster)
 }
@@ -497,7 +488,8 @@ pub async fn allocate_after<D: BlockDevice>(
     if *held != Held::NONE || next(dev, block, fat, tail).await?.is_some() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let cluster = find_free(dev, block, fat).await?;
+    let (order, step) = find_free(dev, block, fat, 1).await?;
+    let cluster = order.at(step);
     held.head = cluster;
     let end = fat.geo.kind().end_of_chain();
     if same_fat_block(fat, block.size as u64, tail, cluster) {
@@ -508,27 +500,30 @@ pub async fn allocate_after<D: BlockDevice>(
         set(dev, block, fat, cluster, end).await?;
         set(dev, block, fat, tail, cluster).await?;
     }
-    fat.next_free = after(fat, cluster);
+    fat.next_free = order.after(cluster);
     fat.info_dirty = true;
     Ok(cluster)
 }
 
-async fn find_free<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, fat: &mut Fat) -> FsResult<u32, D::Error> {
+async fn find_free<D: BlockDevice>(
+    dev: &mut D, block: &mut BlockBuf, fat: &mut Fat, count: u32,
+) -> FsResult<(ClusterOrder, u32), D::Error> {
     if fat.full() {
         return Err(ErrorKind::NoSpace.into());
     }
-    let max = fat.geo.max_cluster();
-    let kind = fat.geo.kind();
-    let count = max - FIRST_DATA_CLUSTER + 1;
-    let mut cluster = fat.next_free.clamp(FIRST_DATA_CLUSTER, max);
-    for _ in 0..count {
-        if get(dev, block, fat, cluster).await? & kind.mask() == 0 {
-            return Ok(cluster);
+    let order = ClusterOrder::new(fat.next_free, fat.geo.max_cluster());
+    let mask = fat.geo.kind().mask();
+    let mut found = 0;
+    for step in 0..order.len() {
+        if get(dev, block, fat, order.at(step)).await? & mask == 0 {
+            found += 1;
+            if found == count {
+                return Ok((order, step));
+            }
         }
-        cluster = after(fat, cluster);
     }
-    if fat.free != Some(0) {
-        fat.free = Some(0);
+    if fat.free != Some(found) {
+        fat.free = Some(found);
         fat.info_dirty = true;
     }
     fat.counted = true;
@@ -560,7 +555,11 @@ pub async fn allocate_run<D: BlockDevice>(
     held: Option<&mut Held>,
     count: u32,
 ) -> FsResult<u32, D::Error> {
-    allocate_run_inner(dev, block, fat, held, count, None).await
+    match count {
+        0 => Ok(0),
+        1 => allocate(dev, block, fat, held).await,
+        _ => allocate_run_inner(dev, block, fat, held, count, None).await,
+    }
 }
 
 /// Allocates `count` clusters and links an end-of-chain `tail` to them.
@@ -603,64 +602,16 @@ async fn allocate_run_inner<D: BlockDevice>(
     count: u32,
     tail: Option<u32>,
 ) -> FsResult<u32, D::Error> {
+    let (order, last) = find_free(dev, block, fat, count).await?;
     let kind = fat.geo.kind();
-    if count <= 1 {
-        let (mut first, mut last) = (0, 0);
-        for _ in 0..count {
-            let cluster = allocate(dev, block, fat, held.as_deref_mut()).await?;
-            if last != 0 {
-                set(dev, block, fat, last, cluster).await?;
-                if let Some(held) = held.as_deref_mut() {
-                    held.extra = 0;
-                }
-            }
-            if first == 0 {
-                first = cluster;
-            }
-            last = cluster;
-        }
-        if let Some(tail) = tail {
-            set(dev, block, fat, tail, first).await?;
-        }
-        return Ok(first);
-    }
-    if fat.full() {
-        return Err(ErrorKind::NoSpace.into());
-    }
     let size = block.size as u64;
-    let max = fat.geo.max_cluster();
-    let total = max - FIRST_DATA_CLUSTER + 1;
-    let from = fat.next_free.clamp(FIRST_DATA_CLUSTER, max) - FIRST_DATA_CLUSTER;
-    let at = |step: u32| {
-        let relative = from + step;
-        FIRST_DATA_CLUSTER + if relative >= total { relative - total } else { relative }
-    };
-    let mut found = 0;
-    let mut last = None;
-    for step in 0..total {
-        if get(dev, block, fat, at(step)).await? & kind.mask() == 0 {
-            found += 1;
-            if found == count {
-                last = Some(step);
-                break;
-            }
-        }
-    }
-    let Some(last) = last else {
-        if fat.free != Some(found) {
-            fat.free = Some(found);
-            fat.info_dirty = true;
-        }
-        fat.counted = true;
-        return Err(ErrorKind::NoSpace.into());
-    };
     let end = kind.end_of_chain();
     let mut head = end;
     let mut top = last + 1;
     let mut left = count;
     let mut linked = false;
     while top > 0 {
-        let high = at(top - 1);
+        let high = order.at(top - 1);
         if !same_fat_block(fat, size, high, high) {
             if get(dev, block, fat, high).await? & kind.mask() == 0 {
                 if let Some(held) = held.as_deref_mut() {
@@ -680,7 +631,7 @@ async fn allocate_run_inner<D: BlockDevice>(
         }
         let mut group = ClusterGroup::new(high.saturating_sub(ClusterGroup::SPAN - 1));
         while top > 0 {
-            let cluster = at(top - 1);
+            let cluster = order.at(top - 1);
             if cluster > high || !group.spans(cluster) || !same_fat_block(fat, size, cluster, high) {
                 break;
             }
@@ -710,7 +661,7 @@ async fn allocate_run_inner<D: BlockDevice>(
     if let Some(tail) = tail.filter(|_| !linked) {
         set(dev, block, fat, tail, head).await?;
     }
-    fat.next_free = after(fat, at(last));
+    fat.next_free = order.after(order.at(last));
     Ok(head)
 }
 

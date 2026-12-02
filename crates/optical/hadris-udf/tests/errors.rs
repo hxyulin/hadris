@@ -629,6 +629,8 @@ fn malformed_identifier_fields_are_refused() {
         "tag-reserved-byte",
         "implementation-use-alignment",
         "parent-name",
+        "compression-id",
+        "deleted-name",
     ] {
         let mut bad = good.clone();
         match field {
@@ -639,6 +641,11 @@ fn malformed_identifier_fields_are_refused() {
                 bad[at + 36..at + 38].copy_from_slice(&1u16.to_le_bytes())
             }
             "parent-name" => bad[at + 18] |= 8,
+            "compression-id" => bad[at + 38 + iu] = 0,
+            "deleted-name" => {
+                bad[at + 18] |= hadris_udf_raw::FileCharacteristics::DELETED.bits();
+                bad[at + 38 + iu] = 0;
+            }
             _ => (),
         }
         let location = tag.location.get() + u32::from(field == "tag-location");
@@ -660,12 +667,24 @@ fn malformed_identifier_fields_are_refused() {
         let err = fs
             .lookup(root, hadris_fs::Name::new("readme.txt"))
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Corrupt, "{field}");
-        assert_eq!(
-            fs.names("/").unwrap_err().kind(),
-            ErrorKind::Corrupt,
-            "{field}"
-        );
+        let kind = if field == "deleted-name" {
+            assert!(
+                !fs.names("/")
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "readme.txt")
+            );
+            ErrorKind::NotFound
+        } else {
+            assert_eq!(
+                fs.names("/").unwrap_err().kind(),
+                ErrorKind::Corrupt,
+                "{field}"
+            );
+            ErrorKind::Corrupt
+        };
+        assert_eq!(err.kind(), kind, "{field}");
+        assert_eq!(fs.parent(root).unwrap(), root, "{field}");
         #[cfg(feature = "async")]
         common::block_on(async {
             let mut fs =
@@ -678,7 +697,7 @@ fn malformed_identifier_fields_are_refused() {
                     .await
                     .unwrap_err()
                     .kind(),
-                ErrorKind::Corrupt,
+                kind,
                 "{field}"
             );
         });

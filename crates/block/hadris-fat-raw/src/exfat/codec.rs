@@ -217,9 +217,21 @@ pub fn parse_boot(boot: &BootSector) -> Result<Geometry, &'static str> {
 }
 
 /// Adds `bytes` of sector `index` of a boot region to a boot checksum.
-pub fn boot_checksum(mut sum: u32, index: u64, bytes: &[u8]) -> u32 {
+pub fn boot_checksum(sum: u32, index: u64, bytes: &[u8]) -> u32 {
+    if index == 0 {
+        boot_checksum_at(sum, 0, bytes)
+    } else {
+        table_checksum(sum, bytes)
+    }
+}
+
+/// Adds a chunk starting at byte `offset` within a boot region.
+pub(crate) fn boot_checksum_at(mut sum: u32, offset: usize, bytes: &[u8]) -> u32 {
+    if raw::CHECKSUM_SKIPPED.iter().all(|&skip| skip < offset) {
+        return table_checksum(sum, bytes);
+    }
     for (at, &byte) in bytes.iter().enumerate() {
-        if index == 0 && raw::CHECKSUM_SKIPPED.contains(&at) {
+        if raw::CHECKSUM_SKIPPED.contains(&(offset + at)) {
             continue;
         }
         sum = sum.rotate_right(1).wrapping_add(byte as u32);

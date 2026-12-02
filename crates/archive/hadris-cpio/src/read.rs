@@ -404,15 +404,13 @@ impl<R: Read, B: AsRef<[u8]> + AsMut<[u8]>> CpioReader<R, B> {
     }
 
     async fn advance(&mut self) -> Result<bool, Error<R::Error>> {
-        if matches!(self.state, State::Entries) {
-            self.finish_entry().await?;
-        }
-        if !matches!(self.state, State::Entries) {
+        if self.state != State::Entries {
             return Ok(false);
         }
+        self.finish_entry().await?;
         let at_start = self.offset == 0;
         let Some(first) = self.first_byte().await? else {
-            if self.state == State::Entries && self.options.strict_trailer() {
+            if self.options.strict_trailer() {
                 return Err(Detail::Trailer.corrupt());
             }
             self.state = State::Done;

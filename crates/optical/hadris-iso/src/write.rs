@@ -2,10 +2,9 @@ use alloc::vec;
 use core::convert::Infallible;
 
 use hadris_fs::{Content, ErrorKind, PathError, Report, Tree};
-use hadris_storage::BlockIndex;
 
 use super::fs::ContentReader;
-use super::storage::BlockDevice;
+use super::storage::{BlockDevice, write_sectors, zero_sectors};
 use crate::error::{Detail, Error};
 use crate::options::{BootInfo, IsoOptions};
 use crate::plan::{InfoTable, Plan, PreparedIso, Region};
@@ -53,7 +52,7 @@ pub async fn write_prepared<D: BlockDevice>(mut out: D, prepared: PreparedIso<'_
     check_block_size(&out)?;
     let PreparedIso { tree, plan } = prepared;
     check_output(&out, &plan)?;
-    check_contents(tree, &plan)?;
+    check_contents(tree, &plan, None)?;
     emit(&mut out, tree, &plan).await?;
     Ok(plan.report)
 }
@@ -69,27 +68,34 @@ pub(crate) fn check_output<D: BlockDevice>(out: &D, plan: &Plan) -> Result<(), P
 
 /// The content the plan writes at `path`, which must still have `len`
 /// bytes.
-pub(crate) fn planned_content<'t>(tree: &'t Tree, path: &[u8], len: u64) -> Result<&'t Content, PathError> {
+fn planned_content<'t>(tree: &'t Tree, path: &[u8], len: u64) -> Result<&'t Content, PathError> {
     tree.get(path)
         .and_then(|node| node.content())
         .filter(|content| content.len() == len)
         .ok_or_else(|| PathError::from(Detail::Content.corrupt::<Infallible>()).with_path(path))
 }
 
-/// Checks that every file the plan writes is in the tree and that this mode
-/// can read it. Stored files are read from the output itself.
-pub(crate) fn check_contents(tree: &Tree, plan: &Plan) -> Result<(), PathError> {
+/// Checks that this mode can read the planned content. Exports also validate
+/// stored extents against the size of their source device.
+pub(crate) fn check_contents(tree: &Tree, plan: &Plan, source_len: Option<u64>) -> Result<(), PathError> {
     for region in &plan.regions {
-        match region {
-            Region::File { path, len, .. } => {
-                let content = planned_content(tree, path, *len)?;
-                if content.stored_extents().is_none() {
-                    ContentReader::check(content).map_err(|err| err.with_path(path))?;
+        let (content, path) = match region {
+            Region::File { path, len, .. } => (planned_content(tree, path, *len)?, Some(path)),
+            Region::Content { content, .. } => (content, None),
+            Region::Bytes { .. } => continue,
+        };
+        let checked = match (content.stored_extents(), source_len) {
+            (Some(extents), Some(len)) => {
+                if extents.iter().any(|extent| extent.offset().checked_add(extent.len()).is_none_or(|end| end > len)) {
+                    Err(Detail::OutsideImage.corrupt::<Infallible>().into())
+                } else {
+                    Ok(())
                 }
             }
-            Region::Content { content, .. } => ContentReader::check(content)?,
-            Region::Bytes { .. } => {}
-        }
+            (Some(_), None) if path.is_some() => Ok(()),
+            _ => ContentReader::check(content),
+        };
+        checked.map_err(|err| match path { Some(path) => err.with_path(path), None => err })?;
     }
     Ok(())
 }
@@ -99,12 +105,6 @@ pub(crate) fn check_block_size<D: BlockDevice>(out: &D) -> Result<(), Error<D::E
     if block > SECTOR_SIZE || SECTOR_SIZE % block != 0 {
         return Err(Detail::OutputBlockSize.error(ErrorKind::Unsupported));
     }
-    Ok(())
-}
-
-async fn write_sectors<D: BlockDevice>(out: &mut D, sector: u64, data: &[u8]) -> Result<(), Error<D::Error>> {
-    let per_sector = (SECTOR_SIZE / out.block_size().get() as usize) as u64;
-    out.write_blocks(BlockIndex::new(sector * per_sector), data).await?;
     Ok(())
 }
 
@@ -131,7 +131,7 @@ pub(crate) async fn emit_from<D: BlockDevice, S: BlockDevice>(
             return Err(Detail::Session.corrupt::<Infallible>().into());
         }
         if plan.fill_gaps {
-            zero(out, next - start, region.block() - start, &mut buf).await?;
+            zero_sectors::<SECTOR_SIZE, _>(out, next - start, region.block() - start, &mut buf).await?;
         }
         match region {
             Region::Bytes { block, data } => {
@@ -143,7 +143,7 @@ pub(crate) async fn emit_from<D: BlockDevice, S: BlockDevice>(
                     padded.resize(data.len().div_ceil(SECTOR_SIZE) * SECTOR_SIZE, 0);
                     &padded[..]
                 };
-                write_sectors(out, *block - start, data).await?;
+                write_sectors::<SECTOR_SIZE, _>(out, *block - start, data).await?;
             }
             Region::File { block, path, len, info } => {
                 let content = planned_content(tree, path, *len)?;
@@ -156,20 +156,9 @@ pub(crate) async fn emit_from<D: BlockDevice, S: BlockDevice>(
         next = region.block() + region.blocks();
     }
     if plan.fill_gaps {
-        zero(out, next - start, plan.total_blocks - start, &mut buf).await?;
+        zero_sectors::<SECTOR_SIZE, _>(out, next - start, plan.total_blocks - start, &mut buf).await?;
     }
     out.flush().await?;
-    Ok(())
-}
-
-async fn zero<D: BlockDevice>(out: &mut D, from: u64, to: u64, buf: &mut [u8]) -> Result<(), Error<D::Error>> {
-    buf.fill(0);
-    let mut sector = from;
-    while sector < to {
-        let count = (to - sector).min((buf.len() / SECTOR_SIZE) as u64);
-        write_sectors(out, sector, &buf[..count as usize * SECTOR_SIZE]).await?;
-        sector += count;
-    }
     Ok(())
 }
 
@@ -189,13 +178,6 @@ impl<'a, S: BlockDevice> SourceReader<'a, S> {
             });
         }
         Ok(Self::Content(ContentReader::open(content).await?))
-    }
-
-    fn len(&self) -> u64 {
-        match self {
-            Self::Content(reader) => reader.len(),
-            Self::Stored { content, .. } | Self::Output(content) => content.len(),
-        }
     }
 
     async fn read_exact_at<D: BlockDevice>(&mut self, out: &mut D, offset: u64, buf: &mut [u8]) -> Result<(), PathError> {
@@ -275,10 +257,7 @@ async fn file<D: BlockDevice, S: BlockDevice>(
     source: Option<&mut S>,
 ) -> Result<(), PathError> {
     let mut reader = SourceReader::open(content, source).await?;
-    let len = reader.len();
-    if len != content.len() {
-        return Err(Detail::Content.corrupt::<Infallible>().into());
-    }
+    let len = content.len();
     let table = match info {
         Some(info) => {
             let grub2 = (info.kind == BootInfo::Grub2).then(|| (u64::from(info.block) * 4 + 5).to_le_bytes());
@@ -296,9 +275,7 @@ async fn file<D: BlockDevice, S: BlockDevice>(
         }
         None => None,
     };
-    let mut offset = 0u64;
-    let mut sector = block;
-    while offset < len {
+    for offset in (0..len).step_by(buf.len()) {
         let take = (len - offset).min(buf.len() as u64) as usize;
         reader.read_exact_at(out, offset, &mut buf[..take]).await?;
         if let Some((bytes, grub2)) = &table {
@@ -309,9 +286,7 @@ async fn file<D: BlockDevice, S: BlockDevice>(
         }
         let padded = take.div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
         buf[take..padded].fill(0);
-        write_sectors(out, sector, &buf[..padded]).await?;
-        sector += (padded / SECTOR_SIZE) as u64;
-        offset += take as u64;
+        write_sectors::<SECTOR_SIZE, _>(out, block + offset / SECTOR_SIZE as u64, &buf[..padded]).await?;
     }
     Ok(())
 }
@@ -352,7 +327,7 @@ mod tests {
             })
             .collect();
         assert_eq!(paths, [&b"/d\xe9/\xff"[..]]);
-        check_contents(&tree, &plan).unwrap();
+        check_contents(&tree, &plan, None).unwrap();
     }
 
     #[test]
@@ -366,14 +341,14 @@ mod tests {
                 *path = b"/gone".to_vec();
             }
         }
-        let err = check_contents(&tree, &plan).unwrap_err();
+        let err = check_contents(&tree, &plan, None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Corrupt);
         assert_eq!(err.path(), Some(&b"/gone"[..]));
 
         let plan = planned(&tree);
         tree.replace("a.txt", Node::file(Content::bytes("abcd")))
             .unwrap();
-        let err = check_contents(&tree, &plan).unwrap_err();
+        let err = check_contents(&tree, &plan, None).unwrap_err();
         assert_eq!(err.path(), Some(&b"/a.txt"[..]));
     }
 }

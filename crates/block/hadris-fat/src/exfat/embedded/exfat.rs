@@ -9,11 +9,11 @@ use hadris_fs::{
 };
 
 use super::storage::BlockDevice;
-use super::{exio, rawio};
+use super::{exio, rawio, read};
 use crate::embedded::{BLOCK, MountToken};
-use crate::exfat::embedded::{
-    Dir, Entry, File, FileSlot, Head, Node, Options, le16, le32, le64, metadata,
-};
+use crate::exfat::embedded::{Dir, Entry, File, FileSlot, Head, Node, Options, le16, le32, le64};
+
+use crate::exfat::entry;
 
 /// An empty block buffer of the embedded block size.
 const EMPTY_BLOCK: BlockBuf<[u8; BLOCK]> = match BlockBuf::new(BLOCK) {
@@ -266,33 +266,15 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
         let Some(head) = state.head else {
             return Err(ErrorKind::InvalidHandle.into());
         };
-        let (pos, len, valid) = (state.pos, head.len(), head.valid());
-        if pos >= len || buf.is_empty() {
-            return Ok(0);
-        }
-        let count = (len - pos).min(buf.len() as u64) as usize;
-        let cluster_size = self.geo.cluster_size();
-        let mut at = state.at;
-        let mut done = 0;
-        while done < count {
-            let offset = pos + done as u64;
-            if offset >= valid {
-                buf[done..count].fill(0);
-                break;
-            }
-            let want = u32::try_from(offset >> self.geo.cluster_shift()).map_err(|_| ErrorKind::Corrupt)?;
-            at = self.locate(&head, at, want).await?;
-            let within = offset & (cluster_size - 1);
-            let max = ((count - done) as u64).min(valid - offset) as usize;
-            let n = (cluster_size - within).min(max as u64) as usize;
-            let disk = self.geo.cluster_offset(at.cluster()).ok_or(ErrorKind::Corrupt)? + within;
-            let n = self.read_run(&head, &mut at, within, n, max).await?;
-            rawio::read_bytes(&mut self.dev, &mut self.block, disk, &mut buf[done..done + n]).await?;
-            done += n;
-        }
+        let reader = read::FileRead { alloc: head.alloc(), len: head.len(), valid: head.valid(), hint: state.at };
+        let (count, at) = reader.read(
+            &mut self.dev, &mut self.block, &self.geo, read::ReadOffset::Checked(state.pos), buf,
+        ).await?;
         let slot = &mut self.files[index];
-        slot.pos = pos + count as u64;
-        slot.at = at;
+        slot.pos += count as u64;
+        if let Some(at) = at {
+            slot.at = at;
+        }
         Ok(count)
     }
 
@@ -331,7 +313,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
     pub async fn metadata(&mut self, dir: Dir, name: &str) -> FsResult<Metadata, D::Error> {
         let mut found = Named::new();
         self.lookup(dir, name, &mut found).await?;
-        Ok(metadata(&found.head, self.options.utc_offset()))
+        Ok(found.head.metadata(self.options.utc_offset()))
     }
 
     /// The volume label from the root directory, or `None` when it has
@@ -403,49 +385,6 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
     }
 
 
-    /// The position of cluster `want` of a file, walked from `from` when it
-    /// is not past `want`.
-    async fn locate(&mut self, head: &Head, from: ChainPos, want: u32) -> FsResult<ChainPos, D::Error> {
-        let first = head.first();
-        if !self.geo.is_cluster(first) {
-            return Err(ErrorKind::Corrupt.into());
-        }
-        if head.contiguous() {
-            let cluster = first.checked_add(want).filter(|&cluster| self.geo.is_cluster(cluster));
-            return Ok(ChainPos::new(want, cluster.ok_or(ErrorKind::Corrupt)?));
-        }
-        let mut at = if from.is_known() && from.index() <= want { from } else { ChainPos::start(first) };
-        while at.index() < want {
-            let next = exio::next(&mut self.dev, &mut self.block, &self.geo, at.cluster())
-                .await?
-                .ok_or(ErrorKind::Corrupt)?;
-            if !at.advance(next) {
-                return Err(ErrorKind::Corrupt.into());
-            }
-        }
-        Ok(at)
-    }
-
-    async fn read_run(&mut self, head: &Head, at: &mut ChainPos, within: u64, mut len: usize, max: usize) -> FsResult<usize, D::Error> {
-        if head.contiguous() {
-            let extra = (within + max as u64 - 1) >> self.geo.cluster_shift();
-            let extra = u32::try_from(extra).map_err(|_| ErrorKind::Corrupt)?;
-            let cluster = at.cluster().checked_add(extra).filter(|&cluster| self.geo.is_cluster(cluster)).ok_or(ErrorKind::Corrupt)?;
-            let index = at.index().checked_add(extra).ok_or(ErrorKind::Corrupt)?;
-            *at = ChainPos::new(index, cluster);
-            return Ok(max);
-        }
-        while len < max {
-            let next = exio::next(&mut self.dev, &mut self.block, &self.geo, at.cluster()).await?;
-            let Some(next) = next.filter(|&next| next == at.cluster() + 1) else { break; };
-            if !at.advance(next) {
-                return Err(ErrorKind::Corrupt.into());
-            }
-            len = len.saturating_add(self.geo.cluster_size() as usize).min(max);
-        }
-        Ok(len)
-    }
-
     /// Finds `name` in `dir` into `found`.
     async fn lookup(&mut self, dir: Dir, name: &str, found: &mut Named) -> FsResult<(), D::Error> {
         check_name(name)?;
@@ -463,38 +402,20 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
     /// The first entry of type `kind` in the root directory; for an
     /// Allocation Bitmap, that of the active FAT.
     async fn system_entry(&mut self, kind: u8) -> FsResult<Option<RawEntry>, D::Error> {
-        let mut walk = DirWalk::new(Dir::ROOT.extent(self.geo.root()));
-        let mut slot = 0;
-        while let Some(offset) = exio::slot_offset(&mut self.dev, &mut self.block, &self.geo, &mut walk, slot).await? {
-            let mut entry = [0u8; raw::ENTRY_SIZE];
-            rawio::read_bytes(&mut self.dev, &mut self.block, offset, &mut entry).await?;
-            match entry[0] {
-                raw::ENTRY_END => break,
-                found if found == kind && (kind != raw::ENTRY_BITMAP || entry[1] & 1 == self.geo.active()) => {
-                    return Ok(Some(entry));
-                }
-                _ => {}
-            }
-            slot += 1;
-        }
-        Ok(None)
+        Ok(read::root_entry(&mut self.dev, &mut self.block, &self.geo, kind).await?.map(|(_, entry)| entry))
     }
 
     /// Scans from `slot` to the next valid File entry set, reads it into
     /// `out`, and leaves `slot` after it.
     async fn next_set(&mut self, walk: &mut DirWalk, slot: &mut u32, out: &mut Named) -> FsResult<bool, D::Error> {
-        while let Some(offset) = exio::slot_offset(&mut self.dev, &mut self.block, &self.geo, walk, *slot).await? {
-            let at = *slot;
-            let mut entry = [0u8; raw::ENTRY_SIZE];
-            rawio::read_bytes(&mut self.dev, &mut self.block, offset, &mut entry).await?;
-            if entry[0] == raw::ENTRY_END {
-                return Ok(false);
-            }
-            if entry[0] == raw::ENTRY_FILE && self.read_set(walk, at, entry, out).await? {
-                *slot = at + 1 + entry[1] as u32;
+        while let Some((_, entry)) = read::next_entry(
+            &mut self.dev, &mut self.block, &self.geo, walk, slot, raw::ENTRY_FILE,
+        ).await? {
+            if self.read_set(walk, *slot, entry, out).await? {
+                *slot += 1 + u32::from(entry[1]);
                 return Ok(true);
             }
-            *slot = at + 1;
+            *slot += 1;
         }
         Ok(false)
     }
@@ -504,41 +425,32 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
     /// Stream Extension, the File Name entries its name length needs,
     /// secondary entries in use, and a matching checksum.
     async fn read_set(&mut self, walk: &mut DirWalk, slot: u32, primary: RawEntry, out: &mut Named) -> FsResult<bool, D::Error> {
-        let count = 1 + primary[1] as usize;
-        if !(3..=raw::MAX_SET).contains(&count) {
+        let Some(count) = entry::set_count(&primary) else {
             return Ok(false);
-        }
+        };
         let mut sum = raw::set_checksum_step(0, 0, &primary);
-        let mut names = 0;
+        let mut name_end = 0;
         for index in 1..count {
             let Some(at) = exio::slot_offset(&mut self.dev, &mut self.block, &self.geo, walk, slot + index as u32).await? else {
                 return Ok(false);
             };
-            let mut entry = [0u8; raw::ENTRY_SIZE];
-            rawio::read_bytes(&mut self.dev, &mut self.block, at, &mut entry).await?;
-            sum = raw::set_checksum_step(sum, index, &entry);
+            let mut part = [0u8; raw::ENTRY_SIZE];
+            rawio::read_bytes(&mut self.dev, &mut self.block, at, &mut part).await?;
+            sum = raw::set_checksum_step(sum, index, &part);
             if index == 1 {
-                if entry[0] != raw::ENTRY_STREAM || entry[3] == 0 {
+                let Some(end) = entry::name_end(&part, count) else {
                     return Ok(false);
-                }
-                names = (entry[3] as usize).div_ceil(raw::NAME_UNITS_PER_ENTRY);
-                if 2 + names > count {
-                    return Ok(false);
-                }
-                out.head.stream = entry;
-                out.len = entry[3] as usize;
-            } else if index < 2 + names {
-                if entry[0] != raw::ENTRY_NAME {
-                    return Ok(false);
-                }
-                let base = (index - 2) * raw::NAME_UNITS_PER_ENTRY;
-                for unit in 0..raw::NAME_UNITS_PER_ENTRY {
-                    if base + unit < out.len {
-                        out.name[base + unit] = le16(&entry, 2 + unit * 2);
-                    }
-                }
-            } else if entry[0] & raw::CATEGORY_SECONDARY == 0 || entry[0] & raw::IN_USE == 0 {
+                };
+                name_end = end;
+                out.head.stream = part;
+                out.len = part[3] as usize;
+            } else if !entry::valid_secondary(&part, index, name_end) {
                 return Ok(false);
+            } else if index < name_end {
+                let base = (index - 2) * raw::NAME_UNITS_PER_ENTRY;
+                for (unit, target) in out.name[base..out.len].iter_mut().take(raw::NAME_UNITS_PER_ENTRY).enumerate() {
+                    *target = le16(&part, 2 + unit * 2);
+                }
             }
         }
         out.head.primary = primary;

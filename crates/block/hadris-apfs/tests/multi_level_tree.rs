@@ -371,6 +371,53 @@ fn object_map_lookup_preserves_full_identifiers_and_deletions() {
 }
 
 #[test]
+fn object_map_lookup_prunes_leaves_and_validates_selected_children_in_read_order() {
+    let mut image = object_map_versions_image(
+        &[
+            (VOLUME_OID, 1, 3, 0),
+            (VOLUME_OID, 2, 6, 0),
+            (VOLUME_OID, 3, 7, 0),
+            (VOLUME_OID, 4, 9, 0),
+            (VOLUME_OID + 1, 1, 3, 0),
+            (VOLUME_OID + 2, 1, 6, 0),
+        ],
+        4,
+    );
+    image[22 * BLOCK] ^= 1;
+    {
+        let mut container = open(&image);
+        let superblock = container.superblock().clone();
+        let map = container.object_map(&superblock).unwrap();
+        assert_eq!(
+            container
+                .object_map_lookup(map, VOLUME_OID, 4)
+                .unwrap()
+                .unwrap()
+                .address,
+            9
+        );
+        let err = container
+            .object_map_lookup(map, VOLUME_OID + 1, 4)
+            .unwrap_err();
+        assert_eq!(
+            hadris_apfs::Detail::of(&err),
+            Some(hadris_apfs::Detail::Checksum)
+        );
+    }
+
+    image[20 * BLOCK] ^= 1;
+    let right = &mut image[21 * BLOCK..22 * BLOCK];
+    right[34..36].copy_from_slice(&1_u16.to_le_bytes());
+    let checksum = hadris_apfs::types::checksum::fletcher64(right).unwrap();
+    right[..8].copy_from_slice(&checksum.to_le_bytes());
+    let mut container = open(&image);
+    let superblock = container.superblock().clone();
+    let map = container.object_map(&superblock).unwrap();
+    let err = container.object_map_lookup(map, VOLUME_OID, 4).unwrap_err();
+    assert_eq!(err.message(), "B-tree child level");
+}
+
+#[test]
 fn volume_enumeration_resolves_one_live_version_per_checkpoint() {
     for deleted in [false, true] {
         let image = object_map_versions_image(

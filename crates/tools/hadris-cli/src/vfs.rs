@@ -1,5 +1,6 @@
 //! Commands and helpers over any [`FileSystem`] driver.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,69 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use hadris_fs::host;
 use hadris_fs::sync::{FileSystem, Volume, read_tree};
-use hadris_fs::{Attributes, DirCursor, DirEntry, Metadata, NodeId, OpenMode, Resolve};
+use hadris_fs::{Attributes, DirCursor, DirEntry, Metadata, Name, NodeId, OpenMode, Resolve};
+
+use crate::common::{Ancestors, print_warnings, type_char};
+
+#[derive(Clone, Copy)]
+pub enum TreeStyle {
+    Fat,
+    Iso,
+    Udf,
+}
+
+pub fn print_tree(
+    fs: &mut impl FileSystem,
+    path: &str,
+    max_depth: Option<usize>,
+    style: TreeStyle,
+) -> Result<()> {
+    println!("{path}");
+    if max_depth == Some(0) && !matches!(style, TreeStyle::Fat) {
+        return Ok(());
+    }
+    let top = match style {
+        TreeStyle::Fat => resolve(fs, path)?,
+        TreeStyle::Iso => fs
+            .resolve(path.as_bytes(), Resolve::Lexical)
+            .with_context(|| format!("Directory not found: {path}"))?,
+        TreeStyle::Udf => fs.resolve(path.as_bytes(), Resolve::Lexical)?,
+    };
+    let path = if matches!(style, TreeStyle::Udf) {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    let optical = !matches!(style, TreeStyle::Fat);
+    let listed = with_node(fs, top, |fs, node| optical.then(|| lossy_entries(fs, node)));
+    if max_depth == Some(0) {
+        return Ok(());
+    }
+    let listed = match listed {
+        Some(entries) => entries?,
+        None => list_dir(fs, path)?,
+    };
+    walk(
+        fs,
+        top,
+        &mut path.to_owned(),
+        Some(listed),
+        &mut WalkState::new(top, Some(style), max_depth.unwrap_or(usize::MAX)),
+        &mut |fs, node, path| match style {
+            TreeStyle::Fat => list_dir(fs, path),
+            TreeStyle::Iso => lossy_entries(fs, node).with_context(|| path.to_string()),
+            TreeStyle::Udf => lossy_entries(fs, node),
+        },
+        &mut |_, _, event| match event {
+            WalkEvent::Entry { .. } => Ok(()),
+            WalkEvent::ListError(error) | WalkEvent::AncestorError(error) => Err(error),
+        },
+    )
+}
+
+pub fn lossy_entries(fs: &mut impl FileSystem, node: NodeId) -> Result<Vec<ListedEntry>> {
+    read_entries(fs, node, NamePolicy::Lossy)
+}
 
 /// Resolves `path` and pins the node.
 pub fn resolve<F: FileSystem>(fs: &mut F, path: &str) -> Result<NodeId> {
@@ -15,40 +78,212 @@ pub fn resolve<F: FileSystem>(fs: &mut F, path: &str) -> Result<NodeId> {
         .with_context(|| format!("Failed to open: {path}"))
 }
 
-/// The entries of the directory `dir`, in directory order.
-pub fn entries<F: FileSystem>(fs: &mut F, dir: NodeId) -> Result<Vec<DirEntry>> {
+/// Runs an operation on a pinned node and releases that pin on return.
+pub fn with_node<F: FileSystem, T>(
+    fs: &mut F,
+    node: NodeId,
+    op: impl FnOnce(&mut F, NodeId) -> T,
+) -> T {
+    let result = op(fs, node);
+    fs.forget(node, 1);
+    result
+}
+
+fn read_entries(
+    fs: &mut impl FileSystem,
+    dir: NodeId,
+    names: NamePolicy,
+) -> Result<Vec<ListedEntry>> {
     let mut items = Vec::new();
     let mut cursor = DirCursor::START;
-    while let Some(entry) = fs.readdir(dir, cursor)? {
+    while let Some(entry) = {
+        let next = fs.readdir(dir, cursor);
+        match names {
+            NamePolicy::StrictUtf8 => next.context("Failed to read directory entry")?,
+            NamePolicy::Lossy => next?,
+        }
+    } {
         cursor = entry.next_cursor();
-        items.push(entry);
+        let name = entry.name().as_bytes();
+        if matches!(names, NamePolicy::StrictUtf8) && std::str::from_utf8(name).is_err() {
+            bail!("Directory entry name is not valid UTF-8");
+        }
+        items.push(ListedEntry {
+            name: name.to_vec(),
+            meta: *entry.metadata(),
+            node: entry.node(),
+        });
     }
     Ok(items)
 }
 
+pub struct ListedEntry {
+    name: Vec<u8>,
+    pub meta: Metadata,
+    pub node: NodeId,
+}
+
+impl ListedEntry {
+    pub fn name(&self) -> &Name {
+        Name::new(&self.name)
+    }
+
+    fn display_name(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.name)
+    }
+}
+
 /// The entries of the directory at `path` with their metadata, in directory
 /// order. Fails on names that are not UTF-8.
-pub fn list_dir<F: FileSystem>(fs: &mut F, path: &str) -> Result<Vec<(String, Metadata, NodeId)>> {
+pub fn list_dir<F: FileSystem>(fs: &mut F, path: &str) -> Result<Vec<ListedEntry>> {
     let dir = resolve(fs, path)?;
-    let mut entries = Vec::new();
-    let mut cursor = DirCursor::START;
-    let listed = loop {
-        match fs.readdir(dir, cursor) {
-            Ok(Some(entry)) => {
-                cursor = entry.next_cursor();
-                match std::str::from_utf8(entry.name().as_bytes()) {
-                    Ok(name) => entries.push((name.to_string(), *entry.metadata(), entry.node())),
-                    Err(_) => {
-                        break Err(anyhow::anyhow!("Directory entry name is not valid UTF-8"));
-                    }
-                }
-            }
-            Ok(None) => break Ok(entries),
-            Err(err) => break Err(err).context("Failed to read directory entry"),
+    with_node(fs, dir, |fs, node| {
+        read_entries(fs, node, NamePolicy::StrictUtf8)
+    })
+}
+
+pub enum WalkEvent {
+    Entry { parent: NodeId, entry: ListedEntry },
+    ListError(anyhow::Error),
+    AncestorError(anyhow::Error),
+}
+
+struct WalkState {
+    ancestors: Ancestors,
+    branches: Vec<bool>,
+    style: Option<TreeStyle>,
+    max_depth: usize,
+}
+
+impl WalkState {
+    fn new(root: NodeId, style: Option<TreeStyle>, max_depth: usize) -> Self {
+        Self {
+            ancestors: Ancestors::new(root),
+            branches: Vec::new(),
+            style,
+            max_depth,
         }
+    }
+
+    fn line(&self, last: bool, text: impl std::fmt::Display) {
+        let indent: String = self
+            .branches
+            .iter()
+            .map(|&last| if last { "    " } else { "│   " })
+            .collect();
+        let branch = if last { "└── " } else { "├── " };
+        println!("{indent}{branch}{text}");
+    }
+}
+
+fn walk<F: FileSystem>(
+    fs: &mut F,
+    dir: NodeId,
+    path: &mut String,
+    listed: Option<Vec<ListedEntry>>,
+    state: &mut WalkState,
+    list: &mut impl FnMut(&mut F, NodeId, &str) -> Result<Vec<ListedEntry>>,
+    visit: &mut impl FnMut(&mut F, &str, WalkEvent) -> Result<()>,
+) -> Result<()> {
+    let entries = match listed.map_or_else(|| list(fs, dir, path), Ok) {
+        Ok(entries) => entries,
+        Err(error) if matches!(state.style, Some(TreeStyle::Udf)) => {
+            let last = *state
+                .branches
+                .last()
+                .expect("the root listing was preloaded");
+            state.line(last, format_args!("<error: {error}>"));
+            return Ok(());
+        }
+        Err(error) => return visit(fs, path, WalkEvent::ListError(error)),
     };
-    fs.forget(dir, 1);
-    listed
+    let len = entries.len();
+    let parent_len = path.len();
+    let descend = state.branches.len() + 1 < state.max_depth;
+    for (index, entry) in entries.into_iter().enumerate() {
+        let name = entry.display_name();
+        let (is_dir, node) = (entry.meta.file_type().is_dir(), entry.node);
+        let last = index + 1 == len;
+        if state.style.is_some() {
+            let suffix = if is_dir { "/" } else { "" };
+            state.line(last, format_args!("{name}{suffix}"));
+        }
+        if !path.ends_with('/') {
+            path.push('/');
+        }
+        path.push_str(&name);
+        visit(fs, path, WalkEvent::Entry { parent: dir, entry })?;
+        if is_dir && (descend || matches!(state.style, Some(TreeStyle::Fat))) {
+            match state.ancestors.enter(node, path) {
+                Ok(()) => {
+                    let walked = if descend {
+                        state.branches.push(last);
+                        let result = walk(fs, node, path, None, state, list, visit);
+                        state.branches.pop();
+                        result
+                    } else {
+                        Ok(())
+                    };
+                    state.ancestors.leave();
+                    walked?;
+                }
+                Err(error) => visit(fs, path, WalkEvent::AncestorError(error))?,
+            }
+        }
+        path.truncate(parent_len);
+    }
+    Ok(())
+}
+
+/// Walks a complete listing before moving to the next directory, in depth-first order.
+pub fn walk_listed<F: FileSystem>(
+    fs: &mut F,
+    root: NodeId,
+    mut list: impl FnMut(&mut F, NodeId, &str) -> Result<Vec<ListedEntry>>,
+    mut visit: impl FnMut(&mut F, &str, WalkEvent) -> Result<()>,
+) -> Result<()> {
+    walk(
+        fs,
+        root,
+        &mut String::from("/"),
+        None,
+        &mut WalkState::new(root, None, usize::MAX),
+        &mut list,
+        &mut visit,
+    )
+}
+
+pub fn print_optical_listing(
+    entries: Vec<ListedEntry>,
+    long: bool,
+    all: bool,
+    mut block: Option<&mut dyn FnMut(NodeId) -> Result<u64>>,
+) -> Result<()> {
+    if all {
+        for name in [".", ".."] {
+            match (long, block.is_some()) {
+                (true, true) => println!("d  {:>10}  {:>8}  {name}", "", ""),
+                (true, false) => println!("d  {:>10}  {name}", ""),
+                (false, _) => println!("{name}/"),
+            }
+        }
+    }
+    for entry in entries {
+        let name = entry.display_name();
+        let file_type = entry.meta.file_type();
+        if long {
+            let (kind, size) = (type_char(file_type), entry.meta.len());
+            match &mut block {
+                Some(block) => println!("{kind}  {size:>10}  {:>8}  {name}", block(entry.node)?),
+                None => println!("{kind}  {size:>10}  {name}"),
+            }
+        } else if file_type.is_dir() {
+            println!("{name}/");
+        } else {
+            println!("{name}");
+        }
+    }
+    Ok(())
 }
 
 fn attribute_flags(attrs: Attributes) -> String {
@@ -66,7 +301,8 @@ fn attribute_flags(attrs: Attributes) -> String {
 /// Lists the directory at `path`; `long` adds the type, DOS attributes and
 /// size.
 pub fn ls<F: FileSystem>(fs: &mut F, path: &str, long: bool) -> Result<()> {
-    for (name, meta, _) in list_dir(fs, path)? {
+    for entry in list_dir(fs, path)? {
+        let (name, meta) = (entry.display_name(), entry.meta);
         let is_dir = meta.file_type().is_dir();
         if long {
             println!(
@@ -92,32 +328,47 @@ pub fn ls<F: FileSystem>(fs: &mut F, path: &str, long: bool) -> Result<()> {
 /// Copies the file at `path` to stdout.
 pub fn cat<F: FileSystem>(fs: &mut F, path: &str) -> Result<()> {
     let node = resolve(fs, path)?;
-    let copied = copy_to_stdout(fs, node);
-    fs.forget(node, 1);
-    copied.with_context(|| format!("Failed to read file: {path}"))
+    with_node(fs, node, copy_to_stdout).with_context(|| format!("Failed to read file: {path}"))
 }
 
 fn copy_to_stdout<F: FileSystem>(fs: &mut F, node: NodeId) -> Result<()> {
     fs.open(node, OpenMode::Read)?;
     let mut stdout = std::io::stdout().lock();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut offset = 0u64;
-    let copied = loop {
-        match fs.read(node, offset, &mut buf) {
-            Ok(0) => break stdout.flush().context("Failed to write file to stdout"),
-            Ok(n) => {
-                if let Err(err) = stdout.write_all(&buf[..n]) {
-                    break Err(err).context("Failed to write file to stdout");
-                }
-                offset += n as u64;
-            }
-            Err(err) => break Err(err.into()),
+    read_open_file(fs, node, &mut vec![0; 64 * 1024], |chunk| {
+        match chunk {
+            Some(bytes) => stdout.write_all(bytes),
+            None => stdout.flush(),
         }
-    };
-    let closed = fs.close(node);
-    copied?;
-    closed?;
+        .context("Failed to write file to stdout")
+    })?;
     Ok(())
+}
+
+/// Streams an open file and closes it even if reading or consuming fails.
+/// The consumer receives `None` at EOF, before the file is closed.
+pub fn read_open_file(
+    fs: &mut impl FileSystem,
+    node: NodeId,
+    buffer: &mut [u8],
+    mut consume: impl FnMut(Option<&[u8]>) -> Result<()>,
+) -> Result<u64> {
+    let copied: Result<u64> = (|| {
+        let mut offset = 0;
+        loop {
+            let count = fs.read(node, offset, buffer)?;
+            if count == 0 {
+                consume(None)?;
+                return Ok(offset);
+            }
+            consume(Some(&buffer[..count]))?;
+            offset += count as u64;
+        }
+    })();
+    drop(consume);
+    let closed = fs.close(node);
+    let len = copied?;
+    closed?;
+    Ok(len)
 }
 
 /// Extracts `path` (the root when `None`) below `output`. The root is merged
@@ -171,13 +422,11 @@ impl Extraction {
         names: NamePolicy,
     ) -> Result<Self> {
         let node = fs.resolve(from.as_bytes(), Resolve::Lexical)?;
-        let selected = (|| {
+        let (name, is_dir) = with_node(fs, node, |fs, node| {
             let name = stored_name(fs, from, node, names)?;
             let is_dir = fs.stat(node)?.file_type().is_dir();
             Ok::<_, anyhow::Error>((name, is_dir))
-        })();
-        fs.forget(node, 1);
-        let (name, is_dir) = selected?;
+        })?;
         let (destination, target) = match name {
             None => (output.to_path_buf(), output.to_path_buf()),
             Some(name) if is_dir => (output.join(&name), output.join(name)),
@@ -197,10 +446,7 @@ impl Extraction {
         let tree = read_tree(&vol, from).with_context(|| format!("Failed to read {from}"))?;
         fs::create_dir_all(target)
             .with_context(|| format!("Failed to create output directory: {}", target.display()))?;
-        let report = host::write_tree(target, &tree)?;
-        for warning in report.warnings() {
-            eprintln!("warning: {warning}");
-        }
+        print_warnings(&host::write_tree(target, &tree)?, true);
         Ok(())
     }
 }
@@ -218,33 +464,53 @@ fn stored_name<F: FileSystem>(
         return Ok(None);
     }
     let name = names.decode(&find_name(fs, path, node)?)?;
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    if !is_plain_name(&name) {
         bail!("Refusing to extract {path}: its stored name {name:?} is not a plain file name");
     }
     Ok(Some(name))
+}
+
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\'])
 }
 
 /// Scans the parent of `path` for the entry listed with id `node`.
 fn find_name<F: FileSystem>(fs: &mut F, path: &str, node: NodeId) -> Result<Vec<u8>> {
     let parent_path = format!("{path}/..");
     let parent = fs.resolve(parent_path.as_bytes(), Resolve::Lexical)?;
-    let mut cursor = DirCursor::START;
-    let found = loop {
-        match fs.readdir(parent, cursor) {
-            Ok(Some(entry)) if entry.node() == node => break Ok(entry),
-            Ok(Some(entry)) => cursor = entry.next_cursor(),
-            Ok(None) => break Err(anyhow::anyhow!("{path} is not listed in its directory")),
-            Err(err) => break Err(err.into()),
-        }
-    };
-    fs.forget(parent, 1);
-    let entry = found?;
+    let entry = with_node(fs, parent, |fs, dir| find_entry(fs, dir, node))?
+        .with_context(|| format!("{path} is not listed in its directory"))?;
     Ok(entry.name().as_bytes().to_vec())
+}
+
+pub fn find_entry(fs: &mut impl FileSystem, dir: NodeId, node: NodeId) -> Result<Option<DirEntry>> {
+    let mut cursor = DirCursor::START;
+    while let Some(entry) = fs.readdir(dir, cursor)? {
+        if entry.node() == node {
+            return Ok(Some(entry));
+        }
+        cursor = entry.next_cursor();
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::NamePolicy;
+    use hadris_fs::{FileType, Metadata, NodeId, Permissions};
+
+    use super::{ListedEntry, NamePolicy};
+
+    #[test]
+    fn directory_listing_preserves_raw_lookup_names() {
+        let bytes = b"bad\xff.txt";
+        let entry = ListedEntry {
+            name: bytes.to_vec(),
+            meta: Metadata::new(FileType::File, Permissions::new(0o644)),
+            node: NodeId::new(1).unwrap(),
+        };
+        assert_eq!(entry.display_name(), "bad\u{fffd}.txt");
+        assert_eq!(entry.name().as_bytes(), bytes);
+    }
 
     #[test]
     fn extraction_name_policies_preserve_valid_names_and_handle_invalid_utf8() {

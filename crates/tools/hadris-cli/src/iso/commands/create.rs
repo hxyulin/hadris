@@ -1,14 +1,11 @@
 use anyhow::Result;
 use hadris_fs::DateTime;
-use hadris_iso::{BootEntry, BootInfo, ElTorito, Hybrid, IsoId, IsoOptions};
+use hadris_iso::{Hybrid, IsoId, IsoOptions};
 
 use super::super::args::{CreateArgs, IsoFlags};
 
-use super::{normalize_path, write_image};
+use super::{with_boot, with_extensions, write_image};
 use crate::common::{build_time, print_warnings, read_source};
-
-/// The path of the visible boot catalog in created images.
-pub(super) const CATALOG_PATH: &str = "boot.catalog";
 
 /// Create a new ISO image
 pub fn create(args: CreateArgs) -> Result<()> {
@@ -71,34 +68,14 @@ pub fn iso_options(flags: &IsoFlags, time: DateTime) -> IsoOptions {
             options = options.with_id(id, &value);
         }
     }
-    if flags.joliet {
-        options = options.with_joliet();
-    }
-    if flags.rock_ridge {
-        options = options.with_rock_ridge();
-    }
-
-    let mut entries = Vec::new();
-    if let Some(boot_path) = &flags.boot {
-        let mut bios = BootEntry::bios(&normalize_path(boot_path));
-        if flags.boot_load_size != 0 {
-            bios = bios.with_load_size(flags.boot_load_size);
-        }
-        if flags.boot_info_table {
-            bios = bios.with_boot_info(BootInfo::Table);
-        }
-        entries.push(bios);
-    }
-    if let Some(efi_path) = &flags.efi_boot {
-        entries.push(BootEntry::uefi(&normalize_path(efi_path)));
-    }
-    if !entries.is_empty() {
-        let mut el_torito = ElTorito::new().with_catalog_path(CATALOG_PATH);
-        for entry in entries {
-            el_torito = el_torito.with_entry(entry);
-        }
-        options = options.with_el_torito(el_torito);
-    }
+    options = with_extensions(options, flags.joliet, flags.rock_ridge);
+    options = with_boot(
+        options,
+        flags.boot.as_deref(),
+        flags.efi_boot.as_deref(),
+        (flags.boot_load_size != 0).then_some(flags.boot_load_size),
+        flags.boot_info_table,
+    );
 
     let hybrid = match (flags.hybrid_mbr, flags.hybrid_gpt) {
         (true, true) => Some(Hybrid::gpt_hybrid_mbr()),

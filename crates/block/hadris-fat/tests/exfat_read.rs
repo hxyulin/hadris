@@ -350,6 +350,29 @@ fn fragmented_bitmap_and_upcase_table() {
 }
 
 #[test]
+fn fragmented_extents_resume_after_each_output_slot() {
+    let image = common::build();
+    let mut fs = common::mount(&image);
+    let node = fs.resolve_path("/frag.bin").unwrap();
+    let data = fs.read_to_vec("/frag.bin").unwrap();
+    let mut out = [hadris_fs::Extent::new(0, 0)];
+    let mut from = 0;
+    let mut runs = 0;
+    while from < data.len() {
+        assert_eq!(fs.extents(node, from as u64, &mut out).unwrap(), 1);
+        let extent = out[0];
+        assert_eq!(extent.file_offset(), from as u64);
+        assert!(!extent.is_empty() && !extent.is_unwritten());
+        let bytes = &image[extent.offset() as usize..extent.end() as usize];
+        assert_eq!(bytes, &data[from..from + bytes.len()]);
+        from += bytes.len();
+        runs += 1;
+    }
+    assert!(runs > 1);
+    assert_eq!(fs.extents(node, from as u64, &mut out).unwrap(), 0);
+}
+
+#[test]
 fn cyclic_chains_are_corrupt_instead_of_repeating() {
     let image = common::build();
     let geo = Geometry::of(&image);

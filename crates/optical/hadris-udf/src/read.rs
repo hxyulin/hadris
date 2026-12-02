@@ -5,7 +5,6 @@ use hadris_fs::{
     Capabilities, DirCursor, DirEntry, ErrorKind, Extent, FileType, FsResult, FsStats, Metadata,
     MountError, MountOptions, Name, NodeId, OpenMode, Permissions,
 };
-use hadris_storage::BlockIndex;
 
 use super::FileSystem;
 use super::storage::BlockDevice;
@@ -48,44 +47,20 @@ struct DirectoryWindow {
     offset: Option<u64>,
 }
 
-/// One stretch of a file's data.
+/// The source of one stretch of a file's data.
 #[derive(Clone, Copy)]
 enum Piece {
-    Disk {
-        location: Location,
-        len: u64,
-    },
-    /// Reads as zeros; `location` is where an allocated but unrecorded
-    /// extent lies.
-    Zero {
-        len: u64,
-        location: Option<Location>,
-    },
-    Embedded {
-        start: usize,
-        len: usize,
-    },
-}
-
-impl Piece {
-    fn len(&self) -> u64 {
-        match *self {
-            Piece::Disk { len, .. } | Piece::Zero { len, .. } => len,
-            Piece::Embedded { len, .. } => len as u64,
-        }
-    }
+    Disk(Location),
+    /// The address is present for an allocated but unrecorded extent.
+    Zero(Option<Location>),
+    Embedded,
 }
 
 /// Walks the allocation descriptors of an entry, following continuation
 /// extents.
 struct Walk {
     aed: [u8; MAX_BLOCK],
-    /// The allocation extent descriptor in `aed`, once one is followed.
-    aed_at: Option<Location>,
-    pos: usize,
-    end: usize,
-    steps: u32,
-    hops: u32,
+    cursor: Resume,
     done: bool,
 }
 
@@ -95,6 +70,7 @@ struct Walk {
 #[derive(Debug, Clone, Copy, Default)]
 struct Resume {
     icb: Option<Location>,
+    /// The allocation extent descriptor in `aed`, once one is followed.
     aed_at: Option<Location>,
     pos: usize,
     end: usize,
@@ -144,6 +120,10 @@ struct Fid {
     name: [u8; 255],
     name_len: usize,
     next: u64,
+}
+
+fn visible(characteristics: FileCharacteristics) -> bool {
+    !characteristics.intersects(FileCharacteristics::DELETED | FileCharacteristics::PARENT)
 }
 
 /// The id of the entry `fid` names, when its ICB lies inside a partition.
@@ -336,29 +316,7 @@ async fn read_bytes<D: BlockDevice>(
     if end > len {
         return Err(Detail::OutsideImage.corrupt());
     }
-    let bs = u64::from(dev.block_size().get());
-    let mut done = 0;
-    let mut pos = offset;
-    while done < buf.len() {
-        let block = BlockIndex::new(pos / bs);
-        let within = (pos % bs) as usize;
-        let left = buf.len() - done;
-        if within == 0 && left as u64 >= bs {
-            let whole = left - left % bs as usize;
-            dev.read_blocks(block, &mut buf[done..done + whole])
-                .await?;
-            done += whole;
-            pos += whole as u64;
-        } else {
-            let mut scratch = [0u8; MAX_BLOCK];
-            let scratch = &mut scratch[..bs as usize];
-            dev.read_blocks(block, scratch).await?;
-            let take = (bs as usize - within).min(left);
-            buf[done..done + take].copy_from_slice(&scratch[within..within + take]);
-            done += take;
-            pos += take as u64;
-        }
-    }
+    super::storage::read_bytes(dev, offset, buf).await?;
     Ok(())
 }
 
@@ -758,13 +716,13 @@ async fn metadata_spans<D: BlockDevice>(
     }
     let blocks = u32::try_from(icb.size / bs).map_err(|_| bad())?;
     let mut spans = alloc::vec::Vec::new();
-    let mut file = 0;
     let mut walk = Walk::new(&icb);
-    while file < blocks {
-        let (piece, _) = walk.next(info, dev, &icb).await?.ok_or_else(bad)?;
-        if piece.len() % bs != 0 { return Err(bad()); }
-        let len = ((piece.len() / bs) as u32).min(blocks - file);
-        if let Piece::Disk { mut location, .. } = piece {
+    while walk.cursor.offset < icb.size {
+        let (piece, start) = walk.next(info, dev, &icb, Detail::PartitionMap).await?;
+        if walk.cursor.offset % bs != 0 { return Err(bad()); }
+        let file = (start.offset / bs) as u32;
+        let len = (walk.cursor.offset.min(icb.size) / bs) as u32 - file;
+        if let Piece::Disk(mut location) = piece {
             let mut done = 0;
             while done < len {
                 let (offset, run) = info.run(location, false).ok_or_else(bad)?;
@@ -776,7 +734,6 @@ async fn metadata_spans<D: BlockDevice>(
                 }
             }
         }
-        file += len;
     }
     if spans.is_empty() { return Err(bad()); }
     Ok((blocks, spans))
@@ -1018,44 +975,25 @@ impl Walk {
     fn new(icb: &Icb) -> Self {
         Self {
             aed: [0; MAX_BLOCK],
-            aed_at: None,
-            pos: icb.ad_start,
-            end: icb.ad_start + icb.ad_len,
-            steps: 0,
-            hops: 0,
+            cursor: Resume {
+                icb: Some(icb.at),
+                pos: icb.ad_start,
+                end: icb.ad_start + icb.ad_len,
+                ..Resume::default()
+            },
             done: false,
         }
     }
 
-    /// Resumes a newly initialized walk of `icb`, or keeps its first
-    /// descriptor when `resume` is of another entry or after `offset`. Returns the byte
-    /// of the data the next piece starts at.
-    async fn resume<D: BlockDevice>(&mut self, info: &Info, dev: &mut D, icb: &Icb, resume: &Resume, offset: u64) -> Result<u64, Error<D::Error>> {
-        if resume.icb != Some(icb.at) || resume.offset > offset {
-            return Ok(0);
+    async fn resume<D: BlockDevice>(&mut self, info: &Info, dev: &mut D, resume: &Resume, offset: u64) -> FsResult<(), D::Error> {
+        if resume.icb != self.cursor.icb || resume.offset > offset {
+            return Ok(());
         }
         if let Some(at) = resume.aed_at {
             self.load(info, dev, at).await?;
         }
-        self.pos = resume.pos;
-        self.end = resume.end;
-        self.steps = resume.steps;
-        self.hops = resume.hops;
-        Ok(resume.offset)
-    }
-
-    /// Where the walk of `icb` stands, before the piece at byte `offset`.
-    fn mark(&self, icb: &Icb) -> Resume {
-        Resume {
-            icb: Some(icb.at),
-            aed_at: self.aed_at,
-            pos: self.pos,
-            end: self.end,
-            steps: self.steps,
-            hops: self.hops,
-            offset: 0,
-            location: None,
-        }
+        self.cursor = *resume;
+        Ok(())
     }
 
     /// Reads the allocation extent descriptor at `at` and returns the end
@@ -1070,41 +1008,43 @@ impl Walk {
             let ads = aed.allocation_descriptors_length.get() as usize;
             24usize.checked_add(ads).filter(|&end| end <= bs).ok_or_else(bad)
         }).await?;
-        self.aed_at = Some(at);
+        self.cursor.aed_at = Some(at);
         Ok(end)
     }
 
-    /// The next stretch of data and its descriptor position.
-    async fn next<D: BlockDevice>(&mut self, info: &Info, dev: &mut D, icb: &Icb) -> Result<Option<(Piece, Resume)>, Error<D::Error>> {
+    /// The next stretch of data and its descriptor position, or `missing` if the data ends first.
+    async fn next<D: BlockDevice>(
+        &mut self, info: &Info, dev: &mut D, icb: &Icb, missing: Detail,
+    ) -> Result<(Piece, Resume), Error<D::Error>> {
         if icb.flags.contains(IcbFlags::TRANSFORMED) {
             return Err(Detail::AllocationDescriptor.error(ErrorKind::Unsupported));
         }
         let bad = || Detail::AllocationDescriptor.corrupt();
         loop {
             if self.done {
-                return Ok(None);
+                return Err(missing.corrupt());
             }
-            let mark = self.mark(icb);
+            let mark = self.cursor;
             let size = match icb.allocation() {
                 allocation::EMBEDDED => {
                     self.done = true;
-                    return Ok(Some((Piece::Embedded { start: icb.ad_start, len: icb.ad_len }, mark)));
+                    self.cursor.offset += icb.ad_len as u64;
+                    return Ok((Piece::Embedded, mark));
                 }
                 allocation::SHORT => 8,
                 allocation::LONG => 16,
                 allocation::EXTENDED => 20,
                 _ => return Err(bad()),
             };
-            if self.pos + size > self.end {
-                self.done = true;
-                return Ok(None);
+            if self.cursor.pos + size > self.cursor.end {
+                return Err(missing.corrupt());
             }
-            self.steps += 1;
-            if self.steps > MAX_DESCRIPTORS {
+            self.cursor.steps += 1;
+            if self.cursor.steps > MAX_DESCRIPTORS {
                 return Err(bad());
             }
-            let source = if self.aed_at.is_some() { &self.aed[..] } else { &icb.block[..] };
-            let bytes = &source[self.pos..self.pos + size];
+            let source = if self.cursor.aed_at.is_some() { &self.aed[..] } else { &icb.block[..] };
+            let bytes = &source[self.cursor.pos..self.cursor.pos + size];
             let (length, information, kind, at) = match size {
                 8 => {
                     let ad: ShortAd = bytemuck::pod_read_unaligned(bytes);
@@ -1138,42 +1078,39 @@ impl Walk {
                     (ad.len(), information, ad.extent_type(), at)
                 }
             };
-            self.pos += size;
+            self.cursor.pos += size;
             if length == 0 {
                 if information != 0 {
                     return Err(bad());
                 }
-                self.done = true;
-                return Ok(None);
+                return Err(missing.corrupt());
             }
             let length = u64::from(length);
-            match kind {
+            let information = u64::from(information);
+            let piece = match kind {
                 extent::CONTINUATION => {
-                    self.hops += 1;
-                    if self.hops > MAX_CONTINUATIONS {
+                    self.cursor.hops += 1;
+                    if self.cursor.hops > MAX_CONTINUATIONS {
                         return Err(bad());
                     }
                     let end = self.load(info, dev, at).await?;
                     if end as u64 > length.max(24) {
                         return Err(bad());
                     }
-                    self.pos = 24;
-                    self.end = end;
+                    self.cursor.pos = 24;
+                    self.cursor.end = end;
+                    continue;
                 }
                 extent::RECORDED => {
                     info.check_range(at, length)?;
-                    if information != 0 {
-                        return Ok(Some((Piece::Disk { location: at, len: u64::from(information) }, mark)));
-                    }
+                    Piece::Disk(at)
                 }
-                extent::ALLOCATED => {
-                    let location = info.check_range::<D::Error>(at, length).is_ok().then_some(at);
-                    if information != 0 {
-                        return Ok(Some((Piece::Zero { len: u64::from(information), location }, mark)));
-                    }
-                }
-                _ if information != 0 => return Ok(Some((Piece::Zero { len: u64::from(information), location: None }, mark))),
-                _ => {}
+                extent::ALLOCATED => Piece::Zero(info.check_range::<D::Error>(at, length).is_ok().then_some(at)),
+                _ => Piece::Zero(None),
+            };
+            if information != 0 {
+                self.cursor.offset += information;
+                return Ok((piece, mark));
             }
         }
     }
@@ -1189,17 +1126,6 @@ async fn read_stream<D: BlockDevice>(
     resume: &mut Resume,
     offset: u64,
     buf: &mut [u8],
-) -> Result<usize, Error<D::Error>> {
-    read_stream_window(info, dev, icb, resume, offset, buf, None).await
-}
-
-async fn read_stream_window<D: BlockDevice>(
-    info: &Info,
-    dev: &mut D,
-    icb: &Icb,
-    resume: &mut Resume,
-    offset: u64,
-    buf: &mut [u8],
     mut window: Option<(&mut DirectoryWindow, bool)>,
 ) -> Result<usize, Error<D::Error>> {
     if offset >= icb.size {
@@ -1207,41 +1133,35 @@ async fn read_stream_window<D: BlockDevice>(
     }
     let want = usize::try_from(icb.size - offset).unwrap_or(usize::MAX).min(buf.len());
     let mut walk = Walk::new(icb);
-    let mut pos = walk.resume(info, dev, icb, resume, offset).await?;
+    walk.resume(info, dev, resume, offset).await?;
     let mut done = 0usize;
     while done < want {
-        let Some((piece, mark)) = walk.next(info, dev, icb).await? else {
-            return Err(Detail::AllocationDescriptor.corrupt());
-        };
-        let len = piece.len();
+        let (piece, mut mark) = walk.next(info, dev, icb, Detail::AllocationDescriptor).await?;
         let at = offset + done as u64;
-        if at < pos + len {
-            if done == 0 {
-                *resume = mark;
-                resume.offset = pos;
-                resume.location = match piece {
-                    Piece::Disk { location, .. } => location.block.checked_add(((at - pos) / u64::from(info.block_size)) as u32),
-                    Piece::Embedded { .. } => Some(icb.at.block),
-                    Piece::Zero { .. } => None,
-                };
-            }
-            let within = at - pos;
-            let take = usize::try_from(len - within).unwrap_or(usize::MAX).min(want - done);
-            let out = &mut buf[done..done + take];
-            match piece {
-                Piece::Disk { location, .. } => {
-                    let window = window.as_mut().map(|(window, mirror)| (&mut **window, *mirror));
-                    read_mapped(info, dev, location, within, out, window).await?;
-                }
-                Piece::Zero { .. } => out.fill(0),
-                Piece::Embedded { start, .. } => {
-                    let start = start + within as usize;
-                    out.copy_from_slice(&icb.block[start..start + take]);
-                }
-            }
-            done += take;
+        if at >= walk.cursor.offset { continue; }
+        let within = at - mark.offset;
+        if done == 0 {
+            mark.location = match piece {
+                Piece::Disk(location) => location.block.checked_add((within / u64::from(info.block_size)) as u32),
+                Piece::Embedded => Some(icb.at.block),
+                Piece::Zero(_) => None,
+            };
+            *resume = mark;
         }
-        pos += len;
+        let take = usize::try_from(walk.cursor.offset - at).unwrap_or(usize::MAX).min(want - done);
+        let out = &mut buf[done..done + take];
+        match piece {
+            Piece::Disk(location) => {
+                let window = window.as_mut().map(|(window, mirror)| (&mut **window, *mirror));
+                read_mapped(info, dev, location, within, out, window).await?;
+            }
+            Piece::Zero(_) => out.fill(0),
+            Piece::Embedded => {
+                let start = icb.ad_start + within as usize;
+                out.copy_from_slice(&icb.block[start..start + take]);
+            }
+        }
+        done += take;
     }
     Ok(done)
 }
@@ -1257,7 +1177,7 @@ async fn read_exact<D: BlockDevice>(
     buf: &mut [u8],
     bad: Detail,
 ) -> Result<(), Error<D::Error>> {
-    if read_stream(info, dev, icb, resume, offset, buf).await? != buf.len() {
+    if read_stream(info, dev, icb, resume, offset, buf, None).await? != buf.len() {
         return Err(bad.corrupt());
     }
     Ok(())
@@ -1289,7 +1209,7 @@ async fn fid_at<D: BlockDevice>(info: &Info, dev: &mut D, dir: &Icb, resume: &mu
 async fn fid_at_copy<D: BlockDevice>(info: &Info, dev: &mut D, dir: &Icb, resume: &mut Resume, window: &mut DirectoryWindow, pos: u64, mirror: bool) -> Result<Fid, Error<D::Error>> {
     let bad = || Detail::FileIdentifier.corrupt();
     let mut buf = [0u8; FID_BUFFER];
-    if read_stream_window(info, dev, dir, resume, pos, &mut buf[..38], Some((window, mirror))).await? != 38 {
+    if read_stream(info, dev, dir, resume, pos, &mut buf[..38], Some((window, mirror))).await? != 38 {
         return Err(bad());
     }
     let fid: FileIdentifierDescriptor = bytemuck::pod_read_unaligned(&buf[..38]);
@@ -1320,7 +1240,7 @@ async fn fid_at_copy<D: BlockDevice>(info: &Info, dev: &mut D, dir: &Icb, resume
     let name_len = usize::from(fid.identifier_length);
     let name_end = name_at + name_len as u64;
     let characteristics = FileCharacteristics::from_bits_retain(fid.characteristics);
-    let want_name = name_len > 0 && !characteristics.intersects(FileCharacteristics::DELETED | FileCharacteristics::PARENT);
+    let want_name = name_len > 0 && visible(characteristics);
     let tail_at = if want_name { name_at } else { name_end };
     let end = total;
     let mut name = [0u8; 255];
@@ -1334,7 +1254,7 @@ async fn fid_at_copy<D: BlockDevice>(info: &Info, dev: &mut D, dir: &Icb, resume
         }
         let chunk_end = if at < crc_end && tail_at > crc_end { crc_end } else { end };
         let take = (chunk_end - at).min(FID_BUFFER as u64) as usize;
-        if read_stream_window(info, dev, dir, resume, pos + at, &mut buf[..take], Some((window, mirror))).await? != take {
+        if read_stream(info, dev, dir, resume, pos + at, &mut buf[..take], Some((window, mirror))).await? != take {
             return Err(bad());
         }
         if at < crc_end {
@@ -1569,12 +1489,21 @@ impl<D: BlockDevice> UdfFs<D> {
         icb_at(&self.info, &mut self.dev, at).await
     }
 
-    async fn dir(&mut self, node: NodeId) -> FsResult<Icb, D::Error> {
-        let icb = self.icb(node).await?;
+    async fn find_fid(
+        &mut self, dir: NodeId, mut pos: u64, mut matches: impl FnMut(&Fid) -> FsResult<bool, D::Error> + Send,
+    ) -> FsResult<Option<Fid>, D::Error> {
+        let icb = self.icb(dir).await?;
         if !icb.is_dir() {
             return Err(ErrorKind::NotADirectory.into());
         }
-        Ok(icb)
+        while pos < icb.size {
+            let fid = fid_at(&self.info, &mut self.dev, &icb, &mut self.dir_walk, &mut self.directory_window, pos).await?;
+            if matches(&fid)? {
+                return Ok(Some(fid));
+            }
+            pos = fid.next;
+        }
+        Ok(None)
     }
 
     async fn icb_metadata(&mut self, icb: &Icb) -> FsResult<Metadata, D::Error> {
@@ -1604,48 +1533,45 @@ impl<D: BlockDevice> UdfFs<D> {
     pub async fn extents(&mut self, node: NodeId, from: u64, out: &mut [Extent]) -> FsResult<usize, D::Error> {
         let icb = self.icb(node).await?;
         let mut walk = Walk::new(&icb);
-        let mut pos = 0u64;
         let mut count = 0;
-        while pos < icb.size {
-            let Some((piece, _)) = walk.next(&self.info, &mut self.dev, &icb).await? else {
-                return Err(Detail::AllocationDescriptor.corrupt());
-            };
-            let len = piece.len().min(icb.size - pos);
-            let disk = match piece {
-                Piece::Disk { location, .. } => Some((location, false)),
-                Piece::Zero { location, .. } => location.map(|location| (location, true)),
-                Piece::Embedded { start, .. } => {
-                    if pos + len > from && len != 0 {
+        while walk.cursor.offset < icb.size {
+            let (piece, start) = walk.next(&self.info, &mut self.dev, &icb, Detail::AllocationDescriptor).await?;
+            let pos = start.offset;
+            let end = walk.cursor.offset.min(icb.size);
+            let len = end - pos;
+            let (mut at, zero) = match piece {
+                Piece::Disk(location) => (location, false),
+                Piece::Zero(Some(location)) => (location, true),
+                Piece::Zero(None) => continue,
+                Piece::Embedded => {
+                    if end > from && len != 0 {
                         let Some(slot) = out.get_mut(count) else { return Ok(count) };
-                        *slot = Extent::new(icb.disk_offset + start as u64, len).with_file_offset(pos);
+                        *slot = Extent::new(icb.disk_offset + icb.ad_start as u64, len).with_file_offset(pos);
                         count += 1;
                     }
-                    None
+                    continue;
                 }
             };
-            if let Some((mut at, zero)) = disk {
-                let bs = u64::from(self.info.block_size);
-                let mut done = 0;
-                while done < len {
-                    let run = self.info.run(at, false).or_else(|| self.info.run(at, true));
-                    let Some((offset, bytes)) = run else {
-                        if zero { break; }
-                        return Err(Detail::Partition.corrupt());
-                    };
-                    let size = (len - done).min(bytes);
-                    if pos + done + size > from {
-                        let Some(slot) = out.get_mut(count) else { return Ok(count) };
-                        let extent = Extent::new(offset, size).with_file_offset(pos + done);
-                        *slot = if zero { extent.with_unwritten() } else { extent };
-                        count += 1;
-                    }
-                    done += size;
-                    if done < len {
-                        at.block = at.block.checked_add((size / bs) as u32).ok_or(Detail::Partition.corrupt())?;
-                    }
+            let bs = u64::from(self.info.block_size);
+            let mut done = 0;
+            while done < len {
+                let run = self.info.run(at, false).or_else(|| self.info.run(at, true));
+                let Some((offset, bytes)) = run else {
+                    if zero { break; }
+                    return Err(Detail::Partition.corrupt());
+                };
+                let size = (len - done).min(bytes);
+                if pos + done + size > from {
+                    let Some(slot) = out.get_mut(count) else { return Ok(count) };
+                    let extent = Extent::new(offset, size).with_file_offset(pos + done);
+                    *slot = if zero { extent.with_unwritten() } else { extent };
+                    count += 1;
+                }
+                done += size;
+                if done < len {
+                    at.block = at.block.checked_add((size / bs) as u32).ok_or(Detail::Partition.corrupt())?;
                 }
             }
-            pos += len;
         }
         Ok(count)
     }
@@ -1706,21 +1632,15 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all, fields(dir = ?dir)))]
     async fn lookup(&mut self, dir: NodeId, name: &Name) -> FsResult<NodeId, D::Error> {
         name.check()?;
-        let icb = self.dir(dir).await?;
-        let mut pos = 0;
         let mut buf = [0u8; 1024];
-        while pos < icb.size {
-            let fid = fid_at(&self.info, &mut self.dev, &icb, &mut self.dir_walk, &mut self.directory_window, pos).await?;
-            pos = fid.next;
-            if fid.characteristics.intersects(FileCharacteristics::DELETED | FileCharacteristics::PARENT) {
-                continue;
+        let fid = self.find_fid(dir, 0, |fid| {
+            if !visible(fid.characteristics) {
+                return Ok(false);
             }
-            let len = fid_name(&fid, &mut buf)?;
-            if &buf[..len] == name.as_bytes() {
-                return fid_node(&self.info, &fid);
-            }
-        }
-        Err(ErrorKind::NotFound.into())
+            let len = fid_name(fid, &mut buf)?;
+            Ok(&buf[..len] == name.as_bytes())
+        }).await?.ok_or(ErrorKind::NotFound)?;
+        fid_node(&self.info, &fid)
     }
 
     /// Does nothing: UDF node ids are stable.
@@ -1732,16 +1652,9 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
     /// root is its own parent.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all, fields(dir = ?dir)))]
     async fn parent(&mut self, dir: NodeId) -> FsResult<NodeId, D::Error> {
-        let icb = self.dir(dir).await?;
-        let mut pos = 0;
-        while pos < icb.size {
-            let fid = fid_at(&self.info, &mut self.dev, &icb, &mut self.dir_walk, &mut self.directory_window, pos).await?;
-            if fid.characteristics.contains(FileCharacteristics::PARENT) {
-                return fid_node(&self.info, &fid);
-            }
-            pos = fid.next;
-        }
-        Err(Detail::FileIdentifier.corrupt())
+        let fid = self.find_fid(dir, 0, |fid| Ok(fid.characteristics.contains(FileCharacteristics::PARENT)))
+            .await?.ok_or(Detail::FileIdentifier.corrupt())?;
+        fid_node(&self.info, &fid)
     }
 
     /// Type, size, times (creation only from extended file entries),
@@ -1764,30 +1677,23 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
     /// that error, since the next one cannot be found.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all, fields(dir = ?dir)))]
     async fn readdir(&mut self, dir: NodeId, from: DirCursor) -> FsResult<Option<DirEntry>, D::Error> {
-        let icb = self.dir(dir).await?;
-        let mut pos = from.into_raw();
+        let Some(fid) = self.find_fid(dir, from.into_raw(), |fid| Ok(visible(fid.characteristics))).await? else {
+            return Ok(None);
+        };
         let mut buf = [0u8; 1024];
-        while pos < icb.size {
-            let fid = fid_at(&self.info, &mut self.dev, &icb, &mut self.dir_walk, &mut self.directory_window, pos).await?;
-            pos = fid.next;
-            if fid.characteristics.intersects(FileCharacteristics::DELETED | FileCharacteristics::PARENT) {
-                continue;
-            }
-            let len = fid_name(&fid, &mut buf)?;
-            let node = fid_node(&self.info, &fid)?;
-            let meta = match icb_at(&self.info, &mut self.dev, fid.icb).await {
-                Ok(child) => self.icb_metadata(&child).await,
-                Err(err) => Err(err),
-            };
-            let (meta, complete) = match meta {
-                Ok(meta) => (meta, true),
-                Err(err) if err.kind() == ErrorKind::Io => return Err(err),
-                Err(_) => (damaged(&fid), false),
-            };
-            let entry = DirEntry::new(Name::new(&buf[..len]), node, meta, DirCursor::from_raw(pos))?;
-            return Ok(Some(if complete { entry.with_complete_metadata() } else { entry }));
-        }
-        Ok(None)
+        let len = fid_name(&fid, &mut buf)?;
+        let node = fid_node(&self.info, &fid)?;
+        let meta = match icb_at(&self.info, &mut self.dev, fid.icb).await {
+            Ok(child) => self.icb_metadata(&child).await,
+            Err(err) => Err(err),
+        };
+        let (meta, complete) = match meta {
+            Ok(meta) => (meta, true),
+            Err(err) if err.kind() == ErrorKind::Io => return Err(err),
+            Err(_) => (damaged(&fid), false),
+        };
+        let entry = DirEntry::new(Name::new(&buf[..len]), node, meta, DirCursor::from_raw(fid.next))?;
+        Ok(Some(if complete { entry.with_complete_metadata() } else { entry }))
     }
 
     /// The target's path components joined with `/`.
@@ -1857,11 +1763,11 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
             _ => {}
         }
         #[cfg(not(feature = "alloc"))]
-        { read_stream(&self.info, &mut self.dev, icb, &mut self.file_walk, offset, buf).await }
+        { read_stream(&self.info, &mut self.dev, icb, &mut self.file_walk, offset, buf, None).await }
         #[cfg(feature = "alloc")]
         {
             let mut resume = self.file_reads[index].checkpoint(offset);
-            let n = read_stream(&self.info, &mut self.dev, icb, &mut resume, offset, buf).await?;
+            let n = read_stream(&self.info, &mut self.dev, icb, &mut resume, offset, buf, None).await?;
             self.file_reads[index].remember(resume);
             self.file_reads[index..].rotate_left(1);
             Ok(n)

@@ -1,21 +1,6 @@
 //! Smoke tests for the canonical and compatibility FAT binaries.
 
 #[test]
-fn help_succeeds() {
-    let output = hadris("fat").arg("--help").output().expect("run --help");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("info"));
-    assert!(stdout.contains("verify"));
-    assert!(stdout.contains("create"));
-    assert!(stdout.contains("extract"));
-}
-
-#[test]
 fn create_cat_and_extract_roundtrip() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");

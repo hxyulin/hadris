@@ -7,7 +7,7 @@ use crate::exfat::io::{
     BootRegion, ClusterState, DirWalk, Dirty, ExFat, Extent, UPCASE_CACHE, Upcase, bits_set,
 };
 use crate::exfat::{self as raw, Detail, ENTRY_SIZE, Geometry, RawEntry, UpcaseDecoder};
-use crate::io::{BlockBuf, ChainPos, ClusterGroup, Held};
+use crate::io::{BlockBuf, ChainPos, ClusterGroup, ClusterOrder, Held};
 
 /// Offset of `VolumeFlags` in the boot sector.
 const VOLUME_FLAGS_AT: u64 = 106;
@@ -65,20 +65,18 @@ impl BitmapWindow {
 io_transform! {
 
 impl BitmapWindow {
-    async fn used<D: BlockDevice>(&mut self, dev: &mut D, block: &mut BlockBuf, vol: &mut ExFat, cluster: u32) -> FsResult<bool, D::Error> {
-        let index = u64::from(cluster - raw::FIRST_CLUSTER);
-        let byte = index / 8;
+    async fn byte<D: BlockDevice>(&mut self, dev: &mut D, block: &mut BlockBuf, vol: &mut ExFat, byte: u64) -> FsResult<u8, D::Error> {
         if byte < self.start || byte - self.start >= self.len as u64 {
             self.len = 0;
             self.start = byte & !63;
-            self.len = bitmap_bytes(dev, block, vol, self.start, &mut self.bytes).await?;
+            let remaining = u64::from(vol.geo.cluster_count()).div_ceil(8) - self.start;
+            let len = remaining.min(self.bytes.len() as u64) as usize;
+            self.len = bitmap_bytes(dev, block, vol, self.start, &mut self.bytes[..len]).await?;
         }
-        let offset = byte - self.start;
-        let value = self.bytes
-            .get(offset as usize)
-            .filter(|_| offset < self.len as u64)
-            .ok_or(ErrorKind::Corrupt)?;
-        Ok(value & (1 << (index % 8)) != 0)
+        self.bytes[..self.len]
+            .get((byte - self.start) as usize)
+            .copied()
+            .ok_or(ErrorKind::Corrupt.into())
     }
 
     async fn is_allocatable<D: BlockDevice>(
@@ -88,7 +86,8 @@ impl BitmapWindow {
         vol: &mut ExFat,
         cluster: u32,
     ) -> FsResult<bool, D::Error> {
-        if self.used(dev, block, vol, cluster).await? {
+        let index = u64::from(cluster - raw::FIRST_CLUSTER);
+        if self.byte(dev, block, vol, index / 8).await? & (1 << (index % 8)) != 0 {
             return Ok(false);
         }
         Ok(get(dev, block, &vol.geo, cluster).await? != raw::FAT_BAD)
@@ -108,21 +107,26 @@ async fn boot_region<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, base: u6
     };
     let size = geo.sector_size();
     let mut chunk = [0u8; 128];
+    let checksum_at = (raw::BOOT_REGION_SECTORS - 1) * size;
     let mut sum = 0u32;
-    let mut at = 0;
-    while at < (raw::BOOT_REGION_SECTORS - 1) * size {
+    for at in (0..checksum_at).step_by(chunk.len()) {
         read_bytes(dev, block, base + at, &mut chunk).await?;
-        sum = raw::boot_checksum(sum, at.min(1), &chunk);
-        at += chunk.len() as u64;
+        sum = raw::codec::boot_checksum_at(sum, at as usize, &chunk);
     }
-    while at < raw::BOOT_REGION_SECTORS * size {
-        read_bytes(dev, block, base + at, &mut chunk).await?;
+    let range = base + checksum_at..base + checksum_at + size;
+    Ok(checksum_matches(dev, block, range, sum, &mut chunk).await?.then_some(geo))
+}
+
+pub(super) async fn checksum_matches<D: BlockDevice>(
+    dev: &mut D, block: &mut BlockBuf, range: core::ops::Range<u64>, sum: u32, chunk: &mut [u8],
+) -> FsResult<bool, D::Error> {
+    for at in range.step_by(chunk.len()) {
+        read_bytes(dev, block, at, chunk).await?;
         if chunk.chunks_exact(4).any(|word| le32(word, 0) != sum) {
-            return Ok(None);
+            return Ok(false);
         }
-        at += chunk.len() as u64;
     }
-    Ok(Some(geo))
+    Ok(true)
 }
 
 /// Reads the boot region, or the backup boot region when the main one is
@@ -416,7 +420,10 @@ pub async fn upcase<D: BlockDevice>(
     let mut hint = ChainPos::NONE;
     while decoder.code() < code + 256 && (decoder.next() as u64) * 2 + 1 < extent.len {
         let pos = decoder.next() as u64 * 2;
-        hint = locate(dev, block, geo, extent, hint, (pos >> geo.cluster_shift()) as u32).await?;
+        let want = (pos >> geo.cluster_shift()) as u32;
+        hint = locate(dev, block, geo, (extent.first, extent.contiguous), hint, want, || {
+            Detail::CyclicChain.corrupt()
+        }).await?;
         let at = cluster_at(geo, hint.cluster())? + (pos & (geo.cluster_size() - 1));
         let mut pair = [0u8; 2];
         read_bytes(dev, block, at, &mut pair).await?;
@@ -426,33 +433,52 @@ pub async fn upcase<D: BlockDevice>(
     Ok(table.cache[slot].1[low])
 }
 
-/// The position of cluster `want` of `extent`, walked from `from` when it
-/// is not past `want`. A chain that ends first or loops fails with
-/// [`ErrorKind::Corrupt`].
-async fn locate<D: BlockDevice>(
+/// The position of cluster `want` in `(first, contiguous)`, walked from
+/// `from` when that position is known and at or before `want`.
+///
+/// # Errors
+///
+/// Returns `on_cycle()` on a cyclic chain, `Corrupt` for an invalid or
+/// short allocation, or a device read error.
+#[doc(hidden)]
+pub async fn locate<D: BlockDevice>(
     dev: &mut D,
     block: &mut BlockBuf,
     geo: &Geometry,
-    extent: Extent,
+    (first, contiguous): (u32, bool),
     from: ChainPos,
     want: u32,
+    on_cycle: impl FnOnce() -> Error<D::Error>,
 ) -> FsResult<ChainPos, D::Error> {
-    if extent.contiguous {
-        let cluster = extent.first.checked_add(want).ok_or(ErrorKind::Corrupt)?;
-        return Ok(ChainPos::new(want, check_cluster(geo, cluster)?));
+    if contiguous {
+        return Ok(ChainPos::new(want, contiguous_cluster(geo, first, want)?));
     }
-    let mut at = if from.cluster() != 0 && from.index() <= want {
-        from
-    } else {
-        ChainPos::start(check_cluster(geo, extent.first)?)
-    };
-    while at.index() < want {
-        let next = next(dev, block, geo, at.cluster()).await?.ok_or(ErrorKind::Corrupt)?;
-        if !at.advance(next) {
-            return Err(Detail::CyclicChain.corrupt());
-        }
+    let mut at = from;
+    if !walk_chain(dev, block, geo, &mut at, first, want, on_cycle).await? {
+        return Err(ErrorKind::Corrupt.into());
     }
     Ok(at)
+}
+
+fn contiguous_cluster(geo: &Geometry, first: u32, index: u32) -> Result<u32, ErrorKind> {
+    check_cluster(geo, first.checked_add(index).ok_or(ErrorKind::Corrupt)?)
+}
+
+async fn walk_chain<D: BlockDevice>(
+    dev: &mut D, block: &mut BlockBuf, geo: &Geometry, at: &mut ChainPos,
+    first: u32, want: u32, on_cycle: impl FnOnce() -> Error<D::Error>,
+) -> FsResult<bool, D::Error> {
+    if !at.is_known() || want < at.index() {
+        *at = ChainPos::start(check_cluster(geo, first)?);
+    }
+    while at.index() < want {
+        match next(dev, block, geo, at.cluster()).await? {
+            Some(next) if at.advance(next) => {}
+            Some(_) => return Err(on_cycle()),
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Byte offset of slot `slot` of the directory `walk` reads, or `None`
@@ -478,17 +504,10 @@ pub async fn slot_offset<D: BlockDevice>(
     let want = (bytes >> geo.cluster_shift()) as u32;
     let within = bytes & (geo.cluster_size() - 1);
     let cluster = if dir.contiguous {
-        check_cluster(geo, dir.first.checked_add(want).ok_or(ErrorKind::Corrupt)?)?
+        contiguous_cluster(geo, dir.first, want)?
     } else {
-        if walk.at.cluster() == 0 || want < walk.at.index() {
-            walk.at = ChainPos::start(check_cluster(geo, dir.first)?);
-        }
-        while walk.at.index() < want {
-            match next(dev, block, geo, walk.at.cluster()).await? {
-                Some(next) if walk.at.advance(next) => {}
-                Some(_) => return Err(Detail::CyclicChain.corrupt()),
-                None => return Ok(None),
-            }
+        if !walk_chain(dev, block, geo, &mut walk.at, dir.first, want, || Detail::CyclicChain.corrupt()).await? {
+            return Ok(None);
         }
         walk.at.cluster()
     };
@@ -608,11 +627,15 @@ pub async fn set<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, vol: &mut Ex
     write_bytes(dev, block, vol.geo.fat_start() + cluster as u64 * 4, &value.to_le_bytes()).await
 }
 
-/// Byte offset of byte `pos` of the active bitmap.
-async fn bitmap_offset<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, vol: &mut ExFat, pos: u64) -> FsResult<u64, D::Error> {
-    let hint = locate(dev, block, &vol.geo, vol.bitmap, vol.hint, (pos >> vol.geo.cluster_shift()) as u32).await?;
-    vol.hint = hint;
-    Ok(cluster_at(&vol.geo, hint.cluster())? + (pos & (vol.geo.cluster_size() - 1)))
+async fn bitmap_offset<D: BlockDevice>(
+    dev: &mut D, block: &mut BlockBuf, geo: &Geometry, bitmap: Extent,
+    hint: &mut ChainPos, pos: u64,
+) -> FsResult<u64, D::Error> {
+    let want = (pos >> geo.cluster_shift()) as u32;
+    *hint = locate(dev, block, geo, (bitmap.first, bitmap.contiguous), *hint, want, || {
+        Detail::CyclicChain.corrupt()
+    }).await?;
+    Ok(cluster_at(geo, hint.cluster())? + (pos & (geo.cluster_size() - 1)))
 }
 
 async fn mirror_bitmap_offset<D: BlockDevice>(
@@ -624,10 +647,8 @@ async fn mirror_bitmap_offset<D: BlockDevice>(
     let Some(mirror) = vol.mirror else {
         return Ok(None);
     };
-    let index = (pos >> vol.geo.cluster_shift()) as u32;
-    let position = locate(dev, block, &vol.geo, mirror, ChainPos::NONE, index).await?;
-    let within = pos & (vol.geo.cluster_size() - 1);
-    Ok(Some(cluster_at(&vol.geo, position.cluster())? + within))
+    let mut hint = ChainPos::NONE;
+    Ok(Some(bitmap_offset(dev, block, &vol.geo, mirror, &mut hint, pos).await?))
 }
 
 /// Reads bytes of the active bitmap from byte `pos`, at most to the end of
@@ -646,7 +667,7 @@ pub async fn bitmap_bytes<D: BlockDevice>(
 ) -> FsResult<usize, D::Error> {
     let within = pos & (vol.geo.cluster_size() - 1);
     let n = (out.len() as u64).min(vol.geo.cluster_size() - within) as usize;
-    let at = bitmap_offset(dev, block, vol, pos).await?;
+    let at = bitmap_offset(dev, block, &vol.geo, vol.bitmap, &mut vol.hint, pos).await?;
     read_bytes(dev, block, at, &mut out[..n]).await?;
     Ok(n)
 }
@@ -720,7 +741,7 @@ pub async fn set_bit<D: BlockDevice>(
     let used = state == ClusterState::Used;
     let index = check_cluster(&vol.geo, cluster)? - raw::FIRST_CLUSTER;
     let pos = u64::from(index) / 8;
-    let at = bitmap_offset(dev, block, vol, pos).await?;
+    let at = bitmap_offset(dev, block, &vol.geo, vol.bitmap, &mut vol.hint, pos).await?;
     let mut byte = [0u8; 1];
     read_bytes(dev, block, at, &mut byte).await?;
     let bit = 1 << (index % 8);
@@ -804,19 +825,7 @@ pub async fn link_run<D: BlockDevice>(
     }
     let end = check_cluster(&vol.geo, first)?.checked_add(count).ok_or(ErrorKind::Corrupt)?;
     check_cluster(&vol.geo, end - 1)?;
-    let size = block.block_size() as u64;
-    let mut head = raw::FAT_END;
-    let mut top = end;
-    while top > first {
-        let high = top - 1;
-        let mut group = ClusterGroup::new(high.saturating_sub(ClusterGroup::SPAN - 1));
-        while top > first && same_fat_block(&vol.geo, size, top - 1, high) && group.spans(top - 1) {
-            group.add(top - 1);
-            top -= 1;
-        }
-        patch_fat(dev, block, vol, &group, head).await?;
-        head = group.lowest();
-    }
+    link_clusters(dev, block, vol, count, |step| first + step, None).await?;
     Ok(())
 }
 
@@ -869,51 +878,45 @@ pub async fn allocate<D: BlockDevice>(
     vol: &mut ExFat,
     held: Option<&mut Held>,
 ) -> FsResult<u32, D::Error> {
+    let (order, step) = find_free(dev, block, vol, 1).await?;
+    let cluster = order.at(step);
+    if let Some(held) = held {
+        held.record_cluster(cluster);
+    }
+    set(dev, block, vol, cluster, raw::FAT_END).await?;
+    set_bit(dev, block, vol, cluster, ClusterState::Used).await?;
+    vol.next_free = order.after(cluster);
+    Ok(cluster)
+}
+
+async fn find_free<D: BlockDevice>(
+    dev: &mut D, block: &mut BlockBuf, vol: &mut ExFat, count: u32,
+) -> FsResult<(ClusterOrder, u32), D::Error> {
     if vol.free == Some(0) {
         return Err(ErrorKind::NoSpace.into());
     }
-    let count = vol.geo.cluster_count();
-    let from = vol.next_free.clamp(raw::FIRST_CLUSTER, vol.geo.max_cluster()) - raw::FIRST_CLUSTER;
-    let mut scanned = 0u32;
-    let mut chunk = [0u8; 64];
-    let mut index = from & !7;
-    while scanned < count + 8 {
-        let pos = (index / 8) as u64;
-        let want = ((count as u64).div_ceil(8) - pos).min(chunk.len() as u64) as usize;
-        let n = bitmap_bytes(dev, block, vol, pos, &mut chunk[..want]).await?;
-        for (step, &byte) in chunk[..n].iter().enumerate() {
-            if byte == 0xFF {
-                continue;
-            }
-            for bit in 0..8 {
-                let candidate = (pos as u32 + step as u32) * 8 + bit;
-                if candidate >= count || byte & (1 << bit) != 0 || (scanned == 0 && candidate < from) {
-                    continue;
-                }
-                let cluster = candidate + raw::FIRST_CLUSTER;
-                if get(dev, block, &vol.geo, cluster).await? == raw::FAT_BAD {
-                    continue;
-                }
-                if let Some(held) = held {
-                    if held.head() == 0 {
-                        held.set_head(cluster);
-                    } else {
-                        held.set_extra(cluster);
-                    }
-                }
-                set(dev, block, vol, cluster, raw::FAT_END).await?;
-                set_bit(dev, block, vol, cluster, ClusterState::Used).await?;
-                vol.next_free = if cluster == vol.geo.max_cluster() { raw::FIRST_CLUSTER } else { cluster + 1 };
-                return Ok(cluster);
+    let order = ClusterOrder::new(vol.next_free, vol.geo.max_cluster());
+    let mut bitmap = BitmapWindow::new();
+    let mut found = 0;
+    let mut step = 0;
+    while step < order.len() {
+        let cluster = order.at(step);
+        let index = cluster - raw::FIRST_CLUSTER;
+        let bit = index % 8;
+        let free = !bitmap.byte(dev, block, vol, u64::from(index / 8)).await? >> bit;
+        if free & 1 == 0 {
+            step += free.trailing_zeros().min(8 - bit).min(order.last - cluster + 1);
+            continue;
+        }
+        if get(dev, block, &vol.geo, cluster).await? != raw::FAT_BAD {
+            found += 1;
+            if found == count {
+                return Ok((order, step));
             }
         }
-        scanned += n as u32 * 8;
-        index += n as u32 * 8;
-        if index >= count {
-            index = 0;
-        }
+        step += 1;
     }
-    vol.free = Some(0);
+    vol.free = Some(found);
     Err(ErrorKind::NoSpace.into())
 }
 
@@ -945,58 +948,43 @@ pub async fn allocate_run<D: BlockDevice>(
     if count == 1 {
         return allocate(dev, block, vol, held).await;
     }
-    if vol.free == Some(0) {
-        return Err(ErrorKind::NoSpace.into());
-    }
-    let total = vol.geo.cluster_count();
-    let from = vol.next_free.clamp(raw::FIRST_CLUSTER, vol.geo.max_cluster()) - raw::FIRST_CLUSTER;
-    let at = |step: u32| raw::FIRST_CLUSTER + (from + step) % total;
-    let mut found = 0;
-    let mut last = None;
+    let (order, last) = find_free(dev, block, vol, count).await?;
     let mut bitmap = BitmapWindow::new();
-    for step in 0..total {
-        if bitmap.is_allocatable(dev, block, vol, at(step)).await? {
-            found += 1;
-            if found == count {
-                last = Some(step);
-                break;
-            }
-        }
-    }
-    let Some(last) = last else {
-        vol.free = Some(found);
-        return Err(ErrorKind::NoSpace.into());
-    };
-    let head = link_free(dev, block, vol, from, last).await?;
+    let head = link_clusters(dev, block, vol, last + 1, |step| order.at(step), Some(&mut bitmap)).await?;
     if let Some(held) = held {
         held.set_head(head);
     }
     barrier(dev, vol.durability()).await?;
     mark_chain(dev, block, vol, None, head, count, ClusterState::Used).await?;
-    let tail = at(last);
-    vol.next_free = if tail == vol.geo.max_cluster() { raw::FIRST_CLUSTER } else { tail + 1 };
+    vol.next_free = order.after(order.at(last));
     Ok(head)
 }
 
-/// Links the free clusters among the `last + 1` from cluster index `from`
-/// on into a chain, a device block of FAT entries at a time from its end
-/// back to its start, and returns its first cluster.
-async fn link_free<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, vol: &mut ExFat, from: u32, last: u32) -> FsResult<u32, D::Error> {
+/// Links clusters in reverse order, one device block of FAT entries at a time.
+/// When given a bitmap window, it links only allocatable clusters.
+async fn link_clusters<D: BlockDevice>(
+    dev: &mut D,
+    block: &mut BlockBuf,
+    vol: &mut ExFat,
+    mut top: u32,
+    at: impl Fn(u32) -> u32,
+    mut bitmap: Option<&mut BitmapWindow>,
+) -> FsResult<u32, D::Error> {
     let size = block.block_size() as u64;
-    let total = vol.geo.cluster_count();
-    let at = |step: u32| raw::FIRST_CLUSTER + (from + step) % total;
     let mut head = raw::FAT_END;
-    let mut top = last + 1;
-    let mut bitmap = BitmapWindow::new();
     while top > 0 {
         let high = at(top - 1);
         let mut group = ClusterGroup::new(high.saturating_sub(ClusterGroup::SPAN - 1));
         while top > 0 {
             let cluster = at(top - 1);
-            if cluster > high || !same_fat_block(&vol.geo, size, cluster, high) {
+            if !group.spans(cluster) || cluster > high || !same_fat_block(&vol.geo, size, cluster, high) {
                 break;
             }
-            if bitmap.is_allocatable(dev, block, vol, cluster).await? {
+            let link = match bitmap.as_deref_mut() {
+                Some(bitmap) => bitmap.is_allocatable(dev, block, vol, cluster).await?,
+                None => true,
+            };
+            if link {
                 group.add(cluster);
             }
             top -= 1;
@@ -1096,7 +1084,7 @@ async fn mark_chain<D: BlockDevice>(
 async fn bit_place<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, vol: &mut ExFat, cluster: u32) -> FsResult<[(u64, u64); 2], D::Error> {
     let size = block.block_size() as u64;
     let byte = (check_cluster(&vol.geo, cluster)? - raw::FIRST_CLUSTER) as u64 / 8;
-    let at = bitmap_offset(dev, block, vol, byte).await?;
+    let at = bitmap_offset(dev, block, &vol.geo, vol.bitmap, &mut vol.hint, byte).await?;
     let mut place = [(at / size, at - byte), (0, 0)];
     if let Some(at) = mirror_bitmap_offset(dev, block, vol, byte).await? {
         place[1] = (at / size, at - byte);

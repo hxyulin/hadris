@@ -1,3 +1,4 @@
+use crate::error::IoPointer;
 use crate::{ErrorType, ExactError, SeekFrom};
 
 io_transform! {
@@ -38,24 +39,13 @@ pub trait Read: ErrorType {
     }
 }
 
-impl<T: Read + ?Sized> Read for &mut T {
+impl<T: IoPointer<Target: Read>> Read for T {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        T::read(self, buf).await
+        T::Target::read(self, buf).await
     }
 
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ExactError<Self::Error>> {
-        T::read_exact(self, buf).await
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl<T: Read + ?Sized> Read for alloc::boxed::Box<T> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        T::read(self, buf).await
-    }
-
-    async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ExactError<Self::Error>> {
-        T::read_exact(self, buf).await
+        T::Target::read_exact(self, buf).await
     }
 }
 
@@ -122,32 +112,17 @@ pub trait Write: ErrorType {
     }
 }
 
-impl<T: Write + ?Sized> Write for &mut T {
+impl<T: IoPointer<Target: Write>> Write for T {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        T::write(self, buf).await
+        T::Target::write(self, buf).await
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        T::flush(self).await
+        T::Target::flush(self).await
     }
 
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), ExactError<Self::Error>> {
-        T::write_all(self, buf).await
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl<T: Write + ?Sized> Write for alloc::boxed::Box<T> {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        T::write(self, buf).await
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        T::flush(self).await
-    }
-
-    async fn write_all(&mut self, buf: &[u8]) -> Result<(), ExactError<Self::Error>> {
-        T::write_all(self, buf).await
+        T::Target::write_all(self, buf).await
     }
 }
 
@@ -208,24 +183,13 @@ pub trait Seek: ErrorType {
     }
 }
 
-impl<T: Seek + ?Sized> Seek for &mut T {
+impl<T: IoPointer<Target: Seek>> Seek for T {
     async fn seek(&mut self, pos: SeekFrom) -> Result<u64, Self::Error> {
-        T::seek(self, pos).await
+        T::Target::seek(self, pos).await
     }
 
     async fn stream_position(&mut self) -> Result<u64, Self::Error> {
-        T::stream_position(self).await
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl<T: Seek + ?Sized> Seek for alloc::boxed::Box<T> {
-    async fn seek(&mut self, pos: SeekFrom) -> Result<u64, Self::Error> {
-        T::seek(self, pos).await
-    }
-
-    async fn stream_position(&mut self) -> Result<u64, Self::Error> {
-        T::stream_position(self).await
+        T::Target::stream_position(self).await
     }
 }
 

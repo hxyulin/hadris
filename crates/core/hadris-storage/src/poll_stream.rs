@@ -1,6 +1,6 @@
-use crate::async_::BlockDevice;
+use crate::async_::{BlockDevice, cancel_pending, track_poll};
 use crate::{BlockIndex, BlockSize, StreamDeviceError};
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, ready};
 use hadris_io::{Error, ErrorKind, ErrorType, SeekFrom};
 
 /// Seekable byte stream with operation-owned state.
@@ -223,19 +223,14 @@ impl<T: Stream> core::future::Future for SeekOperation<'_, T> {
     type Output = Result<u64, Error<T::Error>>;
     fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.pending = true;
-        let result = this.stream.poll_seek(&mut this.state, cx, SeekFrom::End(0));
-        if result.is_ready() {
-            this.pending = false;
-        }
-        result
+        track_poll(&mut this.pending, || {
+            this.stream.poll_seek(&mut this.state, cx, SeekFrom::End(0))
+        })
     }
 }
 impl<T: Stream> Drop for SeekOperation<'_, T> {
     fn drop(&mut self) {
-        if self.pending {
-            self.stream.cancel(&mut self.state);
-        }
+        cancel_pending(&mut self.pending, || self.stream.cancel(&mut self.state));
     }
 }
 
@@ -256,6 +251,12 @@ impl<S: Default> Default for StreamState<S> {
         }
     }
 }
+
+enum Transfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
 impl<T: Stream> StreamDevice<T> {
     fn position(
         &mut self,
@@ -264,26 +265,65 @@ impl<T: Stream> StreamDevice<T> {
         first: BlockIndex,
     ) -> Poll<Result<(), Error<T::Error>>> {
         if !state.positioned {
-            let offset = match crate::device::byte_offset(self.size, first) {
-                Ok(offset) => offset,
-                Err(error) => return Poll::Ready(Err(error)),
+            let offset = crate::device::byte_offset(self.size, first)?;
+            let actual = ready!(self.inner.poll_seek(
+                &mut state.inner,
+                cx,
+                SeekFrom::Start(offset)
+            ))?;
+            if actual != offset {
+                return Poll::Ready(Err(Error::new(
+                    ErrorKind::Io,
+                    "stream seek returned a different position",
+                )));
+            }
+            state.inner = T::State::default();
+            state.positioned = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn transfer(
+        &mut self,
+        state: &mut StreamState<T::State>,
+        cx: &mut Context<'_>,
+        first: BlockIndex,
+        mut transfer: Transfer<'_>,
+    ) -> Poll<Result<(), Error<T::Error>>> {
+        let (len, limit, invalid_progress) = match &transfer {
+            Transfer::Read(buf) => (
+                buf.len(),
+                self.block_count(),
+                "stream read made invalid progress",
+            ),
+            Transfer::Write(buf) => (
+                buf.len(),
+                self.max_block_count(),
+                "stream write made invalid progress",
+            ),
+        };
+        crate::device::check_blocks(self.block_size(), limit, first, len)?;
+        ready!(self.position(state, cx, first))?;
+        while state.done < len {
+            let result = match &mut transfer {
+                Transfer::Read(buf) => {
+                    self.inner
+                        .poll_read(&mut state.inner, cx, &mut buf[state.done..])
+                }
+                Transfer::Write(buf) => {
+                    self.inner
+                        .poll_write(&mut state.inner, cx, &buf[state.done..])
+                }
             };
-            match self
-                .inner
-                .poll_seek(&mut state.inner, cx, SeekFrom::Start(offset))
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(actual)) if actual != offset => {
-                    return Poll::Ready(Err(Error::new(
-                        ErrorKind::Io,
-                        "stream seek returned a different position",
-                    )));
-                }
-                Poll::Ready(Ok(_)) => {
-                    state.inner = T::State::default();
-                    state.positioned = true;
-                }
+            let moved = ready!(result)?;
+            if moved == 0 || moved > len - state.done {
+                return Poll::Ready(Err(Error::new(ErrorKind::Io, invalid_progress)));
+            }
+            state.done += moved;
+            state.inner = T::State::default();
+            if matches!(transfer, Transfer::Write(_)) {
+                let end = first.get() + state.done as u64 / u64::from(self.size.get());
+                self.blocks = self.blocks.max(end);
             }
         }
         Poll::Ready(Ok(()))
@@ -314,36 +354,7 @@ impl<T: Stream> BlockDevice for StreamDevice<T> {
         first: BlockIndex,
         buf: &mut [u8],
     ) -> Poll<Result<(), Error<T::Error>>> {
-        if let Err(error) =
-            crate::device::check_blocks(self.block_size(), self.block_count(), first, buf.len())
-        {
-            return Poll::Ready(Err(error));
-        }
-        match self.position(state, cx, first) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {}
-        }
-        while state.done < buf.len() {
-            match self
-                .inner
-                .poll_read(&mut state.inner, cx, &mut buf[state.done..])
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(n)) if n == 0 || n > buf.len() - state.done => {
-                    return Poll::Ready(Err(Error::new(
-                        ErrorKind::Io,
-                        "stream read made invalid progress",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => {
-                    state.done += n;
-                    state.inner = T::State::default();
-                }
-            }
-        }
-        Poll::Ready(Ok(()))
+        self.transfer(state, cx, first, Transfer::Read(buf))
     }
     fn poll_write_blocks(
         &mut self,
@@ -352,38 +363,7 @@ impl<T: Stream> BlockDevice for StreamDevice<T> {
         first: BlockIndex,
         buf: &[u8],
     ) -> Poll<Result<(), Error<T::Error>>> {
-        if let Err(error) =
-            crate::device::check_blocks(self.block_size(), self.max_block_count(), first, buf.len())
-        {
-            return Poll::Ready(Err(error));
-        }
-        match self.position(state, cx, first) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {}
-        }
-        while state.done < buf.len() {
-            match self
-                .inner
-                .poll_write(&mut state.inner, cx, &buf[state.done..])
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(n)) if n == 0 || n > buf.len() - state.done => {
-                    return Poll::Ready(Err(Error::new(
-                        ErrorKind::Io,
-                        "stream write made invalid progress",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => {
-                    state.done += n;
-                    state.inner = T::State::default();
-                    let end = first.get() + state.done as u64 / u64::from(self.size.get());
-                    self.blocks = self.blocks.max(end);
-                }
-            }
-        }
-        Poll::Ready(Ok(()))
+        self.transfer(state, cx, first, Transfer::Write(buf))
     }
     fn poll_flush(
         &mut self,

@@ -64,13 +64,19 @@ impl Chs {
 
     /// The address of `lba` on a 255-head, 63-sector geometry.
     pub const fn from_lba(lba: u32) -> Self {
-        let cylinder = lba / (Self::SECTORS * Self::HEADS);
+        Self::from_block(lba as u64)
+    }
+
+    const fn from_block(lba: u64) -> Self {
+        let sectors = Self::SECTORS as u64;
+        let per_cylinder = sectors * Self::HEADS as u64;
+        let cylinder = lba / per_cylinder;
         if cylinder > 1023 {
             return Self::OUT_OF_RANGE;
         }
-        let rest = lba % (Self::SECTORS * Self::HEADS);
-        let head = rest / Self::SECTORS;
-        let sector = rest % Self::SECTORS + 1;
+        let rest = lba % per_cylinder;
+        let head = rest / sectors;
+        let sector = rest % sectors + 1;
         Self([
             head as u8,
             (sector as u8) | ((cylinder >> 2) as u8 & 0xC0),
@@ -135,19 +141,34 @@ impl RawMbrEntry {
     /// An entry for `sector_count` blocks from `start_lba`, with CHS
     /// addresses computed from them.
     pub const fn new(kind: u8, start_lba: u32, sector_count: u32) -> Self {
-        let last = if sector_count == 0 {
-            start_lba
-        } else {
-            start_lba.saturating_add(sector_count - 1)
-        };
+        Self::located(kind, 0, start_lba as u64, start_lba, sector_count as u64)
+    }
+
+    /// Encodes a relative LBA while computing CHS from the absolute blocks.
+    pub(crate) const fn located(
+        kind: u8,
+        boot: u8,
+        absolute: u64,
+        relative: u32,
+        len: u64,
+    ) -> Self {
         Self {
-            boot_indicator: 0,
-            start_chs: Chs::from_lba(start_lba),
+            boot_indicator: boot,
+            start_chs: Chs::from_block(absolute),
             kind,
-            end_chs: Chs::from_lba(last),
-            start_lba: start_lba.to_le_bytes(),
-            sector_count: sector_count.to_le_bytes(),
+            end_chs: Chs::from_block(absolute.saturating_add(len.saturating_sub(1))),
+            start_lba: relative.to_le_bytes(),
+            sector_count: (len as u32).to_le_bytes(),
         }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn protective(last: u64) -> Self {
+        Self::new(
+            crate::MbrType::GPT_PROTECTIVE.code(),
+            1,
+            last.min(u64::from(u32::MAX)) as u32,
+        )
     }
 
     /// Decoded [`start_lba`](Self::start_lba) field.
@@ -361,14 +382,7 @@ impl RawGptEntry {
 
     /// Whether the entry is unused (all-zero type GUID).
     pub const fn is_unused(&self) -> bool {
-        let mut i = 0;
-        while i < 16 {
-            if self.type_guid[i] != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        self.type_guid().is_nil()
     }
 
     /// Number of blocks from `first_lba` to `last_lba`, 0 when inverted and

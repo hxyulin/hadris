@@ -69,28 +69,8 @@ Choose the next section according to the application:
 | Image builder | `write`, a mode, and format features (`hadris` includes the UDF bridge through `write`; direct `hadris-udf` users enable `bridge`) | Build a `Tree`, then call the format's writer |
 | CPIO on a pipe | `sync` or `async`, and `cpio`; `write` for writing | Keep byte streams; use `CpioReader` or `Writer` |
 
-Versioning:
-
-- Every stable library crate ships 3.0.0 together. After 3.0.0 each crate
-  has its own version and bumps its major only for its own breaking changes.
-  The umbrella `hadris` bumps its major whenever a stable crate it
-  re-exports does.
-- The previews `hadris-ntfs` and `hadris-apfs` and the internal
-  `hadris-common` carry 3.x versions but are exempt from semver: a 3.y minor
-  release may break them, so depend on them with `"~3.0"`.
-- The raw crates `hadris-fat-raw` (0.3.1), `hadris-iso-raw` and
-  `hadris-cpio-raw` (0.2.0), and `hadris-udf-raw` (0.1.1), stay at 0.x and
-  version separately. Every item is at the raw crate's root. They are never
-  re-exported whole: `hadris-fat` re-exports only `FatKind`, `Geometry`,
-  `RootLocation`, `ChainError`, `Detail`, `exfat::Detail`,
-  `exfat::Geometry` and the `check` functions; `hadris_iso::raw` holds only
-  `VolumeDescriptor`, `BootSectionEntry` and the types of their fields; and
-  `hadris-udf` and `hadris-cpio` have no `raw` module. Those re-exported
-  items are frozen for 3.x. Depend on a raw crate directly for anything
-  else (see [stability](../website/docs/stability.md#raw-crates)).
-- `hadris-cli` (the `hadris` binary) versions apart from the library.
-- The MSRV is unchanged: Rust 1.88.0 (`rust-version` in the workspace
-  `Cargo.toml`).
+See [stability](../website/docs/stability.md) for the 3.x compatibility policy,
+preview crates, and raw crates. The MSRV remains Rust 1.88.0.
 
 The principles behind these changes are in
 [principles and features](v3-api-design.md); use the
@@ -341,22 +321,6 @@ device.
 
 ### Block devices: `hadris-storage`
 
-The synchronous contract is:
-
-```rust
-pub trait BlockDevice: ErrorType {
-    fn block_size(&self) -> BlockSize;
-    fn block_count(&self) -> u64;
-    fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<Self::Error>>;
-    // defaulted:
-    fn max_block_count(&self) -> u64;
-    fn disk_offset(&self) -> u64;
-    fn writable(&self) -> bool;                  // false
-    fn write_blocks(&mut self, first: BlockIndex, buf: &[u8]) -> Result<(), Error<Self::Error>>;
-    fn flush(&mut self) -> Result<(), Error<Self::Error>>;
-}
-```
-
 One trait replaces `BlockDevice` plus `BlockDeviceMut`. A read-only device
 implements the first three methods; the default `write_blocks` answers kind
 `ReadOnly`, and a device whose `writable()` is false is mounted read-only.
@@ -375,20 +339,8 @@ hooks; their provided read/write/flush methods remain awaitable. See the
 | `hadris_storage::{sync, async_}::ByteView<D>` | Byte-granular reads and writes over a device. |
 | `&mut D`, `Box<D>` | Borrow or box a device instead of moving it in. |
 
-Replacing a V2 `Read + Seek` stream:
-
-```rust
-// 2.4
-let image = std::fs::File::open("disk.img")?;
-let volume = hadris_fat::FatVolume::open(image)?;
-```
-
-```rust
-// 3.0
-use hadris_storage::host::FileDevice;
-let image = FileDevice::open("disk.img")?;
-let fs = hadris_fat::sync::FatFs::mount(image, hadris_fs::MountOptions::new().read_only())?;
-```
+For host images, replace the stream passed to `FatVolume::open` with a
+`FileDevice::open(path)?` passed to `FatFs::mount`.
 
 Bytes in memory: `MemDevice::new(bytes, BlockSize::new(512).unwrap())`. Any
 other stream: `StreamDevice::new(StdIo::new(stream), BlockSize::new(512).unwrap())?`.
@@ -497,73 +449,10 @@ the local UTC offset.
 
 ### Before and after
 
-```rust
-// 2.4 (website/docs/guides/read-fat-image.md at tag v2.4.0)
-let image = File::open("disk.img").context("open disk.img")?;
-let volume = FatVolume::open(image).context("open FAT filesystem")?;
-let root = volume.root_dir();
-let mut entries = root.entries();
-while let Some(entry) = entries.next_entry() {
-    let file = entry?.as_entry().context("unsupported directory record")?;
-    println!("{} {}", file.len(), file.name());
-}
-if let Some(readme) = root.find("README.TXT")? {
-    let mut reader = volume.read_file(&readme)?;
-    let mut contents = Vec::new();
-    std::io::Read::read_to_end(&mut reader, &mut contents)?;
-}
-```
-
-```rust
-// 3.0 (website/docs/guides/read-fat-image.md)
-use std::io::Read;
-use hadris_fat::sync::FatFs;
-use hadris_fs::sync::Volume;
-use hadris_fs::{MountOptions, OpenOptions};
-use hadris_storage::host::FileDevice;
-
-let image = FileDevice::open("disk.img")?;
-let vol = Volume::new(FatFs::mount(image, MountOptions::new().read_only())?);
-for entry in vol.read_dir("/")? {
-    let entry = entry?;
-    println!("{} {:?}", entry.metadata().len(), entry.name());
-}
-let mut contents = Vec::new();
-vol.open("/README.TXT", OpenOptions::new().read())?.read_to_end(&mut contents)?;
-```
-
-Writing:
-
-```rust
-// 2.4
-let volume = FatVolume::builder(image).fat_cache(16).open()?;
-let root = volume.root_dir();
-let entry = volume.create_file(&root, "hello.txt")?;
-let mut writer = volume.write_file(&entry)?;
-writer.write_all(b"Hello from Hadris\n")?;
-writer.finish()?;
-volume.flush()?;
-```
-
-```rust
-// 3.0 (website/docs/guides/modify-fat.md)
-let device = Cache::new(FileDevice::new(image)?, 64);
-let vol = Volume::new(FatFs::mount(device, MountOptions::new().with_clock(&SystemClock))?);
-let mut file = vol.open("/hello.txt", OpenOptions::new().write().create().truncate())?;
-file.write_all(b"Hello from Hadris\n")?;
-file.close()?;
-vol.lock()?.sync()?;
-```
-
-The bare driver without a `Volume`:
-
-```rust
-// 3.0 (crates/block/hadris-fat/README.md)
-let mut fs = FatFs::mount(dev, MountOptions::new())?;
-let root = fs.root();
-let efi = fs.lookup(root, Name::new("efi"))?;
-fs.forget(efi, 1);
-```
+See [Read a FAT image](../website/docs/guides/read-fat-image.md) for
+listing and reading with `Volume`, and [Modify FAT safely](../website/docs/guides/modify-fat.md)
+for writable mounts, `File::close`, and `sync`. When using the bare driver,
+call `forget` for each node returned by `lookup` or `resolve`.
 
 Common V2 calls:
 
@@ -691,31 +580,8 @@ checked against `plan`'s size before anything is written.
 
 ### ISO 9660
 
-```rust
-// 2.4 (website/docs/creation/iso.md at tag v2.4.0)
-let tree = InputTree::new(PathSeparator::ForwardSlash, vec![
-    InputEntry::file("README.TXT", b"Hello from Hadris\n"),
-]);
-let options = IsoFormatOptions {
-    volume_name: "HADRIS_DEMO".into(),
-    preparer_id: Some("HADRIS".into()),
-    sector_size: 2048,
-    features: CreationFeatures::default(),
-    path_separator: PathSeparator::ForwardSlash,
-    strict_charset: true,
-    ..
-};
-IsoImageWriter::create(image, tree, options)?;
-```
-
-```rust
-// 3.0 (website/docs/creation/iso.md)
-let options = IsoOptions::default()
-    .with_id(IsoId::Volume, "HADRIS_DEMO")
-    .with_id(IsoId::Preparer, "HADRIS");
-let image = hadris_storage::host::FileDevice::new(image)?;
-let report = hadris_iso::sync::write(image, &tree, &options)?;
-```
+Replace `InputTree` and `IsoImageWriter::create` with `hadris_fs::Tree`
+and `hadris_iso::sync::write(device, &tree, &options)`.
 
 Option reshape:
 
@@ -749,18 +615,8 @@ Bootable and hybrid images: [Create an ISO](../website/docs/creation/iso.md).
 
 ### UDF and the bridge
 
-```rust
-// 2.4 (website/docs/creation/udf.md at tag v2.4.0)
-let mut root = SimpleDir::root();
-root.add_file(SimpleFile::new("README.txt", b"Hello from a UDF image\n".to_vec()));
-let output = UdfWriter::create(target, &root, UdfWriteOptions::default())?;
-```
-
-```rust
-// 3.0 (website/docs/creation/udf.md)
-let target = hadris_storage::host::FileDevice::new(std::fs::File::create("volume.udf")?)?;
-let report = hadris_udf::sync::write(target, &tree, &UdfOptions::default())?;
-```
+Replace `SimpleDir` and `UdfWriter::create` with `hadris_fs::Tree` and
+`hadris_udf::sync::write(device, &tree, &options)`.
 
 `UdfWriteOptions { volume_id, revision, .. }` becomes
 `UdfOptions::default().with_id(UdfId::Volume, ..).with_revision(UdfRevision::V2_01)`.
@@ -768,22 +624,9 @@ let report = hadris_udf::sync::write(target, &tree, &UdfOptions::default())?;
 separately; an identifier too long for its field fails with
 `Detail::Identifier` instead of being cut.
 
-The `hadris-cd` writer is replaced by the bridge writer in `hadris-udf`,
-behind its `bridge` feature:
-
-```rust
-// 2.4 (crates/optical/hadris-cd/README.md at tag v2.4.0)
-let options = OpticalImageOptions::default().volume_id("MY_DISC")
-    .joliet(hadris_cd::JolietLevel::Level3);
-OpticalImageWriter::new(file, options).finish(tree)?;
-```
-
-```rust
-// 3.0
-let iso = IsoOptions::default().with_id(IsoId::Volume, "MY_DISC").with_joliet();
-let udf = UdfOptions::default().with_id(UdfId::Volume, "MY_DISC");
-let report = hadris_udf::sync::write_bridge(dev, &tree, &iso, &udf)?;
-```
+Replace `OpticalImageWriter` with `hadris_udf::sync::write_bridge(dev, &tree, &iso, &udf)`
+and enable `hadris-udf/bridge`. Pass `IsoOptions` and `UdfOptions` separately.
+See [Create a UDF image](../website/docs/creation/udf.md).
 
 The output no longer has to be readable: file positions come from the ISO
 report instead of reading the image back. The `iso_only` and `udf_only`
@@ -807,20 +650,9 @@ To recover the stream after probing, `into_parts()` returns the stream,
 name buffer and optional peeked byte, which must be replayed first.
 `into_inner()` returns only the stream and discards that byte.
 
-```rust
-// 2.4 (website/docs/guides/cpio-archives.md at tag v2.4.0)
-let tree = FileTree::from_fs(Path::new("./root"))?;
-let output = BufWriter::new(File::create("archive.cpio")?);
-CpioArchiveWriter::new(output, CpioWriteOptions::default()).finish(&tree)?;
-```
-
-```rust
-// 3.0 (website/docs/guides/cpio-archives.md)
-let (tree, _) = host::read_tree("./root", &TreeOptions::new())?;
-let mut output = StdIo::new(BufWriter::new(File::create("archive.cpio")?));
-let options = CpioOptions::default().with_format(Format::Crc);
-let report = hadris_cpio::sync::write(&mut output, &tree, &options)?;
-```
+Replace `FileTree::from_fs` with `hadris_fs::host::read_tree` and
+`CpioArchiveWriter` with `hadris_cpio::sync::write`. Wrap the output stream
+in `StdIo`. See [Read and write CPIO archives](../website/docs/guides/cpio-archives.md).
 
 `CpioWriteOptions::crc(bool)` becomes `CpioOptions::with_format(Format::{Newc,
 Crc, Odc})`. `hadris_cpio::sync::Writer` writes entries one at a time
@@ -830,23 +662,8 @@ archive back into a `Tree`.
 
 ### FAT and exFAT
 
-```rust
-// 2.4 (website/docs/creation/fat.md at tag v2.4.0)
-let options = FatFormatOptions::new(SIZE)
-    .volume_label("HADRIS")
-    .fat_type(FatTypeSelection::Fat16);
-let fs = FatVolumeFormatter::format(image, options)?;
-```
-
-```rust
-// 3.0 (website/docs/creation/fat.md)
-let options = FatOptions::new()
-    .with_kind(FatKind::Fat16)
-    .with_label(VolumeLabel::new("HADRIS")?);
-let mut dev = FileDevice::new(image)?;
-format(&mut dev, &options)?;             // returns the Geometry
-let mut fs = FatFs::mount(dev, MountOptions::new())?;
-```
+Replace `FatVolumeFormatter::format` with `hadris_fat::sync::format`.
+See [Create a FAT filesystem](../website/docs/creation/fat.md).
 
 - `format(&mut dev, &opts)` borrows the device, returns `Geometry` and needs
   no allocator. Mount afterwards with the options you want.
@@ -869,38 +686,6 @@ let mut fs = FatFs::mount(dev, MountOptions::new())?;
 
 `hadris-block` and `hadris-optical` are replaced by the umbrella's `detect`
 feature (on by default).
-
-```rust
-// 2.4 (website/docs/guides/detect-open-images.md at tag v2.4.0)
-let format = detect::sync::detect(&mut image, 512)?;
-match format {
-    Some(detect::BlockFormat::Fat(_)) => {
-        let opened = OpenVolume::open(&mut image, 512)?;
-        let fat = opened.as_fat().expect("the detector reported FAT");
-    }
-    Some(detect::BlockFormat::PartitionTable(kind)) => { /* ... */ }
-    None => {}
-}
-let opened = OpenOpticalImage::open(&mut image, OpenPolicy::PreferUdf)?;
-```
-
-```rust
-// 3.0 (website/docs/guides/detect-open-images.md)
-let mut image = hadris::host::FileDevice::open("disk.img")?;
-let found = hadris::sync::detect(&mut image)?;
-for candidate in found.iter() {
-    match candidate.damage() {
-        Some(err) => println!("{:?}, damaged: {err}", candidate.format()),
-        None => println!("{:?}", candidate.format()),
-    }
-}
-
-let fs = hadris::host::open("disc.img")?;          // read-only AnyFs<FileDevice>
-if let AnyFs::Udf(udf) = &fs {
-    println!("UDF revision {:?}", udf.info().revision());
-}
-let vol = Volume::new(fs);
-```
 
 - `hadris::sync::detect(&mut dev)` returns a `Detection` of every format the
   device holds, most specific first, without allocating. `Detection::first()`
@@ -932,56 +717,11 @@ taken from the device. `Disk` holds a `PartitionTable` (`Mbr`, `Gpt` or
 `Hybrid`) and does no I/O; each mode has `read`, `write`, `create`, `open`
 and `scan`.
 
-```rust
-// 2.4 (website/docs/guides/read-partition-table.md at tag v2.4.0)
-let mut disk = File::open("disk.img")?;
-let table = PartitionTable::read_from(&mut disk, 512)?;
-for partition in table.partitions() {
-    println!("#{}: LBA {} ({} sectors)", partition.index, partition.start_lba, partition.size_sectors);
-}
-```
-
-```rust
-// 3.0 (website/docs/guides/read-partition-table.md)
-let mut disk = FileDevice::open("disk.img")?;
-let table = hadris_part::sync::read(&mut disk)?;
-for partition in table.partitions() {
-    println!("#{}: block {} ({} blocks, {} bytes)",
-        partition.slot(), partition.start(), partition.len(), partition.size_bytes());
-}
-```
-
-Opening a filesystem inside a partition:
-
-```rust
-// 2.4 (website/docs/guides/open-partitioned-fat.md at tag v2.4.0)
-let mut view = PartitionView::new(&mut disk, byte_offset, byte_len)?;
-let opened = OpenVolume::open(&mut view, BLOCK_SIZE)?;
-let fat = opened.as_fat().context("the selected partition is not FAT")?;
-```
-
-```rust
-// 3.0 (website/docs/guides/open-partitioned-fat.md)
-let table = part::sync::read(&mut disk)?;
-let partition = table.partition(0).context("the disk has no partitions")?;
-let slice = part::sync::open(&mut disk, &partition)?;
-let opened = hadris::sync::open(slice, hadris::host::mount_options())
-    .map_err(|err| err.into_error())?;
-let AnyFs::Fat(fat) = opened else { anyhow::bail!("not FAT") };
-```
-
-Creating a disk:
-
-```rust
-// 3.0 (hadris-part)
-let layout = DiskLayout::gpt(disk_guid)
-    .with_alignment(Alignment::MiB1)
-    .partition(PartitionSpec::new(gpt::types::EFI_SYSTEM, Size::MiB(100)).with_name("EFI"))
-    .partition(PartitionSpec::new(gpt::types::LINUX_FILESYSTEM, Size::Remaining));
-let disk = hadris_part::sync::create(&mut dev, &layout)?;
-```
-
-Other changes:
+Replace `PartitionTable::read_from` with `hadris_part::sync::read(&mut dev)`
+and `PartitionView::new` with `hadris_part::sync::open(&mut dev, &partition)`.
+See [Read a partition table](../website/docs/guides/read-partition-table.md),
+[Open FAT inside a partition](../website/docs/guides/open-partitioned-fat.md),
+and [create a disk layout](../crates/block/hadris-part/README.md).
 
 - No GUID is made at random. `DiskLayout::gpt(disk_guid)`, `Gpt::new` and
   `GptEntry::new` take GUIDs; `Guid::random()` (`std`) makes one on request.
@@ -1025,20 +765,6 @@ separate, handle-based API built on `hadris-fat-raw`:
 | `hadris_fat::embedded::{sync, async_}::Fat<'mount, D, const FILES: usize = 4>` | FAT12/16/32 read and write |
 | `hadris_fat::exfat::embedded::{sync, async_}::ExFat<'mount, D, const FILES: usize = 4>` | exFAT read only |
 | `hadris_fat::embedded::{MountToken, Dir, File, Entry, Node, Options}` | Shared handles and options (`exfat::embedded` has its own `Dir`, `Entry`, `Node`) |
-
-```rust
-// 3.0 (website/docs/guides/embedded.md)
-use hadris_fat::embedded::{MountToken, Options, sync::Fat};
-use hadris_fs::{DirCursor, OpenOptions};
-
-let mut token = MountToken::new();
-let mut fat: Fat<'_, _> = Fat::mount_with(card, &mut token, Options::new())?;
-let logs = fat.create_dir_all(fat.root(), "data/logs")?;
-let log = fat.open(logs, "boot.txt", OpenOptions::new().write().create().append())?;
-fat.write(&log, b"booted\n")?;
-fat.close(log)?;
-let card = fat.unmount()?;
-```
 
 - The device must have 512-byte blocks. Sync takes
   `hadris_storage::sync::BlockDevice`; async takes
@@ -1094,17 +820,6 @@ primitives in `io` and `exfat::io`, and the checkers `io::sync::check` and
   given a host file fails with `Unsupported` before writing.
   `hadris_storage::host::FileDevice` needs only `std` and implements the
   block-device contract of each enabled mode.
-
-```rust
-// 2.4 (website/docs/guides/async-io.md at tag v2.4.0)
-let volume = FatVolume::open(Cursor::new(image)).await?;
-```
-
-```rust
-// 3.0 (website/docs/guides/async-io.md)
-let dev = MemDevice::new(image, BlockSize::new(512).unwrap());
-let mut volume = hadris_fat::async_::FatFs::mount(dev, MountOptions::new()).await?;
-```
 
 More in [Use asynchronous I/O](../website/docs/guides/async-io.md).
 

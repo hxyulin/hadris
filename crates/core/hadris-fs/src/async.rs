@@ -34,7 +34,7 @@ mod api;
 #[doc(hidden)]
 pub use api::contract;
 #[cfg(feature = "alloc")]
-pub use api::{ContentReader, copy_tree};
+pub use api::{ContentReader, copy_tree, copy_tree_with_default_time};
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use api::{
     File, ReadDir, Volume, VolumeGuard, WalkDir, WalkDirEntry, read_tree, read_tree_with_options,
@@ -54,6 +54,9 @@ mod send {
     macro_rules! io_transform {
         ($($item:tt)*) => { hadris_macros::send_async! { $($item)* } };
     }
+
+    trait FileSystemPointer: crate::FileSystemPointer + Send + Sync {}
+    impl<P: crate::FileSystemPointer + Send + Sync> FileSystemPointer for P {}
 
     #[allow(clippy::duplicate_mod)]
     #[path = "api/filesystem.rs"]

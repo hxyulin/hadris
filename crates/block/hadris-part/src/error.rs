@@ -71,59 +71,43 @@ pub enum Detail {
 }
 
 impl Detail {
-    const fn description(self) -> &'static str {
-        match self {
-            Self::NoTable => "no partition table signature",
-            Self::MbrEntry => "invalid MBR partition entry",
-            Self::EbrChain => "invalid extended boot record chain",
-            Self::GptHeader => "invalid GPT header",
-            Self::GptHeaderCrc => "GPT header CRC mismatch",
-            Self::GptEntries => "invalid GPT partition entry array",
-            Self::GptEntriesCrc => "GPT partition entry array CRC mismatch",
-            Self::BlockSize => "unsupported or mismatched block size",
-            Self::Overlap => "partitions overlap",
-            Self::OutOfBounds => "partition outside the usable area",
-            Self::TableFull => "partition table is full",
-            Self::NoSuchPartition => "no such partition",
-            Self::Extended => "logical partitions need exactly one extended partition",
-            Self::ExtendedInUse => "extended partition holds logical partitions",
-            Self::Name => "invalid partition name",
-            Self::Mirror => "invalid hybrid MBR mirror",
-            Self::DiskTooSmall => "disk too small",
-            Self::FieldOverflow => "value does not fit a 32-bit MBR field",
-            Self::Kind => "partition kind does not fit the table",
-            Self::Flags => "flag not supported by the table",
-            Self::Size => "invalid partition size",
-            Self::Bootstrap => "boot code longer than 446 bytes",
-        }
-    }
-}
-
-impl Detail {
-    const ALL: [Self; 22] = [
-        Self::NoTable,
-        Self::MbrEntry,
-        Self::EbrChain,
-        Self::GptHeader,
-        Self::GptHeaderCrc,
-        Self::GptEntries,
-        Self::GptEntriesCrc,
-        Self::BlockSize,
-        Self::Overlap,
-        Self::OutOfBounds,
-        Self::TableFull,
-        Self::NoSuchPartition,
-        Self::Extended,
-        Self::ExtendedInUse,
-        Self::Name,
-        Self::Mirror,
-        Self::DiskTooSmall,
-        Self::FieldOverflow,
-        Self::Kind,
-        Self::Flags,
-        Self::Size,
-        Self::Bootstrap,
+    const DETAILS: [(Self, &'static str); 22] = [
+        (Self::NoTable, "no partition table signature"),
+        (Self::MbrEntry, "invalid MBR partition entry"),
+        (Self::EbrChain, "invalid extended boot record chain"),
+        (Self::GptHeader, "invalid GPT header"),
+        (Self::GptHeaderCrc, "GPT header CRC mismatch"),
+        (Self::GptEntries, "invalid GPT partition entry array"),
+        (
+            Self::GptEntriesCrc,
+            "GPT partition entry array CRC mismatch",
+        ),
+        (Self::BlockSize, "unsupported or mismatched block size"),
+        (Self::Overlap, "partitions overlap"),
+        (Self::OutOfBounds, "partition outside the usable area"),
+        (Self::TableFull, "partition table is full"),
+        (Self::NoSuchPartition, "no such partition"),
+        (
+            Self::Extended,
+            "logical partitions need exactly one extended partition",
+        ),
+        (
+            Self::ExtendedInUse,
+            "extended partition holds logical partitions",
+        ),
+        (Self::Name, "invalid partition name"),
+        (Self::Mirror, "invalid hybrid MBR mirror"),
+        (Self::DiskTooSmall, "disk too small"),
+        (Self::FieldOverflow, "value does not fit a 32-bit MBR field"),
+        (Self::Kind, "partition kind does not fit the table"),
+        (Self::Flags, "flag not supported by the table"),
+        (Self::Size, "invalid partition size"),
+        (Self::Bootstrap, "boot code longer than 446 bytes"),
     ];
+
+    const fn description(self) -> &'static str {
+        Self::DETAILS[self as usize - 1].1
+    }
 
     /// The detail a partition table operation recorded on `err`, if any.
     pub fn of<E>(err: &Error<E>) -> Option<Self> {
@@ -132,8 +116,8 @@ impl Detail {
 
     /// The detail `code` stands for, when it is one of this crate's codes.
     pub fn from_code(code: DetailCode) -> Option<Self> {
-        let code = code.code_in(DOMAIN)?;
-        Self::ALL.into_iter().find(|detail| *detail as u16 == code)
+        let index = usize::from(code.code_in(DOMAIN)?.checked_sub(1)?);
+        Self::DETAILS.get(index).map(|&(detail, _)| detail)
     }
 
     /// The code this detail is recorded with, in the `hadris-part` domain.
@@ -259,11 +243,11 @@ mod tests {
 
     #[test]
     fn details_round_trip_through_their_codes() {
-        for detail in Detail::ALL {
+        for (detail, _) in Detail::DETAILS {
             let err: Error<()> = Error::new(ErrorKind::Corrupt, "").with_detail(detail.code());
             assert_eq!(Detail::of(&err), Some(detail));
         }
-        let foreign = DetailCode::new("another-crate", Detail::ALL[0] as u16);
+        let foreign = DetailCode::new("another-crate", Detail::NoTable as u16);
         assert_eq!(Detail::from_code(foreign), None);
     }
 
@@ -293,7 +277,7 @@ mod tests {
             (Detail::Size, 21),
             (Detail::Bootstrap, 22),
         ];
-        assert_eq!(pinned.len(), Detail::ALL.len());
+        assert_eq!(pinned.len(), Detail::DETAILS.len());
         for (detail, number) in pinned {
             let code = DetailCode::new("hadris-part", number);
             assert_eq!(detail.code(), code);

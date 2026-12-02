@@ -26,8 +26,12 @@ impl ChainGuard {
     /// Records a move to `cluster`. `false` when the walk has come back to
     /// a cluster it passed, so the chain is cyclic.
     pub fn step(&mut self, cluster: u32) -> bool {
+        self.cycle_len(cluster).is_none()
+    }
+
+    pub(crate) fn cycle_len(&mut self, cluster: u32) -> Option<u32> {
         if cluster == self.mark {
-            return false;
+            return Some(self.steps + 1);
         }
         self.steps += 1;
         if self.steps == self.power {
@@ -35,7 +39,7 @@ impl ChainGuard {
             self.power = self.power.saturating_mul(2);
             self.steps = 0;
         }
-        true
+        None
     }
 }
 

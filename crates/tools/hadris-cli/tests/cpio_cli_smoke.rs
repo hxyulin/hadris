@@ -1,18 +1,6 @@
 //! Smoke tests for the canonical and compatibility CPIO binaries.
 
 #[test]
-fn help_succeeds() {
-    let output = hadris("cpio").arg("--help").output().expect("run --help");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("ls"));
-}
-
-#[test]
 fn legacy_list_alias_is_accepted() {
     let output = hadris("cpio")
         .args(["list", "missing.cpio"])

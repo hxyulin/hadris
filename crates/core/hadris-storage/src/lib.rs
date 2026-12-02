@@ -30,6 +30,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(any(feature = "async", all(feature = "sync", feature = "alloc")))]
+mod block_poll;
 #[cfg(any(feature = "sync", feature = "async"))]
 #[macro_use]
 mod byte_view;
@@ -40,11 +42,9 @@ mod error;
 mod geometry;
 #[cfg(feature = "std")]
 pub mod host;
-#[cfg(all(feature = "async", feature = "alloc"))]
+#[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 mod poll_cache;
-#[cfg(all(feature = "async", feature = "alloc"))]
-mod poll_read_ahead;
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 mod read_ahead;
 mod scratch;
 
@@ -66,6 +66,11 @@ mod scratch;
 /// ```
 pub mod sync;
 
+#[cfg(any(feature = "sync", feature = "async"))]
+#[doc(hidden)]
+pub use byte_view::ByteCursor;
+#[cfg(feature = "alloc")]
+pub use cache::BlockCache;
 pub use device::{MemBuffer, MemDevice, Partition, ReadOnly};
 pub use error::StreamDeviceError;
 pub use geometry::{BlockCount, BlockGeometry, BlockIndex, BlockRange, BlockSize};

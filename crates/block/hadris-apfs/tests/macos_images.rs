@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use hadris_apfs::sync::Container;
 use hadris_apfs::types::VolumeSuperblock;
@@ -25,36 +26,43 @@ fn hdiutil(args: &[&str]) {
 
 /// A temporary APFS image, deleted on drop.
 struct Image {
-    dir: PathBuf,
+    cleanup: Option<PathBuf>,
     path: PathBuf,
 }
 
 impl Drop for Image {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if let Some(dir) = &self.cleanup {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
-/// Detaches the image when population finishes or panics.
-struct Mounted<'a>(&'a Path);
-
-impl Drop for Mounted<'_> {
-    /// Retries while macOS still holds the new volume (Spotlight indexing),
-    /// then forces the detach.
-    fn drop(&mut self) {
-        let mount = self.0.to_str().unwrap();
-        for _ in 0..5 {
-            let detached = Command::new("hdiutil")
-                .args(["detach", "-quiet", mount])
-                .status()
-                .is_ok_and(|status| status.success());
-            if detached {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+fn detach(mount: &Path) -> Result<(), String> {
+    for _ in 0..5 {
+        let detached = Command::new("hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(mount)
+            .status()
+            .is_ok_and(|status| status.success());
+        if detached {
+            return Ok(());
         }
-        hdiutil(&["detach", "-quiet", "-force", mount]);
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
+    let location = mount.display();
+    let output = Command::new("hdiutil")
+        .args(["detach", "-force"])
+        .arg(mount)
+        .output()
+        .map_err(|error| format!("could not detach APFS fixture at {location}: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "could not detach APFS fixture at {location}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    ))
 }
 
 fn build(name: &str, fs_type: &str, populate: impl FnOnce(&Path, &Path)) -> Image {
@@ -64,26 +72,40 @@ fn build(name: &str, fs_type: &str, populate: impl FnOnce(&Path, &Path)) -> Imag
     let scratch = dir.join("scratch");
     fs::create_dir_all(&mount).unwrap();
     fs::create_dir_all(&scratch).unwrap();
-    let image = Image {
+    let mut image = Image {
         path: dir.join("image.dmg"),
-        dir,
+        cleanup: Some(dir),
     };
     let path = image.path.to_str().unwrap();
-    hdiutil(&[
-        "create", "-quiet", "-fs", fs_type, "-layout", "NONE", "-volname", name, "-size", "32m",
-        path,
-    ]);
-    hdiutil(&[
-        "attach",
-        "-quiet",
-        "-nobrowse",
-        "-mountpoint",
-        mount.to_str().unwrap(),
-        path,
-    ]);
-    let mounted = Mounted(&mount);
-    populate(&mount, &scratch);
-    drop(mounted);
+    {
+        // Concurrent disk image operations can stall the macOS formatter.
+        static DISK_IMAGES: Mutex<()> = Mutex::new(());
+        let _disk_images = DISK_IMAGES.lock().unwrap_or_else(PoisonError::into_inner);
+        hdiutil(&[
+            "create", "-quiet", "-fs", fs_type, "-layout", "NONE", "-volname", name, "-size",
+            "32m", path,
+        ]);
+        hdiutil(&[
+            "attach",
+            "-quiet",
+            "-nobrowse",
+            "-mountpoint",
+            mount.to_str().unwrap(),
+            path,
+        ]);
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| populate(&mount, &scratch)));
+        if let Err(error) = detach(&mount) {
+            image.cleanup = None;
+            if result.is_ok() {
+                panic!("{error}");
+            }
+            eprintln!("{error}");
+        }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
     let check = Command::new("/sbin/fsck_apfs")
         .arg("-n")
         .arg(&image.path)

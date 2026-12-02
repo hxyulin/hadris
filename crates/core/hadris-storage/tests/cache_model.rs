@@ -76,6 +76,18 @@ struct Counting {
     inner: MemDevice<Vec<u8>>,
     reads: usize,
     writes: usize,
+    refuse_writes: bool,
+}
+
+impl Default for Counting {
+    fn default() -> Self {
+        Self {
+            inner: device(),
+            reads: 0,
+            writes: 0,
+            refuse_writes: false,
+        }
+    }
 }
 
 impl hadris_io::ErrorType for Counting {
@@ -116,6 +128,9 @@ mod sync {
             buf: &[u8],
         ) -> Result<(), Error<Self::Error>> {
             self.writes += 1;
+            if self.refuse_writes {
+                return Err(hadris_io::ErrorKind::ReadOnly.into());
+            }
             self.inner.write_blocks(first, buf)
         }
     }
@@ -130,12 +145,55 @@ mod sync {
     }
 
     #[test]
+    fn refused_eviction_keeps_the_loaded_run() {
+        let mut cache = Cache::new(Counting::default(), 3);
+        for index in [7, 2, 3, 4] {
+            cache
+                .write_blocks(BlockIndex::new(index), &[9; BLOCK])
+                .unwrap();
+        }
+        cache.get_mut().refuse_writes = true;
+
+        let mut buf = [0; 2 * BLOCK];
+        cache.read_blocks(BlockIndex::new(0), &mut buf).unwrap();
+        assert_eq!(buf, device().get_ref()[..2 * BLOCK]);
+        assert_eq!(cache.get_ref().reads, 1);
+        assert!(cache.is_dirty());
+    }
+
+    #[test]
+    fn invalid_sync_requests_reach_the_device() {
+        use hadris_io::ErrorKind;
+
+        let mut cache = Cache::new(Counting::default(), 4);
+        let first = BlockIndex::new(0);
+        assert_eq!(
+            cache
+                .read_blocks(first, &mut [0; BLOCK - 1])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput,
+        );
+        assert_eq!(cache.get_ref().reads, 1);
+
+        cache.write_blocks(first, &[1; BLOCK]).unwrap();
+        cache.write_blocks(first, &[2; BLOCK]).unwrap();
+        assert!(cache.is_dirty());
+        assert_eq!(
+            cache
+                .write_blocks(first, &[3; BLOCK + 1])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput,
+        );
+        assert_eq!(cache.get_ref().writes, 3);
+        assert!(!cache.is_dirty());
+        assert_eq!(&cache.get_ref().inner.get_ref()[..BLOCK], &[2; BLOCK]);
+    }
+
+    #[test]
     fn flush_writes_each_dirty_run_once() {
-        let counting = Counting {
-            inner: device(),
-            reads: 0,
-            writes: 0,
-        };
+        let counting = Counting::default();
         let mut cache = Cache::new(counting, 32);
         cache.write_blocks(BlockIndex::new(0), &[1; BLOCK]).unwrap();
         for index in (4..12).chain(20..23) {
@@ -151,11 +209,7 @@ mod sync {
 
     #[test]
     fn misses_are_read_in_runs_and_large_requests_bypass() {
-        let counting = Counting {
-            inner: device(),
-            reads: 0,
-            writes: 0,
-        };
+        let counting = Counting::default();
         let mut cache = Cache::new(counting, 16);
         let mut buf = [0; 8 * BLOCK];
         cache
@@ -211,11 +265,7 @@ mod sync {
 
     #[test]
     fn byte_view_reads_a_partial_block_once() {
-        let mut view = ByteView::new(Counting {
-            inner: device(),
-            reads: 0,
-            writes: 0,
-        });
+        let mut view = ByteView::new(Counting::default());
         let mut byte = [0; 1];
         for offset in 0..BLOCK as u64 {
             view.read_at(offset, &mut byte).unwrap();
@@ -255,13 +305,25 @@ mod async_ {
     fn cache_matches_a_plain_device() {
         model_test!(block_on);
     }
+
+    #[test]
+    fn refused_eviction_rereads_the_rest_of_the_run() {
+        let mut cache = Cache::new(Counting::default(), 3);
+        for index in [7, 2, 3, 4] {
+            block_on(cache.write_blocks(BlockIndex::new(index), &[9; BLOCK])).unwrap();
+        }
+        cache.get_mut().refuse_writes = true;
+
+        let mut buf = [0; 2 * BLOCK];
+        block_on(cache.read_blocks(BlockIndex::new(0), &mut buf)).unwrap();
+        assert_eq!(buf, device().get_ref()[..2 * BLOCK]);
+        assert_eq!(cache.get_ref().reads, 2);
+        assert!(cache.is_dirty());
+    }
+
     #[test]
     fn flush_writes_each_dirty_run_once() {
-        let counting = Counting {
-            inner: device(),
-            reads: 0,
-            writes: 0,
-        };
+        let counting = Counting::default();
         let mut cache = Cache::new(counting, 32);
         block_on(cache.write_blocks(BlockIndex::new(0), &[1; BLOCK])).unwrap();
         for index in (4..12).chain(20..23) {
@@ -275,11 +337,7 @@ mod async_ {
 
     #[test]
     fn misses_are_read_in_runs_and_large_requests_bypass() {
-        let counting = Counting {
-            inner: device(),
-            reads: 0,
-            writes: 0,
-        };
+        let counting = Counting::default();
         let mut cache = Cache::new(counting, 16);
         let mut buf = [0; 8 * BLOCK];
         block_on(cache.read_blocks(BlockIndex::new(0), &mut buf[..BLOCK])).unwrap();
@@ -331,11 +389,7 @@ mod async_ {
 
     #[test]
     fn byte_view_reads_a_partial_block_once() {
-        let mut view = ByteView::new(Counting {
-            inner: device(),
-            reads: 0,
-            writes: 0,
-        });
+        let mut view = ByteView::new(Counting::default());
         let mut byte = [0; 1];
         for offset in 0..BLOCK as u64 {
             block_on(view.read_at(offset, &mut byte)).unwrap();
@@ -392,6 +446,9 @@ impl hadris_storage::async_::BlockDevice for Counting {
         buf: &[u8],
     ) -> core::task::Poll<Result<(), hadris_io::Error<Self::Error>>> {
         self.writes += 1;
+        if self.refuse_writes {
+            return core::task::Poll::Ready(Err(hadris_io::ErrorKind::ReadOnly.into()));
+        }
         hadris_storage::async_::BlockDevice::poll_write_blocks(
             &mut self.inner,
             state,

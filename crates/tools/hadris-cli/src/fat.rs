@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{Ancestors, Device, Locate, Target, format_size, join, read_source};
-use crate::vfs::{self, list_dir, resolve};
+use crate::common::{Device, Locate, Target, build_time, format_size, read_source};
+use crate::vfs::{self, WalkEvent, list_dir, resolve, walk_listed, with_node};
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use hadris::ImageFormat;
+use hadris::sync::AnyFs;
 use hadris_fat::exfat::sync::ExFatFs;
 use hadris_fat::sync::FatFs;
 use hadris_fat::{CacheOptions, FatKind, exfat};
@@ -15,9 +16,8 @@ use hadris_storage::host::FileDevice;
 use hadris_storage::sync::BlockDevice;
 
 use hadris_fs::TreeEntry;
-use hadris_fs::host;
 use hadris_fs::sync::{FileSystem, copy_tree};
-use hadris_fs::{Clock, FileType, Finding, MountError, MountOptions, SystemClock};
+use hadris_fs::{FileType, Finding, Metadata, MountError, MountOptions, SystemClock};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -211,16 +211,14 @@ pub fn run(cli: Args) -> Result<()> {
     match cli.command {
         Commands::Info { image } => cmd_info(&image),
         Commands::Stat { image } => cmd_stat(&image),
-        Commands::Ls { image, path, long } => {
-            with_fs!(&mut open(&image)?, fs => vfs::ls(fs, &path, long))
-        }
+        Commands::Ls { image, path, long } => vfs::ls(&mut open(&image)?, &path, long),
         Commands::Tree { image, path, depth } => {
-            with_fs!(&mut open(&image)?, fs => cmd_tree(fs, &path, depth))
+            vfs::print_tree(&mut open(&image)?, &path, depth, vfs::TreeStyle::Fat)
         }
         Commands::Fragmentation { image, top } => cmd_fragmentation(&image, top),
         Commands::Verify { image, verbose } => cmd_verify(&image, verbose),
         Commands::Chain { image, file_path } => cmd_chain(&image, &file_path),
-        Commands::Cat { image, path } => with_fs!(&mut open(&image)?, fs => vfs::cat(fs, &path)),
+        Commands::Cat { image, path } => vfs::cat(&mut open(&image)?, &path),
         Commands::Extract {
             image,
             output,
@@ -231,14 +229,15 @@ pub fn run(cli: Args) -> Result<()> {
                 image.device()?,
                 cache.read_ahead_blocks.unwrap_or(0),
             );
-            match mount(dev, &image)? {
-                Volume::ExFat(_) if cache.fat_only() => {
+            match *mount(dev, &image)? {
+                AnyFs::ExFat(_) if cache.fat_only() => {
                     bail!("FAT cache settings apply to FAT12/16/32 images, not exFAT")
                 }
-                Volume::ExFat(fs) => vfs::extract(*fs, &output, path.as_deref()),
-                Volume::Fat(fs) => {
+                AnyFs::ExFat(fs) => vfs::extract(fs, &output, path.as_deref()),
+                AnyFs::Fat(fs) => {
                     vfs::extract(fs.with_cache(cache.options()), &output, path.as_deref())
                 }
+                _ => unreachable!("mount selects only FAT and exFAT"),
             }
         }
         Commands::Create {
@@ -251,22 +250,7 @@ pub fn run(cli: Args) -> Result<()> {
     }
 }
 
-/// A mounted FAT12/16/32 or exFAT volume.
-enum Volume<D = Device> {
-    Fat(Box<FatFs<D>>),
-    ExFat(Box<ExFatFs<D>>),
-}
-
-/// Runs `$body` with `$fs` bound to `&mut` the driver of a `&mut Volume`.
-macro_rules! with_fs {
-    ($volume:expr, $fs:ident => $body:expr) => {
-        match $volume {
-            Volume::Fat($fs) => $body,
-            Volume::ExFat($fs) => $body,
-        }
-    };
-}
-use with_fs;
+type Volume<D = Device> = Box<AnyFs<D>>;
 
 /// Mounts the FAT12/16/32 or exFAT volume [`detect`](hadris::sync::detect)
 /// finds on `dev`. With `--backup-boot`, a device whose primary boot sector
@@ -279,28 +263,21 @@ fn mount<D: BlockDevice<Error = std::io::Error>>(mut dev: D, image: &Image) -> R
         .iter()
         .map(|candidate| candidate.format())
         .find(|format| matches!(format, ImageFormat::Fat(_) | ImageFormat::ExFat));
-    match format {
+    let (dev, context) = match format {
         Some(ImageFormat::ExFat) => {
-            let fs = ExFatFs::mount(dev, options)
+            return ExFatFs::mount(dev, options)
+                .map(AnyFs::ExFat)
+                .map(Box::new)
                 .map_err(MountError::into_error)
-                .context("Failed to parse exFAT filesystem")?;
-            Ok(Volume::ExFat(Box::new(fs)))
+                .context("Failed to parse exFAT filesystem");
         }
-        Some(_) => {
-            let fs = FatFs::mount(dev, options)
-                .map_err(MountError::into_error)
-                .context("Failed to parse FAT filesystem")?;
-            Ok(Volume::Fat(Box::new(fs)))
-        }
+        Some(_) => (dev, "Failed to parse FAT filesystem"),
         None if image.backup_boot => {
             let dev = match ExFatFs::mount(dev, options.clone()) {
-                Ok(fs) => return Ok(Volume::ExFat(Box::new(fs))),
+                Ok(fs) => return Ok(Box::new(AnyFs::ExFat(fs))),
                 Err(err) => err.into_parts().1,
             };
-            let fs = FatFs::mount(dev, options)
-                .map_err(MountError::into_error)
-                .context("No valid exFAT or FAT32 backup boot sector")?;
-            Ok(Volume::Fat(Box::new(fs)))
+            (dev, "No valid exFAT or FAT32 backup boot sector")
         }
         None if found
             .iter()
@@ -312,7 +289,12 @@ fn mount<D: BlockDevice<Error = std::io::Error>>(mut dev: D, image: &Image) -> R
             )
         }
         None => bail!("No FAT or exFAT volume in {}", image.image.display()),
-    }
+    };
+    FatFs::mount(dev, options)
+        .map(AnyFs::Fat)
+        .map(Box::new)
+        .map_err(MountError::into_error)
+        .context(context)
 }
 
 /// Mounts an image read-only as FAT12/16/32 or exFAT, whichever
@@ -323,15 +305,20 @@ fn open(image: &Image) -> Result<Volume> {
 
 /// The boot sector the volume was mounted from.
 fn boot_sector(volume: &mut Volume, image: &Image) -> Result<[u8; 512]> {
-    let at = match &*volume {
-        Volume::Fat(fs) if image.backup_boot && fs.info().kind() == FatKind::Fat32 => {
+    let at = match volume.as_ref() {
+        AnyFs::Fat(fs) if image.backup_boot && fs.info().kind() == FatKind::Fat32 => {
             6 * u64::from(fs.info().sector_size())
         }
-        Volume::ExFat(fs) if image.backup_boot => 12 * fs.info().sector_size(),
+        AnyFs::ExFat(fs) if image.backup_boot => 12 * fs.info().sector_size(),
         _ => 0,
     };
     let mut sector = [0u8; 512];
-    with_fs!(volume, fs => fs.read_raw(at, &mut sector)).context("Failed to read boot sector")?;
+    match volume.as_mut() {
+        AnyFs::Fat(fs) => fs.read_raw(at, &mut sector),
+        AnyFs::ExFat(fs) => fs.read_raw(at, &mut sector),
+        _ => unreachable!("mount selects only FAT and exFAT"),
+    }
+    .context("Failed to read boot sector")?;
     Ok(sector)
 }
 
@@ -370,22 +357,20 @@ fn fat_boot(sector: &[u8; 512], kind: FatKind) -> FatBoot {
 fn volume_label(volume: &mut Volume, sector: &[u8; 512]) -> Result<String> {
     const MESSAGE: &str = "Failed to read root directory from image (image may be truncated)";
     let mut buf = [0u8; 64];
-    let label =
-        with_fs!(&mut *volume, fs => fs.label(&mut buf).map(|label| label.map(str::to_string)))
-            .context(MESSAGE)?;
-    match volume {
-        Volume::Fat(fs) => match label {
+    let label = volume.label(&mut buf).context(MESSAGE)?.map(str::to_string);
+    match volume.image_format() {
+        ImageFormat::Fat(kind) => match label {
             Some(label) if !label.is_empty() && label != "NO NAME" => Ok(label),
-            _ => Ok(fat_boot(sector, fs.info().kind()).label),
+            _ => Ok(fat_boot(sector, kind).label),
         },
-        Volume::ExFat(_) => Ok(label.unwrap_or_default()),
+        _ => Ok(label.unwrap_or_default()),
     }
 }
 
 fn type_name<D: BlockDevice>(volume: &Volume<D>) -> String {
-    match volume {
-        Volume::Fat(fs) => format!("{:?}", fs.info().kind()),
-        Volume::ExFat(_) => "exFAT".to_string(),
+    match volume.image_format() {
+        ImageFormat::Fat(kind) => format!("{kind:?}"),
+        _ => "exFAT".to_string(),
     }
 }
 
@@ -393,10 +378,10 @@ fn cmd_info(image: &Image) -> Result<()> {
     let mut volume = open(image)?;
     let sector = boot_sector(&mut volume, image)?;
     let label = volume_label(&mut volume, &sector)?;
-    let stats = with_fs!(&mut volume, fs => fs.statfs()).context("Failed to read the volume")?;
+    let stats = volume.statfs().context("Failed to read the volume")?;
 
-    match &volume {
-        Volume::Fat(fs) => {
+    match volume.as_ref() {
+        AnyFs::Fat(fs) => {
             let boot = fat_boot(&sector, fs.info().kind());
             println!("FAT Filesystem Information");
             println!("==========================");
@@ -410,7 +395,7 @@ fn cmd_info(image: &Image) -> Result<()> {
             println!("FS Type String:  {}", boot.fs_type);
             println!("Cluster Size:    {} bytes", stats.block_size());
         }
-        Volume::ExFat(fs) => {
+        AnyFs::ExFat(fs) => {
             let boot: hadris_fat_raw::exfat::BootSector = bytemuck::pod_read_unaligned(&sector);
             let revision = boot.file_system_revision.get();
             let flags = boot.volume_flags.get();
@@ -434,6 +419,7 @@ fn cmd_info(image: &Image) -> Result<()> {
                 }
             );
         }
+        _ => unreachable!("mount selects only FAT and exFAT"),
     }
     println!("Total Clusters:  {}", stats.total_blocks());
     Ok(())
@@ -447,34 +433,20 @@ fn percent(part: u64, total: u64) -> f64 {
     }
 }
 
-/// Files and directories below `path`, counting `path` as a directory.
-fn count_tree<D: FileSystem>(
-    fs: &mut D,
-    path: &str,
-    ancestors: &mut Ancestors,
-    files: &mut u64,
-    dirs: &mut u64,
-) -> Result<()> {
-    *dirs += 1;
-    for (name, meta, node) in list_dir(fs, path)? {
-        match meta.file_type() {
-            FileType::Dir => {
-                let child = join(path, &name);
-                ancestors.enter(node, &child)?;
-                count_tree(fs, &child, ancestors, files, dirs)?;
-                ancestors.leave();
+fn walk_volume(fs: &mut Volume, mut visit: impl FnMut(&str, &Metadata)) -> Result<()> {
+    let root = fs.root();
+    walk_listed(
+        fs,
+        root,
+        |fs, _, path| list_dir(fs, path),
+        |_, path, event| {
+            match event {
+                WalkEvent::Entry { entry, .. } => visit(path, &entry.meta),
+                WalkEvent::ListError(error) | WalkEvent::AncestorError(error) => return Err(error),
             }
-            _ => *files += 1,
-        }
-    }
-    Ok(())
-}
-
-/// The directories a recursive walk starts from: the node at `path`.
-fn walk_root<D: FileSystem>(fs: &mut D, path: &str) -> Result<Ancestors> {
-    let node = resolve(fs, path)?;
-    fs.forget(node, 1);
-    Ok(Ancestors::new(node))
+            Ok(())
+        },
+    )
 }
 
 /// Checks the image with the checker of its kind, and returns each finding
@@ -486,10 +458,11 @@ fn check_image(image: &Image, volume: &Volume, clusters: u64) -> Result<Vec<Stri
     let mut note = |finding: &Finding<'_>| {
         findings.push(format!("{finding} [{:?}]", finding.severity()));
     };
-    match volume {
-        Volume::Fat(_) => hadris_fat::sync::check(&mut dev, &mut scratch, &mut note)?,
-        Volume::ExFat(_) => exfat::sync::check(&mut dev, &mut scratch, &mut note)?,
-    };
+    if volume.image_format() == ImageFormat::ExFat {
+        exfat::sync::check(&mut dev, &mut scratch, &mut note)?;
+    } else {
+        hadris_fat::sync::check(&mut dev, &mut scratch, &mut note)?;
+    }
     Ok(findings)
 }
 
@@ -497,10 +470,16 @@ fn cmd_stat(image: &Image) -> Result<()> {
     let mut volume = open(image)?;
     let sector = boot_sector(&mut volume, image)?;
     let label = volume_label(&mut volume, &sector)?;
-    let stats = with_fs!(&mut volume, fs => fs.statfs()).context("Failed to gather statistics")?;
-    let (mut files, mut directories) = (0, 0);
-    with_fs!(&mut volume, fs => walk_root(fs, "/").and_then(|mut ancestors| count_tree(fs, "/", &mut ancestors, &mut files, &mut directories)))
-        .context("Failed to scan the filesystem")?;
+    let stats = volume.statfs().context("Failed to gather statistics")?;
+    let (mut files, mut directories) = (0u64, 1u64);
+    walk_volume(&mut volume, |_, meta| {
+        if meta.file_type().is_dir() {
+            directories += 1;
+        } else {
+            files += 1;
+        }
+    })
+    .context("Failed to scan the filesystem")?;
     let cluster_size = u64::from(stats.block_size());
     let total = stats.total_bytes();
     let used = stats.used_blocks() * cluster_size;
@@ -523,16 +502,13 @@ fn cmd_stat(image: &Image) -> Result<()> {
         "  Total Capacity:    {} ({total} bytes)",
         format_size(total)
     );
-    println!(
-        "  Used Space:        {} ({:.1}%)",
-        format_size(used),
-        percent(used, total)
-    );
-    println!(
-        "  Free Space:        {} ({:.1}%)",
-        format_size(free),
-        percent(free, total)
-    );
+    for (label, bytes) in [("Used", used), ("Free", free)] {
+        println!(
+            "  {label} Space:        {} ({:.1}%)",
+            format_size(bytes),
+            percent(bytes, total)
+        );
+    }
     println!();
     println!("File System Contents:");
     println!("  Files:             {files}");
@@ -541,114 +517,42 @@ fn cmd_stat(image: &Image) -> Result<()> {
     Ok(())
 }
 
-fn cmd_tree<D: FileSystem>(fs: &mut D, path: &str, max_depth: Option<usize>) -> Result<()> {
-    println!("{path}");
-    let mut ancestors = walk_root(fs, path)?;
-    print_tree(fs, path, &mut ancestors, "", max_depth, 0)
-}
-
-fn print_tree<D: FileSystem>(
-    fs: &mut D,
-    path: &str,
-    ancestors: &mut Ancestors,
-    prefix: &str,
-    max_depth: Option<usize>,
-    current_depth: usize,
-) -> Result<()> {
-    if max_depth.is_some_and(|max| current_depth >= max) {
-        return Ok(());
-    }
-
-    let entries = list_dir(fs, path)?;
-    let count = entries.len();
-    for (i, (name, meta, node)) in entries.into_iter().enumerate() {
-        let is_last = i == count - 1;
-        let connector = if is_last { "└── " } else { "├── " };
-
-        if meta.file_type().is_dir() {
-            println!("{prefix}{connector}{name}/");
-            let new_prefix = if is_last {
-                format!("{prefix}    ")
-            } else {
-                format!("{prefix}│   ")
-            };
-            let child = join(path, &name);
-            ancestors.enter(node, &child)?;
-            print_tree(
-                fs,
-                &child,
-                ancestors,
-                &new_prefix,
-                max_depth,
-                current_depth + 1,
-            )?;
-            ancestors.leave();
-        } else {
-            println!("{prefix}{connector}{name}");
-        }
-    }
-    Ok(())
-}
-
-/// Every file below `path`, with its path and size.
-fn walk_files<D: FileSystem>(
-    fs: &mut D,
-    path: &str,
-    ancestors: &mut Ancestors,
-    out: &mut Vec<(String, u64)>,
-) -> Result<()> {
-    for (name, meta, node) in list_dir(fs, path)? {
-        let child = join(path, &name);
-        match meta.file_type() {
-            FileType::Dir => {
-                ancestors.enter(node, &child)?;
-                walk_files(fs, &child, ancestors, out)?;
-                ancestors.leave();
-            }
-            _ => out.push((child, meta.len())),
-        }
-    }
-    Ok(())
-}
-
 /// The clusters of the file or directory at `path`, from its extents.
 fn cluster_chain(volume: &mut Volume, path: &str) -> Result<Vec<u32>> {
-    let node = with_fs!(&mut *volume, fs => resolve(&mut **fs, path))?;
-    let (heap, size) = match &*volume {
-        Volume::Fat(fs) => (fs.info().data_start(), fs.info().cluster_size() as u64),
-        Volume::ExFat(fs) => (fs.info().heap_start(), fs.info().cluster_size()),
+    let node = resolve(volume, path)?;
+    let (heap, size) = match volume.as_ref() {
+        AnyFs::Fat(fs) => (fs.info().data_start(), u64::from(fs.info().cluster_size())),
+        AnyFs::ExFat(fs) => (fs.info().heap_start(), fs.info().cluster_size()),
+        _ => unreachable!("mount selects only FAT and exFAT"),
     };
-    let mut chain: Vec<u32> = Vec::new();
-    let mut out = [hadris_fs::Extent::new(0, 0); 16];
-    let mut from = 0;
-    let mut outside = false;
-    let result = 'extents: loop {
-        let n = match with_fs!(&mut *volume, fs => fs.extents(node, from, &mut out)) {
-            Ok(0) => break Ok(()),
-            Ok(n) => n,
-            Err(err) => break Err(err),
-        };
-        for extent in &out[..n] {
-            if extent.offset() < heap {
-                outside = true;
-                break 'extents Ok(());
+    with_node(volume, node, |volume, node| {
+        let mut chain = Vec::new();
+        let mut out = [hadris_fs::Extent::new(0, 0); 16];
+        let mut from = 0;
+        loop {
+            let n = volume
+                .extents(node, from, &mut out)
+                .with_context(|| format!("Failed to read cluster chain of {path}"))?;
+            if n == 0 {
+                return Ok(chain);
             }
-            let first = (extent.offset() - heap) / size + 2;
-            let last = (extent.end() - 1 - heap) / size + 2;
-            for cluster in first..=last {
-                if chain.last() != Some(&(cluster as u32)) {
-                    chain.push(cluster as u32);
+            for extent in &out[..n] {
+                if extent.offset() < heap {
+                    bail!(
+                        "{path} is the fixed FAT12/16 root directory, which has no cluster chain"
+                    );
                 }
+                let first = (extent.offset() - heap) / size + 2;
+                let last = (extent.end() - 1 - heap) / size + 2;
+                for cluster in first..=last {
+                    if chain.last() != Some(&(cluster as u32)) {
+                        chain.push(cluster as u32);
+                    }
+                }
+                from = extent.file_offset() + extent.len();
             }
-            from = extent.file_offset() + extent.len();
         }
-    };
-    with_fs!(&mut *volume, fs => fs.forget(node, 1));
-    result.with_context(|| format!("Failed to read cluster chain of {path}"))?;
-    if outside {
-        bail!("{path} is the fixed FAT12/16 root directory, which has no cluster chain");
-    }
-    Ok(chain)
+    })
 }
 
 /// The number of contiguous runs in a chain.
@@ -665,8 +569,12 @@ fn count_fragments(chain: &[u32]) -> u32 {
 fn cmd_fragmentation(image: &Image, top: usize) -> Result<()> {
     let mut volume = open(image)?;
     let mut files = Vec::new();
-    with_fs!(&mut volume, fs => walk_root(fs, "/").and_then(|mut ancestors| walk_files(fs, "/", &mut ancestors, &mut files)))
-        .context("Failed to analyze fragmentation")?;
+    walk_volume(&mut volume, |path, meta| {
+        if !meta.file_type().is_dir() {
+            files.push((path.to_owned(), meta.len()));
+        }
+    })
+    .context("Failed to analyze fragmentation")?;
 
     let mut report = Vec::with_capacity(files.len());
     for (path, size) in files {
@@ -685,11 +593,6 @@ fn cmd_fragmentation(image: &Image, top: usize) -> Result<()> {
         f64::from(total_fragments) / f64::from(total_files)
     };
     report.sort_by(|a, b| b.0.cmp(&a.0));
-    let most_fragmented: Vec<_> = report
-        .into_iter()
-        .filter(|(fragments, ..)| *fragments > 1)
-        .take(top)
-        .collect();
 
     println!("Fragmentation Analysis");
     println!("======================");
@@ -702,11 +605,15 @@ fn cmd_fragmentation(image: &Image, top: usize) -> Result<()> {
     println!("Average Fragments/File:  {average:.2}");
     println!("Total Fragments:         {total_fragments}");
 
-    if !most_fragmented.is_empty() {
+    if top != 0 && report.first().is_some_and(|(fragments, ..)| *fragments > 1) {
         println!();
         println!("Most Fragmented Files:");
         println!("----------------------");
-        for (fragments, size, path) in &most_fragmented {
+        for (fragments, size, path) in report
+            .iter()
+            .take_while(|(fragments, ..)| *fragments > 1)
+            .take(top)
+        {
             println!(
                 "  {:>4} fragments  {:>10}  {}",
                 fragments,
@@ -721,8 +628,9 @@ fn cmd_fragmentation(image: &Image, top: usize) -> Result<()> {
 
 fn cmd_verify(image: &Image, verbose: bool) -> Result<()> {
     let mut volume = open(image)?;
-    let stats =
-        with_fs!(&mut volume, fs => fs.statfs()).context("Failed to read the allocation table")?;
+    let stats = volume
+        .statfs()
+        .context("Failed to read the allocation table")?;
     let findings = check_image(image, &volume, stats.total_blocks() + 2)
         .context("Failed to verify filesystem")?;
 
@@ -766,13 +674,9 @@ fn print_chain(chain: &[u32], offset: usize) {
 
 fn cmd_chain(image: &Image, file_path: &str) -> Result<()> {
     let mut volume = open(image)?;
-    let meta = with_fs!(&mut volume, fs => {
-        let node = resolve(&mut **fs, file_path)?;
-        let meta = fs.stat(node);
-        fs.forget(node, 1);
-        meta
-    })
-    .with_context(|| format!("Failed to read metadata of {file_path}"))?;
+    let node = resolve(&mut volume, file_path)?;
+    let meta = with_node(&mut volume, node, FileSystem::stat)
+        .with_context(|| format!("Failed to read metadata of {file_path}"))?;
     let chain = cluster_chain(&mut volume, file_path)?;
     if chain.is_empty() {
         println!("File '{file_path}' has no cluster chain (empty file)");
@@ -841,7 +745,7 @@ fn format_image(
     fat_type: KindArg,
     label: &str,
 ) -> Result<Volume<FileDevice>> {
-    let time = host::source_date_epoch()?.unwrap_or_else(|| SystemClock.now());
+    let time = build_time()?;
     let mount = MountOptions::new().with_clock(&SystemClock);
     if fat_type == KindArg::Exfat {
         let label = exfat::VolumeLabel::new(label)
@@ -849,7 +753,7 @@ fn format_image(
         let options = exfat::ExFatOptions::new().with_label(label).with_time(time);
         exfat::sync::format(&mut file, &options)?;
         let fs = ExFatFs::mount(file, mount).context("Failed to mount the formatted image")?;
-        return Ok(Volume::ExFat(Box::new(fs)));
+        return Ok(Box::new(AnyFs::ExFat(fs)));
     }
     let label = hadris_fat::VolumeLabel::new(label)
         .map_err(|kind| anyhow::anyhow!("Invalid volume label {label:?}: {kind}"))?;
@@ -866,7 +770,7 @@ fn format_image(
     }
     hadris_fat::sync::format(&mut file, &options)?;
     let fs = FatFs::mount(file, mount).context("Failed to mount the formatted image")?;
-    Ok(Volume::Fat(Box::new(fs)))
+    Ok(Box::new(AnyFs::Fat(fs)))
 }
 
 fn cmd_create(
@@ -897,13 +801,11 @@ fn cmd_create(
         )
     })?;
     let kind = type_name(&volume);
-    with_fs!(&mut volume, fs => {
-        let root = fs.root();
-        copy_tree(&tree, &mut *fs, root).with_context(
-            || "Failed to import source tree; increase --size if the image is out of space",
-        )?;
-        fs.sync().context("Failed to write the image")?;
-    });
+    let root = volume.root();
+    copy_tree(&tree, &mut volume, root).with_context(
+        || "Failed to import source tree; increase --size if the image is out of space",
+    )?;
+    volume.sync().context("Failed to write the image")?;
     drop(volume);
     pending
         .commit(file)

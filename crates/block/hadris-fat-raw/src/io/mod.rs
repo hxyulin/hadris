@@ -312,6 +312,14 @@ impl Held {
     pub fn set_extra(&mut self, extra: u32) {
         self.extra = extra;
     }
+
+    pub(crate) fn record_cluster(&mut self, cluster: u32) {
+        if self.head == 0 {
+            self.head = cluster;
+        } else {
+            self.extra = cluster;
+        }
+    }
 }
 
 /// A position in a cluster chain: the cluster at index `index`, reached by
@@ -438,6 +446,43 @@ impl DirWalk {
     }
 }
 
+/// The data clusters in allocation order, starting at the current hint.
+#[derive(Clone, Copy)]
+pub(crate) struct ClusterOrder {
+    start: u32,
+    pub(crate) last: u32,
+}
+
+impl ClusterOrder {
+    pub(crate) fn new(hint: u32, last: u32) -> Self {
+        Self {
+            start: hint.clamp(FIRST_DATA_CLUSTER, last),
+            last,
+        }
+    }
+
+    pub(crate) fn len(self) -> u32 {
+        self.last - FIRST_DATA_CLUSTER + 1
+    }
+
+    pub(crate) fn at(self, step: u32) -> u32 {
+        let before_wrap = self.last - self.start + 1;
+        if step < before_wrap {
+            self.start + step
+        } else {
+            FIRST_DATA_CLUSTER + (step - before_wrap)
+        }
+    }
+
+    pub(crate) fn after(self, cluster: u32) -> u32 {
+        if cluster == self.last {
+            FIRST_DATA_CLUSTER
+        } else {
+            cluster + 1
+        }
+    }
+}
+
 /// Clusters whose entries share a device block, as bits from `base`.
 pub(crate) struct ClusterGroup {
     base: u32,
@@ -521,6 +566,8 @@ pub mod sync {
     mod block;
     #[path = "check.rs"]
     mod check;
+    #[path = "check_chain.rs"]
+    pub(crate) mod check_chain;
     #[path = "fat.rs"]
     mod fat;
 
@@ -550,6 +597,8 @@ pub mod async_ {
     mod block;
     #[path = "check.rs"]
     mod check;
+    #[path = "check_chain.rs"]
+    pub(crate) mod check_chain;
     #[path = "fat.rs"]
     mod fat;
 
@@ -565,7 +614,18 @@ pub mod async_ {
 
 #[cfg(test)]
 mod group_tests {
-    use super::ClusterGroup;
+    use super::{ClusterGroup, ClusterOrder};
+
+    #[test]
+    fn cluster_order_wraps_without_overflow_on_a_large_exfat_heap() {
+        let last = 0xffff_fff6;
+        let order = ClusterOrder::new(last - 1, last);
+        assert_eq!(order.at(0), last - 1);
+        assert_eq!(order.at(1), last);
+        assert_eq!(order.at(2), 2);
+        assert_eq!(order.at(order.len() - 1), last - 2);
+        assert_eq!(order.after(last), 2);
+    }
 
     #[test]
     fn sparse_groups_iterate_only_members_in_order() {

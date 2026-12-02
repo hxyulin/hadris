@@ -16,6 +16,19 @@ pub(crate) const FIRST_LOGICAL: usize = 4;
 /// The most logical partitions followed in an EBR chain.
 pub(crate) const MAX_LOGICAL: usize = 256;
 
+pub(crate) fn extended_slot(entries: &[RawMbrEntry; 4]) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| crate::MbrType::new(entry.kind).is_extended())
+}
+
+/// The extended partition's first block and exclusive end.
+pub(crate) fn extended_range(entries: &[RawMbrEntry; 4]) -> Option<(u64, u64)> {
+    let entry = &entries[extended_slot(entries)?];
+    let start = u64::from(entry.start_lba());
+    Some((start, start + u64::from(entry.sector_count())))
+}
+
 /// Block sizes must be powers of two of at least 512 bytes, so a GPT
 /// entry's first 128 bytes never straddle a block.
 pub(crate) fn check_block_size(size: BlockSize) -> Result<(), TableError> {

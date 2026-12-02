@@ -6,7 +6,6 @@ use hadris_fs::{
     FsResult, FsStats, Metadata, MountError, MountOptions, Name, NodeId, OpenMode, Owner,
     Permissions, Stored,
 };
-use hadris_storage::BlockIndex;
 
 use super::FileSystem;
 use super::storage::BlockDevice;
@@ -63,29 +62,7 @@ pub(crate) async fn read_bytes<D: BlockDevice>(
     if end > len {
         return Err(Detail::OutsideImage.corrupt());
     }
-    let bs = u64::from(dev.block_size().get());
-    let mut done = 0;
-    let mut pos = offset;
-    while done < buf.len() {
-        let block = BlockIndex::new(pos / bs);
-        let within = (pos % bs) as usize;
-        let left = buf.len() - done;
-        if within == 0 && left as u64 >= bs {
-            let whole = left - left % bs as usize;
-            dev.read_blocks(block, &mut buf[done..done + whole])
-                .await?;
-            done += whole;
-            pos += whole as u64;
-        } else {
-            let mut scratch = [0u8; MAX_DEVICE_BLOCK];
-            let scratch = &mut scratch[..bs as usize];
-            dev.read_blocks(block, scratch).await?;
-            let take = (bs as usize - within).min(left);
-            buf[done..done + take].copy_from_slice(&scratch[within..within + take]);
-            done += take;
-            pos += take as u64;
-        }
-    }
+    super::storage::read_bytes(dev, offset, buf).await?;
     Ok(())
 }
 
@@ -190,7 +167,7 @@ struct View {
     #[cfg(feature = "alloc")]
     cache: Option<crate::cache::ReaderCache>,
     #[cfg(feature = "alloc")]
-    read_resume: crate::cache::Entries<[(u64, RecordChain); READ_CHECKPOINTS]>,
+    read_resume: crate::cache::Entries<[RecordChain; READ_CHECKPOINTS]>,
     #[cfg(feature = "alloc")]
     version_index: Option<VersionIndex>,
 }
@@ -220,6 +197,7 @@ struct Found {
 #[derive(Debug, Clone, Copy)]
 struct RecordChain {
     current: Found,
+    start: u64,
     count: usize,
 }
 
@@ -227,44 +205,50 @@ impl RecordChain {
     fn new(offset: u64, record: DirectoryRecord) -> Self {
         Self {
             current: Found { offset, record },
-            count: 0,
+            start: 0,
+            count: 1,
         }
     }
 
-    async fn next<D: BlockDevice>(&mut self, view: &mut View, dev: &mut D) -> Result<Option<Found>, Error<D::Error>> {
-        if self.count != 0 {
-            if !self.current.record.header().file_flags().contains(FileFlags::NOT_FINAL) {
-                return Ok(None);
-            }
-            if self.count == MAX_EXTENTS {
-                return Err(Detail::MultiExtent.corrupt());
-            }
-            let (offset, record) = view.following(dev, self.current.offset, &self.current.record).await?;
-            check_continuation(&self.current.record, &record)?;
-            self.current = Found { offset, record };
+    fn end(&self) -> u64 {
+        self.start + u64::from(self.current.record.header().data_len.get())
+    }
+
+    async fn advance<D: BlockDevice>(
+        &mut self, view: &mut View, dev: &mut D, directory: Option<&mut DirectoryWalk>,
+    ) -> FsResult<bool, D::Error> {
+        if !self.current.record.header().file_flags().contains(FileFlags::NOT_FINAL) {
+            return Ok(false);
         }
+        if self.count == MAX_EXTENTS {
+            return Err(Detail::MultiExtent.corrupt());
+        }
+        let found = match directory {
+            Some(walk) => view.next_record(dev, walk).await?.ok_or(Detail::MultiExtent.corrupt())?,
+            None => view.following(dev, self.current).await?,
+        };
+        if found.record.name() != self.current.record.name() {
+            return Err(Detail::MultiExtent.corrupt());
+        }
+        self.start = self.end();
+        self.current = found;
         self.count += 1;
-        Ok(Some(self.current))
+        Ok(true)
     }
 }
 
-fn check_continuation<E>(first: &DirectoryRecord, next: &DirectoryRecord) -> Result<(), Error<E>> {
-    if next.name() == first.name() {
-        Ok(())
-    } else {
-        Err(Detail::MultiExtent.corrupt())
-    }
-}
-
-/// The logical block a walk has loaded.
-struct Block {
+struct DirectoryWalk {
+    dir: Dir,
+    pos: u32,
     index: u64,
     data: [u8; SECTOR_SIZE],
 }
 
-impl Block {
-    fn new() -> Self {
+impl DirectoryWalk {
+    fn new(dir: Dir, pos: u32) -> Self {
         Self {
+            dir,
+            pos,
             index: u64::MAX,
             data: [0; SECTOR_SIZE],
         }
@@ -408,22 +392,19 @@ impl View {
     async fn next_record<D: BlockDevice>(
         &mut self,
         dev: &mut D,
-        dir: Dir,
-        pos: &mut u32,
-        block: &mut Block,
+        walk: &mut DirectoryWalk,
     ) -> Result<Option<Found>, Error<D::Error>> {
+        let DirectoryWalk { dir, pos, index, data } = walk;
         let bs = self.bs() as u32;
         while *pos < dir.size {
-            let index = u64::from(*pos / bs);
-            if block.index != index {
-                let data = &mut block.data[..bs as usize];
-                self.metadata_sector(dev, dir.start + index * u64::from(bs), data).await?;
-                block.index = index;
+            let sector = u64::from(*pos / bs);
+            if *index != sector {
+                self.metadata_sector(dev, dir.start + sector * u64::from(bs), &mut data[..bs as usize]).await?;
+                *index = sector;
             }
             let within = (*pos % bs) as usize;
             let take = (bs as usize - within).min((dir.size - *pos) as usize);
-            let data = &block.data[within..within + take];
-            match DirectoryRecord::parse(data) {
+            match DirectoryRecord::parse(&data[within..within + take]) {
                 Ok(Some(record)) => {
                     let offset = dir.start + u64::from(*pos);
                     *pos = pos
@@ -438,30 +419,11 @@ impl View {
         Ok(None)
     }
 
-    /// Skips the continuation records of a multi-extent file whose first
-    /// record `first` was just read.
     async fn skip_continuations<D: BlockDevice>(
-        &mut self,
-        dev: &mut D,
-        dir: Dir,
-        pos: &mut u32,
-        block: &mut Block,
-        first: &DirectoryRecord,
-    ) -> Result<(), Error<D::Error>> {
-        let mut last = *first;
-        let mut count = 1;
-        while last.header().file_flags().contains(FileFlags::NOT_FINAL) {
-            if count == MAX_EXTENTS {
-                return Err(Detail::MultiExtent.corrupt());
-            }
-            let next = self
-                .next_record(dev, dir, pos, block)
-                .await?
-                .ok_or(Detail::MultiExtent.corrupt())?;
-            check_continuation(first, &next.record)?;
-            last = next.record;
-            count += 1;
-        }
+        &mut self, dev: &mut D, walk: &mut DirectoryWalk, first: Found,
+    ) -> FsResult<(), D::Error> {
+        let mut chain = RecordChain::new(first.offset, first.record);
+        while chain.advance(self, dev, Some(walk)).await? {}
         Ok(())
     }
 
@@ -609,25 +571,18 @@ impl View {
         let mut index = alloc::collections::BTreeMap::new();
         #[cfg(feature = "alloc")]
         let limit = self.cache.as_ref().map_or(0, |cache|cache.link_capacity);
-        let (table, size) = self.root.path_table;
-        let base = u64::from(table) * self.bs();
-        let mut pos = 0u64;
-        while pos + 8 <= u64::from(size) {
-            let mut header = [0u8; 8];
-            read_bytes(dev, self.len, base + pos, &mut header).await?;
-            let header: raw::PathTableHeader = bytemuck::cast(header);
-            pos += header.record_len() as u64;
-            let start = (u64::from(header.extent_le()) + u64::from(header.extended_attr_record)) * self.bs();
+        let mut pos = 0;
+        while let Some((extent, _)) = self.next_path_entry(dev, &mut pos).await? {
+            let start = extent * self.bs();
             let dot = self.record_at(dev, start).await?;
             let dir = Dir {
                 start,
                 size: dot.header().data_len.get(),
             };
-            let mut at = 0;
-            let mut block = Block::new();
-            while let Some(found) = self.next_record(dev, dir, &mut at, &mut block).await? {
+            let mut walk = DirectoryWalk::new(dir, 0);
+            while let Some(found) = self.next_record(dev, &mut walk).await? {
                 let record = found.record;
-                self.skip_continuations(dev, dir, &mut at, &mut block, &record).await?;
+                self.skip_continuations(dev, &mut walk, found).await?;
                 if record.is_dot() || record.header().is_directory() {
                     continue;
                 }
@@ -824,10 +779,9 @@ impl View {
         if let Some((size, relocated)) = self.cache.as_mut().and_then(|cache| cache.relocations.get(dir.start)) {
             if size == dir.size { return Ok(relocated); }
         }
-        let mut pos = 0;
-        let mut block = Block::new();
+        let mut walk = DirectoryWalk::new(dir, 0);
         let mut relocated = false;
-        while let Some(found) = self.next_record(dev, dir, &mut pos, &mut block).await? {
+        while let Some(found) = self.next_record(dev, &mut walk).await? {
             if found.record.is_dot() { continue; }
             let mut scan = Scan::new();
             self.scan(dev, &found.record, skip, &mut scan).await?;
@@ -854,10 +808,9 @@ impl View {
         if let Some((cached, found)) = self.versions {
             if cached == dir { return Ok(found); }
         }
-        let mut pos = 0;
-        let mut block = Block::new();
+        let mut walk = DirectoryWalk::new(dir, 0);
         let mut multiple = false;
-        while let Some(found) = self.next_record(dev, dir, &mut pos, &mut block).await? {
+        while let Some(found) = self.next_record(dev, &mut walk).await? {
             if self.record_version(found.record.name()).is_some_and(|version| version > 1) {
                 multiple = true;
                 break;
@@ -871,14 +824,13 @@ impl View {
         let requested = if explicit && self.namespace != Namespace::Enhanced { crate::name::version(name.as_bytes(), false) } else { None };
         let multiple = requested.is_none() && self.versions.filter(|(cached, _)| *cached == dir).is_none_or(|(_, found)| found);
         let mut versions = false;
-        let mut pos = 0;
-        let mut block = Block::new();
+        let mut walk = DirectoryWalk::new(dir, 0);
         let mut buf = [0u8; 1024];
         let mut best: Option<(Found, Listed, bool)> = None;
-        while let Some(found) = self.next_record(dev, dir, &mut pos, &mut block).await? {
+        while let Some(found) = self.next_record(dev, &mut walk).await? {
             versions |= self.record_version(found.record.name()).is_some_and(|version| version > 1);
             let listed = self.list(dev, &found, &mut buf).await?;
-            self.skip_continuations(dev, dir, &mut pos, &mut block, &found.record).await?;
+            self.skip_continuations(dev, &mut walk, found).await?;
             let Some(listed) = listed else { continue; };
             let query = if listed.version.is_some() {
                 if requested.is_some() && requested != listed.version { continue; }
@@ -898,12 +850,11 @@ impl View {
 
     #[cfg(feature = "alloc")]
     async fn index_versions<D: BlockDevice>(&mut self, dev: &mut D, index: &mut VersionIndex) -> FsResult<(), D::Error> {
-        let mut pos = 0;
-        let mut block = Block::new();
+        let mut walk = DirectoryWalk::new(index.dir, 0);
         let mut buf = [0; 1024];
-        while let Some(found) = self.next_record(dev, index.dir, &mut pos, &mut block).await? {
+        while let Some(found) = self.next_record(dev, &mut walk).await? {
             let listed = self.list(dev, &found, &mut buf).await?;
-            self.skip_continuations(dev, index.dir, &mut pos, &mut block, &found.record).await?;
+            self.skip_continuations(dev, &mut walk, found).await?;
             let Some(listed) = listed else { continue; };
             let name = &buf[..listed.len];
             if let Some((version, offset)) = index.names.get_mut(name) {
@@ -944,14 +895,14 @@ impl View {
 
     async fn readdir<D: BlockDevice>(&mut self, dev: &mut D, dir: NodeId, from: DirCursor) -> FsResult<Option<DirEntry>, D::Error> {
         let dir = self.dir_of(dev, dir).await?;
-        let Ok(mut pos) = u32::try_from(from.into_raw()) else {
+        let Ok(pos) = u32::try_from(from.into_raw()) else {
             return Ok(None);
         };
-        let mut block = Block::new();
-        while let Some(found) = self.next_record(dev, dir, &mut pos, &mut block).await? {
+        let mut walk = DirectoryWalk::new(dir, pos);
+        while let Some(found) = self.next_record(dev, &mut walk).await? {
             let mut out = [0u8; 1024];
             let listed = self.list(dev, &found, &mut out).await?;
-            self.skip_continuations(dev, dir, &mut pos, &mut block, &found.record).await?;
+            self.skip_continuations(dev, &mut walk, found).await?;
             if let Some(listed) = listed {
                 if listed.version.is_some() && self.has_versions(dev, dir).await? {
                     let name = &out[..listed.len];
@@ -970,7 +921,7 @@ impl View {
                 } else {
                     self.stat(dev, node).await?
                 };
-                let next = DirCursor::from_raw(u64::from(pos));
+                let next = DirCursor::from_raw(u64::from(walk.pos));
                 let entry = DirEntry::new(Name::new(&out[..listed.len]), node, meta, next)?;
                 return Ok(Some(if listed.damaged { entry } else { entry.with_complete_metadata() }));
             }
@@ -1050,26 +1001,23 @@ impl View {
     /// The whole length of the file whose first record is `record`.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::iso", level = "trace", skip_all))]
     async fn file_len<D: BlockDevice>(&mut self, dev: &mut D, offset: u64, record: &DirectoryRecord) -> Result<u64, Error<D::Error>> {
-        let mut total = 0;
         let mut chain = RecordChain::new(offset, *record);
-        while let Some(found) = chain.next(self, dev).await? {
-            total += u64::from(found.record.header().data_len.get());
-        }
-        Ok(total)
+        while chain.advance(self, dev, None).await? {}
+        Ok(chain.end())
     }
 
     /// The record after the one at `offset`, in the same block or at the
     /// start of the next.
-    async fn following<D: BlockDevice>(&mut self, dev: &mut D, offset: u64, record: &DirectoryRecord) -> Result<(u64, DirectoryRecord), Error<D::Error>> {
+    async fn following<D: BlockDevice>(&mut self, dev: &mut D, Found { offset, record }: Found) -> FsResult<Found, D::Error> {
         let bs = self.bs();
         let next = offset + record.len() as u64;
         if next % bs != 0 {
             if let Some(record) = self.record_or_padding_at(dev, next).await? {
-                return Ok((next, record));
+                return Ok(Found { offset: next, record });
             }
         }
         let next = (offset / bs + 1) * bs;
-        Ok((next, self.record_at(dev, next).await?))
+        Ok(Found { offset: next, record: self.record_at(dev, next).await? })
     }
 
     async fn read<D: BlockDevice>(&mut self, dev: &mut D, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
@@ -1077,45 +1025,43 @@ impl View {
         let mut checkpoints = self.read_resume.get(node.get());
         #[cfg(feature = "alloc")]
         let resume = checkpoints.iter().flatten().copied()
-            .filter(|(start, _)| *start <= offset).max_by_key(|(start, _)| *start);
+            .filter(|chain| chain.start <= offset).max_by_key(|chain| chain.start);
         #[cfg(not(feature = "alloc"))]
-        let resume: Option<(u64, RecordChain)> = None;
-        let (mut start, mut chain, mut found) = if let Some((start, chain)) = resume {
-            (start, chain, Some(chain.current))
+        let resume = None;
+        let mut chain = if let Some(chain) = resume {
+            chain
         } else {
             let record = self.record_at(dev, node.get()).await.map_err(|err| handle(err, node, self))?;
             if record.header().is_directory() {
                 return Err(ErrorKind::IsADirectory.into());
             }
-            let mut chain = RecordChain::new(node.get(), record);
-            let found = chain.next(self, dev).await?;
-            (0, chain, found)
+            RecordChain::new(node.get(), record)
         };
-        while let Some(current) = found {
-            let header = *current.record.header();
+        loop {
+            let header = chain.current.record.header();
             if header.file_unit_size != 0 || header.interleave_gap_size != 0 || header.volume_sequence_number.get() > 1 {
                 return Err(Detail::Interleaved.error(ErrorKind::Unsupported));
             }
-            let len = u64::from(header.data_len.get());
-            if offset < start + len {
-                let within = offset - start;
-                let take = usize::try_from(len - within).unwrap_or(usize::MAX).min(buf.len());
-                let base = self.extent_start(&current.record).ok_or(ErrorKind::Corrupt)?;
+            let end = chain.end();
+            if offset < end {
+                let within = offset - chain.start;
+                let take = usize::try_from(end - offset).unwrap_or(usize::MAX).min(buf.len());
+                let base = self.extent_start(&chain.current.record).ok_or(ErrorKind::Corrupt)?;
                 read_bytes(dev, self.len, base + within, &mut buf[..take]).await?;
                 #[cfg(feature = "alloc")]
                 {
-                    let entries = checkpoints.get_or_insert([(start, chain); READ_CHECKPOINTS]);
-                    let index = entries.iter().position(|(prior, _)| *prior == start).unwrap_or(READ_CHECKPOINTS - 1);
+                    let entries = checkpoints.get_or_insert([chain; READ_CHECKPOINTS]);
+                    let index = entries.iter().position(|prior| prior.start == chain.start).unwrap_or(READ_CHECKPOINTS - 1);
                     entries[..=index].rotate_right(1);
-                    entries[0] = (start, chain);
+                    entries[0] = chain;
                     self.read_resume.insert(node.get(), *entries);
                 }
                 return Ok(take);
             }
-            start += len;
-            found = chain.next(self, dev).await?;
+            if !chain.advance(self, dev, None).await? {
+                return Ok(0);
+            }
         }
-        Ok(0)
     }
 
     async fn parent<D: BlockDevice>(&mut self, dev: &mut D, dir: NodeId) -> FsResult<NodeId, D::Error> {
@@ -1147,26 +1093,31 @@ impl View {
         Ok(self.path_table_find(dev, PathTableQuery::Number(parent)).await? * self.bs())
     }
 
-    /// Scans the little-endian path table for a directory's extent, giving
-    /// its parent's number, or for a record number, giving its extent.
-    async fn path_table_find<D: BlockDevice>(&mut self, dev: &mut D, want: PathTableQuery) -> Result<u64, Error<D::Error>> {
+    /// Reads a directory's extent and parent number from the little-endian path table.
+    async fn next_path_entry<D: BlockDevice>(&self, dev: &mut D, pos: &mut u64) -> Result<Option<(u64, u64)>, Error<D::Error>> {
         let (table, size) = self.root.path_table;
+        let mut bytes = [0; 8];
+        if *pos + bytes.len() as u64 > u64::from(size) {
+            return Ok(None);
+        }
         let base = u64::from(table) * self.bs();
-        let mut pos = 0u64;
-        let mut number = 1u64;
-        while pos + 8 <= u64::from(size) {
-            let mut header = [0u8; 8];
-            read_bytes(dev, self.len, base + pos, &mut header).await?;
-            let header: raw::PathTableHeader = bytemuck::cast(header);
-            let extent = u64::from(header.extent_le()) + u64::from(header.extended_attr_record);
+        read_bytes(dev, self.len, base + *pos, &mut bytes).await?;
+        let header: raw::PathTableHeader = bytemuck::cast(bytes);
+        *pos += header.record_len() as u64;
+        let extent = u64::from(header.extent_le()) + u64::from(header.extended_attr_record);
+        Ok(Some((extent, u64::from(header.parent_le()))))
+    }
+
+    /// Finds a directory's parent by extent, or its extent by record number.
+    async fn path_table_find<D: BlockDevice>(&self, dev: &mut D, want: PathTableQuery) -> Result<u64, Error<D::Error>> {
+        let mut pos = 0;
+        let mut number = 1;
+        while let Some((extent, parent)) = self.next_path_entry(dev, &mut pos).await? {
             match want {
-                PathTableQuery::Extent(block) if extent == block => {
-                    return Ok(u64::from(header.parent_le()));
-                }
+                PathTableQuery::Extent(block) if extent == block => return Ok(parent),
                 PathTableQuery::Number(n) if number == n => return Ok(extent),
                 _ => {}
             }
-            pos += header.record_len() as u64;
             number += 1;
         }
         Err(Detail::DirectoryRecord.corrupt())
@@ -1388,7 +1339,7 @@ impl<D: BlockDevice> IsoFs<D> {
     /// [`ErrorKind::Corrupt`] and [`Detail::BootCatalog`] when the
     /// validation entry is wrong or the catalog runs past 1024 entries.
     pub async fn boot_catalog<'b>(&mut self, buf: &'b mut [u8]) -> Result<Option<BootCatalog<'b>>, Error<D::Error>> {
-        use crate::boot::{CatalogParser, Step};
+        use crate::boot::CatalogParser;
 
         let Some(block) = self.view.info.boot_catalog else {
             return Ok(None);
@@ -1396,25 +1347,16 @@ impl<D: BlockDevice> IsoFs<D> {
         let start = u64::from(block) * u64::from(self.view.info.block_size);
         let usable = buf.len() - buf.len() % 32;
         let mut parser = CatalogParser::new();
-        let mut read = 0;
         let mut end = 0;
         while !parser.is_done() {
-            if end == read {
-                if read == usable {
-                    return Err(ErrorKind::LimitExceeded.into());
-                }
-                let want = (SECTOR_SIZE - read % SECTOR_SIZE).min(usable - read);
-                self.read_raw(start + read as u64, &mut buf[read..read + want]).await?;
-                read += want;
+            if end == usable {
+                return Err(ErrorKind::LimitExceeded.into());
             }
-            let mut chunk = [0u8; 32];
-            chunk.copy_from_slice(&buf[end..end + 32]);
-            match parser.feed(&chunk).map_err(|()| Detail::BootCatalog.corrupt())? {
-                Step::Done => break,
-                Step::Entry(_) | Step::More => end += 32,
-            }
+            let want = SECTOR_SIZE.min(usable - end);
+            let chunk = &mut buf[end..end + want];
+            self.read_raw(start + end as u64, chunk).await?;
+            end += parser.consume(chunk).map_err(|()| Detail::BootCatalog.corrupt())?;
         }
-        let buf: &'b [u8] = buf;
         Ok(Some(BootCatalog::new(block, &buf[..end])))
     }
 
@@ -1484,16 +1426,15 @@ impl<D: BlockDevice> IsoFs<D> {
     ) -> Result<(), Error<D::Error>> {
         let record = self.view.record_at(&mut self.dev, node.get()).await?;
         let mut chain = RecordChain::new(node.get(), record);
-        let mut file = 0u64;
-        while let Some(found) = chain.next(&mut self.view, &mut self.dev).await? {
-            let start = self.view.extent_start(&found.record).ok_or(Detail::DirectoryRecord.corrupt())?;
-            let len = u64::from(found.record.header().data_len.get());
-            if !each(Extent::new(start, len).with_file_offset(file)) {
+        loop {
+            let start = self.view.extent_start(&chain.current.record).ok_or(Detail::DirectoryRecord.corrupt())?;
+            let len = chain.end() - chain.start;
+            if !each(Extent::new(start, len).with_file_offset(chain.start))
+                || !chain.advance(&mut self.view, &mut self.dev, None).await?
+            {
                 return Ok(());
             }
-            file += len;
         }
-        Ok(())
     }
 
     /// Locates a node's directory records: the record its id names (a
@@ -1513,12 +1454,15 @@ impl<D: BlockDevice> IsoFs<D> {
         let record = self.view.record_at(&mut self.dev, node.get()).await?;
         let mut chain = RecordChain::new(node.get(), record);
         let mut count = 0;
-        while let Some(found) = chain.next(&mut self.view, &mut self.dev).await? {
+        loop {
+            let found = chain.current;
             let len = u64::from(found.record.header().len);
             *out.get_mut(count).ok_or(ErrorKind::LimitExceeded)? = Extent::new(found.offset, len);
             count += 1;
+            if !chain.advance(&mut self.view, &mut self.dev, None).await? {
+                return Ok(count);
+            }
         }
-        Ok(count)
     }
 }
 

@@ -1,6 +1,7 @@
 use core::ops::ControlFlow;
 
 use hadris_fs::ErrorKind;
+use hadris_io::ErrorType;
 use hadris_storage::{BlockIndex, BlockSize};
 
 use super::storage::BlockDevice;
@@ -21,39 +22,79 @@ type Loaded = Result<(RawGptHeader, Array), Detail>;
 struct Found {
     header: RawGptHeader,
     array: Array,
-    copy: GptCopy,
     damaged: Option<GptCopy>,
     /// The array block of the backup copy, when it is valid.
     backup_entries: Option<u64>,
 }
 
-fn geometry<D: BlockDevice>(dev: &D) -> Result<(BlockSize, u64), Error<D::Error>> {
-    let size = dev.block_size();
+fn geometry<D: TableSource>(dev: &D) -> Result<(BlockSize, u64), Error<D::Error>> {
+    let size = dev.table_block_size();
     codec::check_block_size(size)?;
-    Ok((size, dev.block_count()))
+    Ok((size, dev.table_block_count()))
 }
 
 io_transform! {
 
-async fn read_block<D: BlockDevice>(
-    dev: &mut D,
-    lba: u64,
-    buf: &mut [u8],
-) -> Result<(), Error<D::Error>> {
-    dev.read_blocks(BlockIndex::new(lba), buf).await}
+trait TableSource: ErrorType {
+    fn table_block_size(&self) -> BlockSize;
+    fn table_block_count(&self) -> u64;
+    async fn read_block(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error<Self::Error>>;
+}
 
-async fn read_record<D: BlockDevice>(
+impl<D: BlockDevice> TableSource for D {
+    fn table_block_size(&self) -> BlockSize {
+        self.block_size()
+    }
+    fn table_block_count(&self) -> u64 {
+        self.block_count()
+    }
+    async fn read_block(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
+        self.read_blocks(BlockIndex::new(lba), buf).await
+    }
+}
+
+#[cfg(feature = "alloc")]
+struct ImageSectors<'a, D> {
+    dev: &'a mut D,
+    len: u64,
+}
+
+#[cfg(feature = "alloc")]
+impl<D: BlockDevice> ErrorType for ImageSectors<'_, D> {
+    type Error = D::Error;
+}
+
+#[cfg(feature = "alloc")]
+impl<D: BlockDevice> TableSource for ImageSectors<'_, D> {
+    fn table_block_size(&self) -> BlockSize {
+        const { BlockSize::new(512).unwrap() }
+    }
+    fn table_block_count(&self) -> u64 {
+        self.len / 512
+    }
+    async fn read_block(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
+        let offset = lba.checked_mul(512).filter(|offset| {
+            offset.checked_add(buf.len() as u64).is_some_and(|end| end <= self.len)
+        }).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidInput, "block request past the end of the device")
+                .with_location(hadris_io::Location::Block(lba))
+        })?;
+        super::storage::read_bytes(self.dev, offset, buf).await
+    }
+}
+
+async fn read_record<D: TableSource>(
     dev: &mut D,
     lba: u64,
     buf: &mut [u8],
 ) -> Result<RawMbr, Error<D::Error>> {
-    read_block(dev, lba, buf).await?;
+    dev.read_block(lba, buf).await?;
     Ok(bytemuck::pod_read_unaligned(&buf[..size_of::<RawMbr>()]))
 }
 
 /// The header and array at `lba` when both pass validation, the reason when
 /// they do not, and `Err` only when the device fails.
-async fn load_copy<D: BlockDevice>(
+async fn load_copy<D: TableSource>(
     dev: &mut D,
     lba: u64,
     block_count: u64,
@@ -62,8 +103,8 @@ async fn load_copy<D: BlockDevice>(
     if lba == 0 || lba >= block_count {
         return Ok(Err(Detail::GptHeader));
     }
-    read_block(dev, lba, buf).await?;
-    let size = dev.block_size();
+    dev.read_block(lba, buf).await?;
+    let size = dev.table_block_size();
     let (header, array) = match codec::check_header(buf, lba, block_count, size) {
         Ok(found) => found,
         Err(detail) => return Ok(Err(detail)),
@@ -71,7 +112,7 @@ async fn load_copy<D: BlockDevice>(
     let mut crc = crate::raw::Crc32::new();
     let mut left = array.bytes;
     for block in 0..array.blocks {
-        read_block(dev, array.lba + block, buf).await?;
+        dev.read_block(array.lba + block, buf).await?;
         let take = left.min(buf.len() as u64) as usize;
         crc.update(&buf[..take]);
         left -= take as u64;
@@ -83,7 +124,7 @@ async fn load_copy<D: BlockDevice>(
 }
 
 /// Finds a valid GPT copy, preferring the primary.
-async fn find_gpt<D: BlockDevice>(
+async fn find_gpt<D: TableSource>(
     dev: &mut D,
     block_count: u64,
     buf: &mut [u8],
@@ -105,7 +146,6 @@ async fn find_gpt<D: BlockDevice>(
             Ok(Found {
                 header,
                 array,
-                copy: GptCopy::Primary,
                 damaged: backup_entries.is_none().then_some(GptCopy::Backup),
                 backup_entries,
             })
@@ -113,7 +153,6 @@ async fn find_gpt<D: BlockDevice>(
         (Err(_), Ok((header, array))) => Ok(Found {
             header,
             array,
-            copy: GptCopy::Backup,
             damaged: Some(GptCopy::Primary),
             backup_entries: Some(array.lba),
         }),
@@ -122,7 +161,7 @@ async fn find_gpt<D: BlockDevice>(
 }
 
 /// Passes each entry of a validated array to `f`, with its slot.
-async fn visit_entries<D: BlockDevice>(
+async fn visit_entries<D: TableSource>(
     dev: &mut D,
     array: &Array,
     buf: &mut [u8],
@@ -130,21 +169,18 @@ async fn visit_entries<D: BlockDevice>(
 ) -> Result<(), Error<D::Error>> {
     let block = buf.len() as u64;
     let size = u64::from(array.entry_size);
-    let count = u64::from(array.count);
-    for index in 0..array.blocks {
-        let first_byte = index * block;
-        let mut slot = first_byte.div_ceil(size);
-        if slot >= count || slot * size >= first_byte + block {
-            continue;
+    let mut loaded = None;
+    for slot in 0..array.count {
+        let offset = u64::from(slot) * size;
+        let index = offset / block;
+        if loaded != Some(index) {
+            dev.read_block(array.lba + index, buf).await?;
+            loaded = Some(index);
         }
-        read_block(dev, array.lba + index, buf).await?;
-        while slot < count && slot * size < first_byte + block {
-            let at = (slot * size - first_byte) as usize;
-            let entry = bytemuck::pod_read_unaligned(&buf[at..at + size_of::<RawGptEntry>()]);
-            if f(slot as usize, entry).is_break() {
-                return Ok(());
-            }
-            slot += 1;
+        let at = (offset % block) as usize;
+        let entry = bytemuck::pod_read_unaligned(&buf[at..at + size_of::<RawGptEntry>()]);
+        if f(slot as usize, entry).is_break() {
+            break;
         }
     }
     Ok(())
@@ -152,7 +188,7 @@ async fn visit_entries<D: BlockDevice>(
 
 /// Follows the extended boot records of the extended partition
 /// `ext_start..ext_end`, passing each logical partition to `f`.
-async fn walk_ebr<D: BlockDevice>(
+async fn walk_ebr<D: TableSource>(
     dev: &mut D,
     ext_start: u64,
     ext_end: u64,
@@ -162,7 +198,7 @@ async fn walk_ebr<D: BlockDevice>(
     let chain = || Detail::corrupt(Detail::EbrChain);
     let mut ebr = ext_start;
     for step in 0..MAX_LOGICAL {
-        if ebr >= ext_end || ebr >= dev.block_count() {
+        if ebr >= ext_end || ebr >= dev.table_block_count() {
             return Err(chain());
         }
         let record = read_record(dev, ebr, buf).await?;
@@ -200,16 +236,6 @@ async fn walk_ebr<D: BlockDevice>(
     Err(chain())
 }
 
-/// The extended partition of an MBR record, as `(start, end)`.
-fn extended_range(record: &RawMbr) -> Option<(u64, u64)> {
-    let entry = record
-        .entries
-        .iter()
-        .find(|e| MbrType::new(e.kind).is_extended())?;
-    let start = u64::from(entry.start_lba());
-    Some((start, start + u64::from(entry.sector_count())))
-}
-
 /// Reads the partition table of `dev`, with the device's block size.
 ///
 /// A GPT whose primary copy fails validation is read from the backup, and
@@ -224,8 +250,26 @@ fn extended_range(record: &RawMbr) -> Option<(u64, u64)> {
 /// are invalid, [`ErrorKind::Unsupported`] unless the block size is a power
 /// of two of at least 512 bytes, and [`ErrorKind::Io`] when the device fails.
 #[cfg(feature = "alloc")]
-#[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::part", level = "trace", skip_all))]
 pub async fn read<D: BlockDevice>(dev: &mut D) -> Result<Disk, Error<D::Error>> {
+    read_table(dev).await
+}
+
+/// Reads a partition table whose LBAs count 512-byte sectors, from an
+/// image of `len` bytes on a device with any supported block size.
+///
+/// # Errors
+///
+/// Propagates the table validation errors of [`read`], device read errors,
+/// and errors reading a sector outside the image.
+#[doc(hidden)]
+#[cfg(feature = "alloc")]
+pub async fn read_512<D: BlockDevice>(dev: &mut D, len: u64) -> Result<Disk, Error<D::Error>> {
+    read_table(&mut ImageSectors { dev, len }).await
+}
+
+#[cfg(feature = "alloc")]
+#[cfg_attr(feature = "tracing", tracing::instrument(name = "read", target = "hadris::part", level = "trace", skip_all))]
+async fn read_table<D: TableSource>(dev: &mut D) -> Result<Disk, Error<D::Error>> {
     let (size, block_count) = geometry(dev)?;
     let mut buf = alloc::vec![0u8; size.get() as usize];
     let record = read_record(dev, 0, &mut buf).await?;
@@ -233,7 +277,7 @@ pub async fn read<D: BlockDevice>(dev: &mut D) -> Result<Disk, Error<D::Error>> 
     let table = match kind {
         TableKind::Mbr => {
             let mut logical = alloc::vec::Vec::new();
-            if let Some((start, end)) = extended_range(&record) {
+            if let Some((start, end)) = codec::extended_range(&record.entries) {
                 walk_ebr(dev, start, end, &mut buf, |l| {
                     logical.push(l);
                     ControlFlow::Continue(())
@@ -252,7 +296,7 @@ pub async fn read<D: BlockDevice>(dev: &mut D) -> Result<Disk, Error<D::Error>> 
             .await?;
             let gpt = Gpt::from_disk(
                 &found.header,
-                found.copy,
+                found.array,
                 entries,
                 found.damaged,
                 found.backup_entries,
@@ -303,7 +347,7 @@ pub async fn scan<D: BlockDevice>(
                 return Ok(kind);
             }
         }
-        if let Some((start, end)) = extended_range(&record) {
+        if let Some((start, end)) = codec::extended_range(&record.entries) {
             let mut index = codec::FIRST_LOGICAL;
             walk_ebr(dev, start, end, buf, |l| {
                 let partition = Partition::from_mbr(index, l.start, &l.entry(), size);

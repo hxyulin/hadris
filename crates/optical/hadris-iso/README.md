@@ -41,29 +41,6 @@ desktop tools as well as `no_std` bootloaders, kernels and firmware.
 No feature changes what an item does. Joliet, Rock Ridge, El Torito and the
 enhanced tree are always available.
 
-## Internal structure
-
-The reader in `src/image.rs` uses one allocation-free `RecordChain` cursor
-for file lengths, data reads, extent mapping and raw record mapping. The cursor
-owns continuation traversal, identifier validation and the record limit; it
-fetches the next record only when requested. Directory iteration keeps its
-block buffer and uses the same identifier check when skipping continuations.
-
-The writer separates tree preparation (`src/plan/mod.rs`), directory record
-construction and encoding (`src/plan/directory.rs`), image placement
-(`src/plan/layout.rs`) and device I/O (`src/write.rs`). Placement prepares file
-extent sizes, places directories, then places file data before emitting the
-remaining structures. Names and SUSP continuation encoding have their own
-modules. New images and session writes share this planner. This separation
-allows changes to record construction or placement without changing writer I/O
-or either public API mode.
-
-Directory construction uses a builder for one namespace, with separate paths
-for special records (`.` and `..`), child directories and file extents. Directory
-POSIX metadata setup is shared; physical and relocated children are iterated
-directly. Path-table locations use named little-endian, big-endian and size
-fields, and the boot catalog's owned buffer is moved into the output plan.
-
 ## Usage
 
 ### Reading an image
@@ -273,19 +250,8 @@ enhanced trees keep the real hierarchy.
 
 ## Compatibility
 
-The conformance harness checks Hadris images with an independent ECMA-119
-oracle and measures widely available ISO readers. Current bounded results are:
-
-| Consumer of Hadris images | Result |
-|---|---:|
-| ECMA-119 raw-image oracle | 2/2 |
-| xorriso/libisofs 1.5.8 | 2/2 |
-| Linux kernel ISO driver | 2/2 |
-| macOS 26.6.2 built-in ISO reader | 2/2 |
-| Windows `Mount-DiskImage` | Available manual target; not yet measured |
-
 The [compliance profile](../../../docs/compliance/hadris-iso.md) contains the
-producer matrix, methodology, and known peer deviations.
+ECMA-119 checks, reader and producer results, and known peer deviations.
 
 ## Examples
 
@@ -360,16 +326,11 @@ entries and the SUSP and Rock Ridge entries.
 
 ## Unified asynchronous API
 
-Readers, writers and sessions accept
-`hadris_storage::async_::BlockDevice`, including local devices, borrowed devices,
-partitions, caches and read-ahead adapters without a mode wrapper.
-
-A device and its operation state that implement `Send` automatically satisfy
-`SendBlockDevice`. Reader operations, writers and sessions then produce Send
-futures. `IsoFs` implements `hadris_fs::async_::FileSystem` for all common
-devices and `hadris_fs::async_::SendFileSystem` for `SendBlockDevice` devices.
-Neither requires an allocator for reading. The `write` feature enables writers
-and sessions.
+Enable `async` and await `hadris_iso::async_::IsoFs::mount(device, options)`.
+Readers, writers, and sessions accept local and Send devices. Reading works
+without `alloc`. Writing and sessions require the `write` feature.
+The [async I/O guide](https://hxyulin.github.io/hadris/guides/async-io) covers
+`Volume` and `SendVolume`.
 
 ## Documentation
 

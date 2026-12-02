@@ -3,6 +3,8 @@ io_transform! {
 
 use crate::read::ContainerInfo;
 use crate::{ApfsError, Detail};
+#[cfg(feature = "alloc")]
+use alloc::{borrow::Cow, collections::BTreeSet, vec::Vec};
 use hadris_fs::{Error, ErrorKind, FsResult, MountError};
 use crate::types::checksum;
 use crate::types::container::ContainerSuperblock;
@@ -57,6 +59,86 @@ struct BTreeRoot {
     info: crate::types::BTreeInfo,
 }
 
+#[cfg(feature = "alloc")]
+impl BTreeRoot {
+    fn new(node: OwnedBTreeNode, block: u64, oid: u64) -> crate::Result<Self> {
+        Ok(Self { info: node.tree_info()?, node, block, oid })
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn parse_entries<T>(
+    entries: Vec<OwnedEntry>,
+    mut parse: impl FnMut(&[u8], &[u8]) -> crate::Result<T>,
+) -> crate::Result<Vec<T>> {
+    entries.into_iter().map(|entry| parse(&entry.key, &entry.value)).collect()
+}
+
+#[cfg(feature = "alloc")]
+struct BTreeWalk<'a> {
+    info: crate::types::BTreeInfo,
+    nodes: Vec<Cow<'a, OwnedBTreeNode>>,
+    children: Vec<OwnedEntry>,
+    child_level: Option<u16>,
+    visited: BTreeSet<u64>,
+    found: Vec<OwnedEntry>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> BTreeWalk<'a> {
+    fn new(root: &'a BTreeRoot) -> Self {
+        Self {
+            info: root.info,
+            nodes: alloc::vec![Cow::Borrowed(&root.node)],
+            children: Vec::new(),
+            child_level: None,
+            visited: BTreeSet::from([root.block]),
+            found: Vec::new(),
+        }
+    }
+
+    fn next_child(&mut self, order: Option<&impl Fn(&[u8]) -> crate::Result<core::cmp::Ordering>>) -> crate::Result<Option<u64>> {
+        use core::cmp::Ordering;
+        loop {
+            if let Some(entry) = self.children.pop() {
+                return Ok(Some(crate::types::le_u64(&entry.value, 0)?));
+            }
+            let Some(node) = self.nodes.pop() else { return Ok(None) };
+            let mut entries = node.owned_entries(Some(self.info))?;
+            if node.is_leaf()? {
+                for entry in entries {
+                    if let Some(order) = order && order(&entry.key)? != Ordering::Equal {
+                        continue;
+                    }
+                    self.found.push(entry);
+                }
+            } else {
+                if let Some(order) = order {
+                    retain_range_children(&mut entries, order)?;
+                }
+                // Load siblings right to left so that popping the nodes visits leaves in key order.
+                self.child_level = node.node()?.level.checked_sub(1);
+                self.children = entries;
+            }
+        }
+    }
+
+    fn visit(&mut self, block: u64) -> crate::Result<()> {
+        if !self.visited.insert(block) {
+            return Err(ApfsError::InvalidValue("B-tree node revisited"));
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, node: OwnedBTreeNode) -> crate::Result<()> {
+        if self.child_level != Some(node.node()?.level) {
+            return Err(ApfsError::InvalidValue("B-tree child level"));
+        }
+        self.nodes.push(Cow::Owned(node));
+        Ok(())
+    }
+}
+
 /// The resolved trees of one volume at one transaction.
 #[cfg(feature = "alloc")]
 #[derive(Debug)]
@@ -93,6 +175,29 @@ struct CompressionFork {
     end: u64,
 }
 
+#[cfg(feature = "alloc")]
+fn descriptor_ring(
+    superblock: &ContainerSuperblock,
+    container_blocks: u64,
+) -> crate::Result<core::ops::Range<u64>> {
+    let base = superblock.checkpoint_descriptor_area_block;
+    let count = superblock.checkpoint_descriptor_area_block_count;
+    if base & (1_u64 << 63) != 0 || count & (1_u32 << 31) != 0 {
+        return Err(ApfsError::InvalidValue("checkpoint descriptor area is stored as a B-tree"));
+    }
+    if count == 0 {
+        if superblock.checkpoint_descriptor_area_length != 0 {
+            return Err(ApfsError::InvalidValue("zero checkpoint descriptor area block count"));
+        }
+        return Ok(base..base);
+    }
+    let end = base
+        .checked_add(u64::from(count))
+        .filter(|&end| end <= container_blocks)
+        .ok_or(ApfsError::InvalidValue("checkpoint descriptor ring bounds"))?;
+    Ok(base..end)
+}
+
 /// Orders an object-map key (`omap_key_t`) by `oid`, treating a key of `oid`
 /// whose transaction identifier is at or below `max_xid` as inside the wanted
 /// range. Entries of one object identifier are contiguous and sorted by
@@ -110,19 +215,19 @@ fn omap_key_order(key: &[u8], oid: u64, max_xid: u64) -> crate::Result<core::cmp
     Ok(core::cmp::Ordering::Equal)
 }
 
-/// Returns the indices of the index-node children that can hold entries
+/// Retains the index-node children that can hold entries
 /// `order` reports as `Equal`. An entry's child spans from its key to the next
 /// entry's key, so a child is entered unless it ends before the wanted range
 /// or starts after it.
 #[cfg(feature = "alloc")]
-fn range_children<F>(entries: &[OwnedEntry], order: &F) -> crate::Result<alloc::vec::Vec<usize>>
+fn retain_range_children<F>(entries: &mut Vec<OwnedEntry>, order: &F) -> crate::Result<()>
 where
     F: Fn(&[u8]) -> crate::Result<core::cmp::Ordering>,
 {
     use core::cmp::Ordering;
-    let mut children = alloc::vec::Vec::new();
-    for (i, entry) in entries.iter().enumerate() {
-        if order(&entry.key)? == Ordering::Greater {
+    let mut kept = 0;
+    for i in 0..entries.len() {
+        if order(&entries[i].key)? == Ordering::Greater {
             break;
         }
         if let Some(next) = entries.get(i + 1)
@@ -130,9 +235,11 @@ where
         {
             continue;
         }
-        children.push(i);
+        entries.swap(kept, i);
+        kept += 1;
     }
-    Ok(children)
+    entries.truncate(kept);
+    Ok(())
 }
 
 /// Orders a filesystem-tree key by its `(object id, record type)` prefix.
@@ -363,9 +470,7 @@ where
             .ok_or(ApfsError::InvalidValue("volume root tree object not found"))?;
         let mut data = self.read_apfs_block_vec(root.address).await?;
         if root.flags & OMAP_VAL_ENCRYPTED != 0 {
-            let sector = root.address.checked_mul(u64::from(self.info.superblock.block_size / 512))
-                .ok_or(ApfsError::AddressOverflow)?;
-            key.decrypt(&mut data, sector)?;
+            key.decrypt(&mut data, self.crypto_sector(root.address)?)?;
         }
         Self::parse_btree_data(data, root.flags)?;
         Ok(())
@@ -373,13 +478,26 @@ where
 
     #[cfg(feature = "encryption")]
     pub(crate) fn check_unlocked_volume(&self, volume: &VolumeSuperblock) -> FsResult<(), D::Error> {
-        if volume.flags & (crate::types::volume::APFS_FS_ONEKEY | crate::types::volume::APFS_FS_UNENCRYPTED) == crate::types::volume::APFS_FS_ONEKEY
-            && self.unlocked.as_ref().is_none_or(|unlocked| unlocked.uuid != volume.volume_id)
-        {
+        use crate::types::volume::{APFS_FS_ONEKEY, APFS_FS_UNENCRYPTED};
+        if volume.flags & (APFS_FS_ONEKEY | APFS_FS_UNENCRYPTED) == APFS_FS_ONEKEY {
+            self.require_volume_key(volume)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "encryption")]
+    fn require_volume_key(&self, volume: &VolumeSuperblock) -> FsResult<(), D::Error> {
+        if self.unlocked.as_ref().is_none_or(|unlocked| unlocked.uuid != volume.volume_id) {
             return Err(Error::new(ErrorKind::InvalidInput, "APFS selected volume is not unlocked")
                 .with_detail(Detail::Credentials.code()));
         }
         Ok(())
+    }
+
+    #[cfg(feature = "alloc")]
+    fn crypto_sector(&self, block: u64) -> crate::Result<u64> {
+        block.checked_mul(u64::from(self.info.superblock.block_size / 512))
+            .ok_or(ApfsError::AddressOverflow)
     }
 
     #[cfg(feature = "encryption")]
@@ -400,11 +518,8 @@ where
         let mut data = zeroize::Zeroizing::new(alloc::vec::Vec::new());
         data.try_reserve_exact(bytes as usize).map_err(|_| ErrorKind::LimitExceeded)?;
         data.resize(bytes as usize, 0);
-        for (index, block) in data.chunks_exact_mut(size as usize).enumerate() {
-            self.read_apfs_block(start + index as u64, block).await?;
-        }
-        let first_sector = start.checked_mul(size / 512).ok_or(ApfsError::AddressOverflow)?;
-        crate::crypto::decrypt_keybag(&mut data, uuid, first_sector)?;
+        self.read_apfs_blocks(start, &mut data).await?;
+        crate::crypto::decrypt_keybag(&mut data, uuid, self.crypto_sector(start)?)?;
         Ok(data)
     }
 
@@ -466,6 +581,13 @@ where
         Ok(buffer)
     }
 
+    #[cfg(feature = "alloc")]
+    async fn read_checked_block(&mut self, block: u64) -> FsResult<Vec<u8>, D::Error> {
+        let data = self.read_apfs_block_vec(block).await?;
+        checksum::verify_object(&data)?;
+        Ok(data)
+    }
+
     /// Scans every block of the checkpoint descriptor area for valid
     /// container superblocks, newest first. Blocks whose header, checksum or
     /// fields do not parse are skipped, as the mount procedure requires.
@@ -480,29 +602,8 @@ where
         &mut self,
     ) -> FsResult<alloc::vec::Vec<ContainerSuperblock>, D::Error> {
         let mut superblocks = alloc::vec::Vec::new();
-        let base = self.info.superblock.checkpoint_descriptor_area_block;
-        if base & (1_u64 << 63) != 0
-            || self.info.superblock.checkpoint_descriptor_area_block_count & (1_u32 << 31) != 0
-        {
-            return Err(ApfsError::InvalidValue(
-                "checkpoint descriptor area is stored as a B-tree",
-            ).into());
-        }
-        let count = self.info.superblock.checkpoint_descriptor_area_block_count;
-        if count == 0 {
-            return if self.info.superblock.checkpoint_descriptor_area_length == 0 {
-                Ok(superblocks)
-            } else {
-                Err(ApfsError::InvalidValue(
-                    "zero checkpoint descriptor area block count",
-                ).into())
-            };
-        }
-        if base.checked_add(u64::from(count)).is_none_or(|end| end > self.info.superblock.block_count) {
-            return Err(ApfsError::InvalidValue("checkpoint descriptor ring bounds").into());
-        }
-        for index in 0..count {
-            let data = self.read_apfs_block_vec(base + u64::from(index)).await?;
+        for block in descriptor_ring(&self.info.superblock, self.info.superblock.block_count)? {
+            let data = self.read_apfs_block_vec(block).await?;
             let Ok(object) = crate::types::ObjectHeader::parse(&data) else {
                 continue;
             };
@@ -513,10 +614,8 @@ where
                 superblocks.push(checkpoint);
             }
         }
-        superblocks.sort_by(|a, b| {
-            b.object
-                .transaction_identifier
-                .cmp(&a.object.transaction_identifier)
+        superblocks.sort_by_key(|checkpoint| {
+            core::cmp::Reverse(checkpoint.object.transaction_identifier)
         });
         Ok(superblocks)
     }
@@ -601,38 +700,19 @@ where
         superblock: &ContainerSuperblock,
     ) -> FsResult<alloc::vec::Vec<CheckpointMapBlock>, D::Error> {
         let mut maps = alloc::vec::Vec::new();
-        let base = superblock.checkpoint_descriptor_area_block;
-        if base & (1_u64 << 63) != 0
-            || superblock.checkpoint_descriptor_area_block_count & (1_u32 << 31) != 0
-        {
-            return Err(ApfsError::InvalidValue(
-                "checkpoint descriptor area is stored as a B-tree",
-            ).into());
+        let ring = descriptor_ring(superblock, self.info.superblock.block_count)?;
+        if ring.is_empty() {
+            return Ok(maps);
         }
         let count = superblock.checkpoint_descriptor_area_block_count;
-        if count == 0 {
-            return if superblock.checkpoint_descriptor_area_length == 0 {
-                Ok(maps)
-            } else {
-                Err(ApfsError::InvalidValue(
-                    "zero checkpoint descriptor area block count",
-                ).into())
-            };
-        }
-        if superblock.checkpoint_descriptor_area_start_index >= count
-            || superblock.checkpoint_descriptor_area_length > count
-            || base.checked_add(u64::from(count)).is_none_or(|end| end > self.info.superblock.block_count) {
+        let start = superblock.checkpoint_descriptor_area_start_index;
+        let length = superblock.checkpoint_descriptor_area_length;
+        if start >= count || length > count {
             return Err(ApfsError::InvalidValue("checkpoint descriptor ring bounds").into());
         }
-        for i in 0..superblock.checkpoint_descriptor_area_length {
-            let index = superblock
-                .checkpoint_descriptor_area_start_index
-                .checked_add(i)
-                .ok_or(ApfsError::AddressOverflow)?
-                % count;
-            let block = base
-                .checked_add(u64::from(index))
-                .ok_or(ApfsError::AddressOverflow)?;
+        // Both indices are below the ring count, which is less than 2^31.
+        for i in 0..length {
+            let block = ring.start + u64::from((start + i) % count);
             let data = self.read_apfs_block_vec(block).await?;
             let object = crate::types::ObjectHeader::parse(&data)?;
             if object.kind() == crate::types::ObjectType::CheckpointMap as u16 {
@@ -654,11 +734,8 @@ where
         &mut self,
         superblock: &ContainerSuperblock,
     ) -> FsResult<alloc::vec::Vec<CheckpointMapping>, D::Error> {
-        let mut mappings = alloc::vec::Vec::new();
-        for map in self.checkpoint_map_blocks(superblock).await? {
-            mappings.extend(map.mappings);
-        }
-        Ok(mappings)
+        Ok(self.checkpoint_map_blocks(superblock).await?
+            .into_iter().flat_map(|map| map.mappings).collect())
     }
 
     /// Finds the checkpoint mapping for an ephemeral object identifier.
@@ -692,27 +769,32 @@ where
         &mut self,
         superblock: &ContainerSuperblock,
     ) -> FsResult<ObjectMapBlock, D::Error> {
+        self.read_checkpoint_object(superblock, superblock.object_map_oid, |data| {
+            ObjectMapBlock::parse(&data)
+        })
+        .await
+    }
+
+    #[cfg(feature = "alloc")]
+    async fn read_checkpoint_object<T>(
+        &mut self,
+        superblock: &ContainerSuperblock,
+        oid: u64,
+        decode: fn(Vec<u8>) -> crate::Result<T>,
+    ) -> FsResult<T, D::Error> {
         let direct = self
-            .read_apfs_block_vec(superblock.object_map_oid)
+            .read_checked_block(oid)
             .await
-            .and_then(|data| {
-                checksum::verify_object(&data)?;
-                Ok(ObjectMapBlock::parse(&data)?)
-            });
+            .and_then(|data| decode(data).map_err(Error::from));
         let error = match direct {
-            Ok(object_map) => return Ok(object_map),
+            Ok(value) => return Ok(value),
             Err(error) => error,
         };
-        if let Some(mapping) = self
-            .find_ephemeral_object_mapping(superblock, superblock.object_map_oid)
+        let mapping = self
+            .find_ephemeral_object_mapping(superblock, oid)
             .await?
-        {
-            let data = self.read_apfs_block_vec(mapping.address).await?;
-            checksum::verify_object(&data)?;
-            Ok(ObjectMapBlock::parse(&data)?)
-        } else {
-            Err(error)
-        }
+            .ok_or(error)?;
+        Ok(decode(self.read_checked_block(mapping.address).await?)?)
     }
 
     /// Reads the owned root node of the container object-map B-tree.
@@ -788,8 +870,7 @@ where
             let Some(value) = self.object_map_resolve(&map, oid).await? else {
                 continue;
             };
-            let data = self.read_apfs_block_vec(value.address).await?;
-            checksum::verify_object(&data)?;
+            let data = self.read_checked_block(value.address).await?;
             volumes.push(VolumeSuperblock::parse(&data)?);
         }
         Ok(volumes)
@@ -852,8 +933,7 @@ where
     /// fails, or its bytes do not parse as an object map. Device errors propagate.
     #[cfg(feature = "alloc")]
     pub async fn object_map_at(&mut self, physical_block: u64) -> FsResult<ObjectMapBlock, D::Error> {
-        let data = self.read_apfs_block_vec(physical_block).await?;
-        checksum::verify_object(&data)?;
+        let data = self.read_checked_block(physical_block).await?;
         Ok(ObjectMapBlock::parse(&data)?)
     }
 
@@ -881,25 +961,8 @@ where
         &mut self,
         superblock: &ContainerSuperblock,
     ) -> FsResult<alloc::vec::Vec<u8>, D::Error> {
-        let direct = match self.read_apfs_block_vec(superblock.space_manager_oid).await {
-            Ok(data) => checksum::verify_object(&data).map(|_| data).map_err(Error::from),
-            Err(error) => Err(error),
-        };
-        match direct {
-            Ok(data) => Ok(data),
-            Err(direct_error) => {
-                if let Some(mapping) = self
-                    .find_ephemeral_object_mapping(superblock, superblock.space_manager_oid)
-                    .await?
-                {
-                    let data = self.read_apfs_block_vec(mapping.address).await?;
-                    checksum::verify_object(&data)?;
-                    Ok(data)
-                } else {
-                    Err(direct_error)
-                }
-            }
-        }
+        self.read_checkpoint_object(superblock, superblock.space_manager_oid, Ok)
+            .await
     }
 
     /// Walks the main device's `chunk_info_block_t` blocks and returns all
@@ -922,8 +985,7 @@ where
         let addresses = summary.main_device_chunk_info_block_addresses(&block_data)?;
         let mut entries = alloc::vec::Vec::new();
         for address in addresses {
-            let data = self.read_apfs_block_vec(address).await?;
-            checksum::verify_object(&data)?;
+            let data = self.read_checked_block(address).await?;
             entries.extend(crate::types::parse_chunk_info_block(&data)?);
         }
         Ok(entries)
@@ -935,15 +997,18 @@ where
         object_map: ObjectMapBlock,
     ) -> FsResult<alloc::vec::Vec<(ObjectMapKey, ObjectMapValue)>, D::Error> {
         let entries = self.btree_leaf_entries(object_map.tree_oid).await?;
-        let mut values = alloc::vec::Vec::new();
-        for entry in entries {
+        Ok(parse_entries(entries, |key, value| {
             let key = ObjectMapKey {
-                oid: crate::types::le_u64(&entry.key, 0)?,
-                xid: crate::types::le_u64(&entry.key, 8)?,
+                oid: crate::types::le_u64(key, 0)?,
+                xid: crate::types::le_u64(key, 8)?,
             };
-            values.push((key, ObjectMapValue::parse(&entry.value)?));
-        }
-        Ok(values)
+            Ok((key, ObjectMapValue::parse(value)?))
+        })?)
+    }
+
+    #[cfg(feature = "alloc")]
+    async fn read_tree_root(&mut self, block: u64, oid: u64) -> FsResult<BTreeRoot, D::Error> {
+        Ok(BTreeRoot::new(self.read_btree_node(block).await?, block, oid)?)
     }
 
     /// Reads the object-map tree rooted at `object_map`, bounded to `max_xid`.
@@ -953,16 +1018,8 @@ where
         object_map: ObjectMapBlock,
         max_xid: u64,
     ) -> FsResult<ObjectMapTree, D::Error> {
-        let node = self.read_btree_node(object_map.tree_oid).await?;
         Ok(ObjectMapTree {
-            root: BTreeRoot {
-                info: node.tree_info()?,
-                node,
-                block: object_map.tree_oid,
-                // An object-map tree's child links are physical addresses, so
-                // no key is rebased against the root's object identifier.
-                oid: 0,
-            },
+            root: self.read_tree_root(object_map.tree_oid, 0).await?,
             max_xid,
             pending_revert: object_map.pending_revert(),
         })
@@ -977,9 +1034,14 @@ where
         map: &ObjectMapTree,
         oid: u64,
     ) -> FsResult<Option<ObjectMapValue>, D::Error> {
-        let entries = self.object_map_oid_entries(map, oid).await?;
+        let order = |key: &[u8]| omap_key_order(key, oid, map.max_xid);
+        let mut walk = BTreeWalk::new(&map.root);
+        // Object-map children are absolute physical blocks, regardless of the tree flags.
+        while let Some(block) = walk.next_child(Some(&order))? {
+            self.read_walk_child(&mut walk, block, 0, None).await?;
+        }
         let mut newest: Option<(u64, ObjectMapValue)> = None;
-        for entry in entries {
+        for entry in walk.found {
             let xid = crate::types::le_u64(&entry.key, 8)?;
             if map.pending_revert.as_ref().is_some_and(|range| range.contains(&xid)) {
                 continue;
@@ -991,51 +1053,6 @@ where
         Ok(newest
             .map(|(_, value)| value)
             .filter(|value| value.flags & OMAP_VAL_DELETED == 0))
-    }
-
-    /// Collects, in key order, the object-map entries of `oid` whose
-    /// transaction identifier is at or below `map.max_xid`.
-    ///
-    /// An object-map tree stores physical child addresses, so this descent
-    /// never resolves a child through an object map. The keyed descent of a
-    /// virtual tree does, which is why the two do not call each other.
-    #[cfg(feature = "alloc")]
-    async fn object_map_oid_entries(
-        &mut self,
-        map: &ObjectMapTree,
-        oid: u64,
-    ) -> FsResult<alloc::vec::Vec<OwnedEntry>, D::Error> {
-        use core::cmp::Ordering;
-        let order = |key: &[u8]| omap_key_order(key, oid, map.max_xid);
-        let mut found = alloc::vec::Vec::new();
-        let mut visited = alloc::collections::BTreeSet::new();
-        visited.insert(map.root.block);
-        let mut stack = alloc::vec![map.root.node.clone()];
-        while let Some(node) = stack.pop() {
-            let entries = node.owned_entries(Some(map.root.info))?;
-            if node.is_leaf()? {
-                for entry in entries {
-                    if order(&entry.key)? == Ordering::Equal {
-                        found.push(entry);
-                    }
-                }
-                continue;
-            }
-            let children = range_children(&entries, &order)?;
-            // Pushed in reverse so the leftmost child is read first.
-            for index in children.into_iter().rev() {
-                let child_block = crate::types::le_u64(&entries[index].value, 0)?;
-                if !visited.insert(child_block) {
-                    return Err(ApfsError::InvalidValue("B-tree node revisited").into());
-                }
-                let child = self.read_btree_node(child_block).await?;
-                if node.node()?.level.checked_sub(1) != Some(child.node()?.level) {
-                    return Err(ApfsError::InvalidValue("B-tree child level").into());
-                }
-                stack.push(child);
-            }
-        }
-        Ok(found)
     }
 
     /// Walks a B-tree whose child links are physical block addresses and
@@ -1052,137 +1069,59 @@ where
         &mut self,
         root_physical_block: u64,
     ) -> FsResult<alloc::vec::Vec<OwnedEntry>, D::Error> {
-        self.walk_btree(root_physical_block, 0, 0, None, None).await
+        let root = self.read_tree_root(root_physical_block, 0).await?;
+        self.btree_entries(
+            &root, None, None, None::<fn(&[u8]) -> crate::Result<core::cmp::Ordering>>,
+        ).await
     }
 
     #[cfg(feature = "alloc")]
-    async fn walk_btree(
+    async fn read_walk_child(
         &mut self,
-        root_physical_block: u64,
-        root_flags: u32,
-        root_oid: u64,
-        virtual_map: Option<&ObjectMapTree>,
+        walk: &mut BTreeWalk<'_>,
+        block: u64,
+        flags: u32,
         volume: Option<&VolumeSuperblock>,
-    ) -> FsResult<alloc::vec::Vec<OwnedEntry>, D::Error> {
-        let root = match volume {
-            Some(volume) => self.read_volume_btree_node_with_flags(volume, root_physical_block, root_flags).await?,
-            None => self.read_btree_node_with_flags(root_physical_block, root_flags).await?,
-        };
-        let info = root.tree_info()?;
-        let mut leaves = alloc::vec::Vec::new();
-        let mut visited = alloc::collections::BTreeSet::new();
-        visited.insert(root_physical_block);
-        let mut stack = alloc::vec![root];
-        while let Some(node) = stack.pop() {
-            let is_leaf = node.is_leaf()?;
-            let entries = node.owned_entries(Some(info))?;
-            if is_leaf {
-                leaves.extend(entries);
-            } else {
-                for entry in entries.into_iter().rev() {
-                    let child = self
-                        .btree_child(&node, &entry.value, info, root_oid, virtual_map, volume, &mut visited)
-                        .await?;
-                    stack.push(child);
-                }
-            }
-        }
-        Ok(leaves)
-    }
-
-    /// Reads the child an index entry's value points at, resolving virtual
-    /// children through `virtual_map`, and checks it sits one level below
-    /// `parent` and has not been visited before.
-    #[cfg(feature = "alloc")]
-    #[allow(clippy::too_many_arguments)]
-    async fn btree_child(
-        &mut self,
-        parent: &OwnedBTreeNode,
-        value: &[u8],
-        info: crate::types::BTreeInfo,
-        root_oid: u64,
-        virtual_map: Option<&ObjectMapTree>,
-        volume: Option<&VolumeSuperblock>,
-        visited: &mut alloc::collections::BTreeSet<u64>,
-    ) -> FsResult<OwnedBTreeNode, D::Error> {
-        let virtual_children = info.fixed.flags & BTREE_PHYSICAL == 0;
-        let mut child_oid = crate::types::le_u64(value, 0)?;
-        if virtual_children && info.fixed.flags & BTREE_HASHED != 0 {
-            child_oid = root_oid
-                .checked_add(child_oid)
-                .ok_or(ApfsError::AddressOverflow)?;
-        }
-        let (child_block, child_flags) = match virtual_map {
-            Some(map) if virtual_children => {
-                let mapping = self.object_map_resolve(map, child_oid).await?.ok_or(
-                    ApfsError::InvalidValue("B-tree child object not in object map"),
-                )?;
-                (mapping.address, mapping.flags)
-            }
-            _ => (child_oid, 0),
-        };
-        if !visited.insert(child_block) {
-            return Err(ApfsError::InvalidValue("B-tree node revisited").into());
-        }
+    ) -> FsResult<(), D::Error> {
+        walk.visit(block)?;
         let child = match volume {
-            Some(volume) => self.read_volume_btree_node_with_flags(volume, child_block, child_flags).await?,
-            None => self.read_btree_node_with_flags(child_block, child_flags).await?,
+            Some(volume) => self.read_volume_btree_node_with_flags(volume, block, flags).await?,
+            None => self.read_btree_node_with_flags(block, flags).await?,
         };
-        if parent.node()?.level.checked_sub(1) != Some(child.node()?.level) {
-            return Err(ApfsError::InvalidValue("B-tree child level").into());
-        }
-        Ok(child)
+        walk.push(child)?;
+        Ok(())
     }
 
-    /// Collects, in key order, the leaf entries whose key `order` reports as
-    /// `Equal`; `order` places a key relative to the wanted (contiguous) key
-    /// range. An index entry's child spans from its key to the next entry's
-    /// key, so the descent enters only the children that can hold the range
-    /// and reads the paths to it rather than the whole tree.
+    /// Collects leaf entries in key order. With `order`, descends only into
+    /// children that can contain keys it reports as `Equal`.
     #[cfg(feature = "alloc")]
-    async fn btree_range<F>(
+    async fn btree_entries<F>(
         &mut self,
         root: &BTreeRoot,
         virtual_map: Option<&ObjectMapTree>,
         volume: Option<&VolumeSuperblock>,
-        order: F,
+        order: Option<F>,
     ) -> FsResult<alloc::vec::Vec<OwnedEntry>, D::Error>
     where
         F: Fn(&[u8]) -> crate::Result<core::cmp::Ordering>,
     {
-        use core::cmp::Ordering;
-        let mut found = alloc::vec::Vec::new();
-        let mut visited = alloc::collections::BTreeSet::new();
-        visited.insert(root.block);
-        let mut stack = alloc::vec![root.node.clone()];
-        while let Some(node) = stack.pop() {
-            let entries = node.owned_entries(Some(root.info))?;
-            if node.is_leaf()? {
-                for entry in entries {
-                    if order(&entry.key)? == Ordering::Equal {
-                        found.push(entry);
-                    }
+        let virtual_children = root.info.fixed.flags & BTREE_PHYSICAL == 0;
+        let mut walk = BTreeWalk::new(root);
+        while let Some(mut oid) = walk.next_child(order.as_ref())? {
+            if virtual_children && root.info.fixed.flags & BTREE_HASHED != 0 {
+                oid = root.oid.checked_add(oid).ok_or(ApfsError::AddressOverflow)?;
+            }
+            let (block, flags) = match virtual_map {
+                Some(map) if virtual_children => {
+                    let mapping = self.object_map_resolve(map, oid).await?
+                        .ok_or(ApfsError::InvalidValue("B-tree child object not in object map"))?;
+                    (mapping.address, mapping.flags)
                 }
-                continue;
-            }
-            let children = range_children(&entries, &order)?;
-            // Pushed in reverse so the leftmost child is read first.
-            for index in children.into_iter().rev() {
-                let child = self
-                    .btree_child(
-                        &node,
-                        &entries[index].value,
-                        root.info,
-                        root.oid,
-                        virtual_map,
-                        volume,
-                        &mut visited,
-                    )
-                    .await?;
-                stack.push(child);
-            }
+                _ => (oid, 0),
+            };
+            self.read_walk_child(&mut walk, block, flags, volume).await?;
         }
-        Ok(found)
+        Ok(walk.found)
     }
 
     /// Takes the volume's resolved trees out of the cache, loading them when
@@ -1203,10 +1142,17 @@ where
         {
             return Ok(trees);
         }
+        self.read_volume_trees(volume).await
+    }
+
+    #[cfg(feature = "alloc")]
+    async fn read_volume_trees(
+        &mut self,
+        volume: &VolumeSuperblock,
+    ) -> FsResult<VolumeTrees, D::Error> {
+        let xid = volume.object.transaction_identifier;
         let object_map = self.object_map_at(volume.object_map_oid).await?;
-        let map = self
-            .object_map_tree_root(object_map, volume.object.transaction_identifier)
-            .await?;
+        let map = self.object_map_tree_root(object_map, xid).await?;
         let root = self
             .object_map_resolve(&map, volume.root_tree_oid)
             .await?
@@ -1216,17 +1162,11 @@ where
         let node = self
             .read_volume_btree_node_with_flags(volume, root.address, root.flags)
             .await?;
-        let fs = BTreeRoot {
-            info: node.tree_info()?,
-            node,
-            block: root.address,
-            oid: volume.root_tree_oid,
-        };
         Ok(VolumeTrees {
             volume_id: volume.volume_id,
             xid,
             map,
-            fs,
+            fs: BTreeRoot::new(node, root.address, volume.root_tree_oid)?,
             // The file extent tree root is read only when a stream needs it.
             fext: None,
         })
@@ -1245,22 +1185,21 @@ where
         const NAME_OID: u64 = (1 << 60) - 1;
         let block = volume.snapshot_metadata_tree_oid;
         if block == 0 { return Err(ErrorKind::NotFound.into()); }
-        let node = self.read_btree_node(block).await?;
-        let root = BTreeRoot { info: node.tree_info()?, node, block, oid: block };
+        let root = self.read_tree_root(block, block).await?;
         let xid = match selector {
             SnapshotSelector::Xid(xid) => xid,
             SnapshotSelector::Name(name) => {
                 if name.is_empty() || name.as_bytes().contains(&0) {
                     return Err(ErrorKind::InvalidInput.into());
                 }
-                let names = self.btree_range(&root, None, None, |key| {
+                let names = self.btree_entries(&root, None, None, Some(|key: &[u8]| {
                     let order = fs_key_order(key, NAME_OID, SNAP_NAME)?;
                     if order != Ordering::Equal { return Ok(order); }
                     let len = u16::from_le_bytes(crate::types::take(key, 8)?) as usize;
                     let stored = key.get(10..10 + len).and_then(|name| name.strip_suffix(&[0]))
                         .ok_or(ApfsError::InvalidValue("snapshot name key"))?;
                     Ok(stored.cmp(name.as_bytes()))
-                }).await?;
+                })).await?;
                 let entry = match names.as_slice() {
                     [entry] => entry,
                     [] => return Err(ErrorKind::NotFound.into()),
@@ -1272,7 +1211,7 @@ where
         if xid == 0 || xid > volume.object.transaction_identifier {
             return Err(ErrorKind::NotFound.into());
         }
-        let records = self.btree_range(&root, None, None, |key| fs_key_order(key, xid, SNAP_META)).await?;
+        let records = self.btree_entries(&root, None, None, Some(|key: &[u8]| fs_key_order(key, xid, SNAP_META))).await?;
         let entry = match records.as_slice() {
             [entry] => entry,
             [] => return Err(ErrorKind::NotFound.into()),
@@ -1288,8 +1227,7 @@ where
             return Err(ApfsError::Unsupported("dataless APFS snapshot").into());
         }
         let address = crate::types::le_u64(&entry.value, 8)?;
-        let bytes = self.read_apfs_block_vec(address).await?;
-        checksum::verify_object(&bytes)?;
+        let bytes = self.read_checked_block(address).await?;
         let mut snapshot = VolumeSuperblock::parse(&bytes)?;
         if snapshot.object.identifier != address
             || snapshot.object.transaction_identifier != xid
@@ -1315,11 +1253,10 @@ where
         if block == 0 || map.pending_revert().is_some_and(|range| range.contains(&xid)) {
             return Err(ErrorKind::NotFound.into());
         }
-        let node = self.read_btree_node(block).await?;
-        let root = BTreeRoot { info: node.tree_info()?, node, block, oid: 0 };
-        let records = self.btree_range(&root, None, None, |key| {
+        let root = self.read_tree_root(block, 0).await?;
+        let records = self.btree_entries(&root, None, None, Some(|key: &[u8]| {
             Ok(crate::types::le_u64(key, 0)?.cmp(&xid))
-        }).await?;
+        })).await?;
         let entry = match records.as_slice() {
             [entry] => entry,
             [] => return Err(ErrorKind::NotFound.into()),
@@ -1349,11 +1286,18 @@ where
         id: u64,
         record_type: u8,
     ) -> FsResult<alloc::vec::Vec<OwnedEntry>, D::Error> {
+        self.cached_fs_entries(volume, |key: &[u8]| fs_key_order(key, id, record_type)).await
+    }
+
+    #[cfg(feature = "alloc")]
+    async fn cached_fs_entries(
+        &mut self,
+        volume: &VolumeSuperblock,
+        order: impl Fn(&[u8]) -> crate::Result<core::cmp::Ordering>,
+    ) -> FsResult<Vec<OwnedEntry>, D::Error> {
         let trees = self.take_volume_trees(volume).await?;
         let found = self
-            .btree_range(&trees.fs, Some(&trees.map), Some(volume), |key| {
-                fs_key_order(key, id, record_type)
-            })
+            .btree_entries(&trees.fs, Some(&trees.map), Some(volume), Some(order))
             .await;
         self.trees = Some(trees);
         found
@@ -1363,7 +1307,7 @@ where
     /// stream, or none when the volume has no such tree. The tree root is read
     /// on first use.
     #[cfg(feature = "alloc")]
-    pub(crate) async fn sealed_stream_extents(
+    async fn sealed_stream_extents(
         &mut self,
         volume: &VolumeSuperblock,
         id: u64,
@@ -1373,24 +1317,14 @@ where
         }
         let mut trees = self.take_volume_trees(volume).await?;
         if trees.fext.is_none() {
-            let node = self.read_btree_node_with_flags(volume.fext_tree_oid, 0).await?;
-            trees.fext = Some(BTreeRoot {
-                info: node.tree_info()?,
-                node,
-                block: volume.fext_tree_oid,
-                oid: 0,
-            });
+            trees.fext = Some(self.read_tree_root(volume.fext_tree_oid, 0).await?);
         }
         let found = match trees.fext.as_ref() {
-            Some(fext) => self.btree_range(fext, None, None, |key| fext_key_order(key, id)).await,
+            Some(fext) => self.btree_entries(fext, None, None, Some(|key: &[u8]| fext_key_order(key, id))).await,
             None => Ok(alloc::vec::Vec::new()),
         };
         self.trees = Some(trees);
-        let mut extents = alloc::vec::Vec::new();
-        for entry in found? {
-            extents.push(FileExtentRecord::parse_fext(&entry.key, &entry.value)?);
-        }
-        Ok(extents)
+        Ok(parse_entries(found?, FileExtentRecord::parse_fext)?)
     }
 
     /// Loads a volume's object map as of its transaction, skipping mappings pending revert.
@@ -1431,18 +1365,8 @@ where
         if self.unlocked.is_some() {
             self.check_unlocked_volume(volume)?;
         }
-        let object_map = self.object_map_at(volume.object_map_oid).await?;
-        let map = self
-            .object_map_tree_root(object_map, volume.object.transaction_identifier)
-            .await?;
-        let root = self
-            .object_map_resolve(&map, volume.root_tree_oid)
-            .await?
-            .ok_or(ApfsError::InvalidValue(
-                "volume root tree object not found",
-            ))?;
-        self.walk_btree(root.address, root.flags, volume.root_tree_oid, Some(&map), Some(volume))
-            .await
+        let trees = self.read_volume_trees(volume).await?;
+        self.btree_entries(&trees.fs, Some(&trees.map), Some(volume), None::<fn(&[u8]) -> crate::Result<core::cmp::Ordering>>).await
     }
 
     /// Lists owned entries for a directory inode.
@@ -1457,15 +1381,11 @@ where
         volume: &VolumeSuperblock,
         directory_id: u64,
     ) -> FsResult<alloc::vec::Vec<OwnedDirectoryEntryRecord>, D::Error> {
-        let mut records = alloc::vec::Vec::new();
         let layout = volume.directory_key_layout();
         let entries = self
             .filesystem_records(volume, directory_id, crate::types::filesystem::FS_TYPE_DIRECTORY_RECORD)
             .await?;
-        for entry in entries {
-            records.push(OwnedDirectoryEntryRecord::parse(&entry.key, &entry.value, layout)?);
-        }
-        Ok(records)
+        Ok(parse_entries(entries, |key, value| OwnedDirectoryEntryRecord::parse(key, value, layout))?)
     }
 
     /// Finds an owned entry by name in a directory inode.
@@ -1520,15 +1440,10 @@ where
             DirectoryKeyLayout::Hashed => None,
         };
         if let Some(key) = key {
-            let trees = self.take_volume_trees(volume).await?;
             let entries = self
-                .btree_range(&trees.fs, Some(&trees.map), Some(volume), |raw| key.order(raw, directory_id))
-                .await;
-            self.trees = Some(trees);
-            let records = entries?
-                .into_iter()
-                .map(|entry| OwnedDirectoryEntryRecord::parse(&entry.key, &entry.value, layout))
-                .collect::<crate::Result<alloc::vec::Vec<_>>>()?;
+                .cached_fs_entries(volume, |raw: &[u8]| key.order(raw, directory_id))
+                .await?;
+            let records = parse_entries(entries, |key, value| OwnedDirectoryEntryRecord::parse(key, value, layout))?;
             if let Some(found) = matching_directory_entry(records, name, comparison) {
                 return Ok(Some(found));
             }
@@ -1661,12 +1576,23 @@ where
         volume: &VolumeSuperblock,
         id: u64,
     ) -> FsResult<alloc::vec::Vec<FileExtentRecord>, D::Error> {
+        self.collect_file_extents(volume, id, |error| Err(error.into())).await
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) async fn collect_file_extents(
+        &mut self, volume: &VolumeSuperblock, id: u64,
+        mut on_invalid: impl FnMut(ApfsError) -> FsResult<(), D::Error>,
+    ) -> FsResult<Vec<FileExtentRecord>, D::Error> {
         let mut extents = alloc::vec::Vec::new();
         let entries = self
             .filesystem_records(volume, id, crate::types::filesystem::FS_TYPE_FILE_EXTENT)
             .await?;
         for entry in entries {
-            extents.push(FileExtentRecord::parse(&entry.key, &entry.value)?);
+            match FileExtentRecord::parse(&entry.key, &entry.value) {
+                Ok(extent) => extents.push(extent),
+                Err(error) => on_invalid(error)?,
+            }
         }
         extents.extend(self.sealed_stream_extents(volume, id).await?);
         extents.sort_by_key(|extent| extent.logical_address);
@@ -1677,12 +1603,20 @@ where
     pub(crate) async fn xattr_entry(
         &mut self, volume: &VolumeSuperblock, id: u64, name: &str,
     ) -> FsResult<Option<OwnedEntry>, D::Error> {
+        self.find_xattr(volume, id, name, || ApfsError::InvalidValue("duplicate extended attribute").into()).await
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) async fn find_xattr(
+        &mut self, volume: &VolumeSuperblock, id: u64, name: &str,
+        duplicate: impl FnOnce() -> Error<D::Error>,
+    ) -> FsResult<Option<OwnedEntry>, D::Error> {
         let entries = self.filesystem_records(volume, id, filesystem::FS_TYPE_XATTR).await?;
         let mut found = None;
         for entry in entries {
             let Ok((_, key)) = XattrRecord::parse_key(&entry.key) else { continue };
             if key == name && found.replace(entry).is_some() {
-                return Err(ApfsError::InvalidValue("duplicate extended attribute").into());
+                return Err(duplicate());
             }
         }
         Ok(found)
@@ -1869,11 +1803,7 @@ where
         if !volume.is_sealed() || volume.fext_tree_oid == 0 {
             return Ok(alloc::vec::Vec::new());
         }
-        let mut extents = alloc::vec::Vec::new();
-        for entry in self.btree_leaf_entries(volume.fext_tree_oid).await? {
-            extents.push(FileExtentRecord::parse_fext(&entry.key, &entry.value)?);
-        }
-        Ok(extents)
+        Ok(parse_entries(self.btree_leaf_entries(volume.fext_tree_oid).await?, FileExtentRecord::parse_fext)?)
     }
 
     /// Returns the effective file size; see [`filesystem::stream_size`].
@@ -2008,11 +1938,8 @@ where
         #[cfg(feature = "encryption")]
         {
             self.check_unlocked_volume(volume)?;
-            if extents.iter().any(|extent| extent.cryptography_id != 0)
-                && self.unlocked.as_ref().is_none_or(|unlocked| unlocked.uuid != volume.volume_id)
-            {
-                return Err(Error::new(ErrorKind::InvalidInput, "APFS selected volume is not unlocked")
-                    .with_detail(Detail::Credentials.code()));
+            if extents.iter().any(|extent| extent.cryptography_id != 0) {
+                self.require_volume_key(volume)?;
             }
         }
         #[cfg(not(feature = "encryption"))]
@@ -2056,15 +1983,12 @@ where
                 return Err(ApfsError::Unsupported("encrypted file extents").into());
             }
             if extent.cryptography_id != 0 {
-                extent.cryptography_id.checked_add(extent.length.div_ceil(block_size))
-                    .and_then(|end| end.checked_mul(u64::from(self.info.superblock.block_size / 512)))
+                let end = extent.cryptography_id.checked_add(extent.length.div_ceil(block_size))
                     .ok_or(ApfsError::AddressOverflow)?;
+                self.crypto_sector(end)?;
             }
-            if extent.physical_block != 0 {
-                let blocks = extent.length.div_ceil(block_size);
-                if extent.physical_block.checked_add(blocks).is_none_or(|end| end > self.info.superblock.block_count) {
-                    return Err(ApfsError::InvalidValue("file extent outside container").into());
-                }
+            if !extent.fits_container(block_size, self.info.superblock.block_count) {
+                return Err(ApfsError::InvalidValue("file extent outside container").into());
             }
         }
         Ok(())
@@ -2151,24 +2075,21 @@ where
             let within = (relative % block_size) as usize;
             let out = (pos - offset) as usize;
             let blocks = (stop - pos) / block_size;
-            if within == 0 && blocks != 0 {
+            let direct = within == 0 && blocks != 0;
+            let (data, len) = if direct {
                 let len = (blocks * block_size) as usize;
-                let data = &mut buf[out..out + len];
-                self.read_apfs_blocks(physical, data).await?;
-                #[cfg(feature = "encryption")]
-                self.decrypt_extent_blocks(extent, relative / block_size, block_size, data)?;
-                pos += len as u64;
-                continue;
-            }
-            if scratch.len() as u64 != block_size {
+                (&mut buf[out..out + len], len)
+            } else {
                 scratch.resize(block_size as usize, 0);
-            }
-            self.read_apfs_block(physical, scratch).await?;
+                (scratch.as_mut_slice(), (block_size - within as u64).min(stop - pos) as usize)
+            };
+            self.read_apfs_blocks(physical, data).await?;
             #[cfg(feature = "encryption")]
-            self.decrypt_extent_blocks(extent, relative / block_size, block_size, scratch)?;
-            let n = (block_size - within as u64).min(stop - pos) as usize;
-            buf[out..out + n].copy_from_slice(&scratch[within..within + n]);
-            pos += n as u64;
+            self.decrypt_extent_blocks(extent, relative / block_size, data)?;
+            if !direct {
+                buf[out..out + len].copy_from_slice(&scratch[within..within + len]);
+            }
+            pos += len as u64;
         }
         Ok(())
     }
@@ -2178,15 +2099,13 @@ where
         &self,
         extent: &FileExtentRecord,
         block: u64,
-        block_size: u64,
         data: &mut [u8],
     ) -> FsResult<(), D::Error> {
         if extent.cryptography_id == 0 {
             return Ok(());
         }
-        let tweak = extent.cryptography_id.checked_add(block)
-            .and_then(|block| block.checked_mul(block_size / 512))
-            .ok_or(ApfsError::AddressOverflow)?;
+        let block = extent.cryptography_id.checked_add(block).ok_or(ApfsError::AddressOverflow)?;
+        let tweak = self.crypto_sector(block)?;
         self.unlocked.as_ref().ok_or(ErrorKind::InvalidInput)?.key.decrypt(data, tweak)?;
         Ok(())
     }
@@ -2234,9 +2153,7 @@ where
     /// its bytes do not parse as a B-tree node. Device errors propagate.
     #[cfg(feature = "alloc")]
     pub async fn read_btree_node(&mut self, physical_block: u64) -> FsResult<OwnedBTreeNode, D::Error> {
-        let data = self.read_apfs_block_vec(physical_block).await?;
-        checksum::verify_object(&data)?;
-        Ok(OwnedBTreeNode::parse(data)?)
+        self.read_scoped_btree_node(physical_block, 0).await
     }
 
     /// Reads an owned B-tree node using the flags of the object-map entry that
@@ -2277,14 +2194,11 @@ where
         omap_flags: u32,
     ) -> FsResult<OwnedBTreeNode, D::Error> {
         #[cfg(feature = "encryption")]
-        if omap_flags & OMAP_VAL_ENCRYPTED != 0
-            && self.unlocked.as_ref().is_none_or(|unlocked| unlocked.uuid != volume.volume_id)
-        {
+        if omap_flags & OMAP_VAL_ENCRYPTED != 0 {
             if self.unlocked.is_none() {
                 return Err(ApfsError::Unsupported("encrypted B-tree nodes").into());
             }
-            return Err(Error::new(ErrorKind::InvalidInput, "APFS selected volume is not unlocked")
-                .with_detail(Detail::Credentials.code()));
+            self.require_volume_key(volume)?;
         }
         #[cfg(not(feature = "encryption"))]
         let _ = volume;
@@ -2307,9 +2221,8 @@ where
         let data = {
         let mut data = data;
         if omap_flags & OMAP_VAL_ENCRYPTED != 0 {
-            let first_sector = physical_block.checked_mul(u64::from(self.info.superblock.block_size / 512))
-                .ok_or(ApfsError::AddressOverflow)?;
-            self.unlocked.as_ref().ok_or(ErrorKind::InvalidInput)?.key.decrypt(&mut data, first_sector)?;
+            let sector = self.crypto_sector(physical_block)?;
+            self.unlocked.as_ref().ok_or(ErrorKind::InvalidInput)?.key.decrypt(&mut data, sector)?;
         }
         data
         };

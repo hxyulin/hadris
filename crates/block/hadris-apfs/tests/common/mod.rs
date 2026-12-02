@@ -248,6 +248,15 @@ pub fn build_image_variant(variant: Variant) -> Vec<u8> {
     build_image_records(variant, records)
 }
 
+#[allow(dead_code)]
+pub fn truncated_extent_image() -> Vec<u8> {
+    let mut records = vec![inode_entry(2, 2, 0o040755, 0)];
+    records.extend(file_records(Variant::Plain, 0..1));
+    records.last_mut().unwrap().1.truncate(16);
+    records.extend(file_records(Variant::Plain, 1..2));
+    build_image_records(Variant::Plain, records)
+}
+
 /// Builds the image with `records` as the filesystem tree's contents.
 fn build_image_records(variant: Variant, records: Vec<Entry>) -> Vec<u8> {
     build_image_with_blocks(variant, records, IMAGE_BLOCKS)

@@ -156,7 +156,10 @@ def calls(path):
         mnemonic, operands = m.groups()
         if mnemonic in ("blx", "jalr") and "<" not in operands:
             indirect.add(current)
-        for name, _ in target.findall(operands):
+        for name, offset in target.findall(operands):
+            # A jump into shared code within another symbol does not enter that function.
+            if offset and mnemonic not in ("bl", "bl.w", "blx", "jal", "jalr", "c.jal", "c.jalr"):
+                continue
             callee = addresses.get(name)
             if callee is not None and callee != current:
                 edges[current].add(callee)

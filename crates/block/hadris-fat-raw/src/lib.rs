@@ -68,6 +68,8 @@ extern crate std;
 mod boot;
 mod bpb;
 mod chain;
+#[cfg(any(feature = "sync", feature = "async"))]
+mod check_report;
 mod detail;
 mod dirent;
 mod entry;

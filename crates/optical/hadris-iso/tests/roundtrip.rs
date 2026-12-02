@@ -773,8 +773,13 @@ fn extras_read_the_descriptor_catalog_and_records() {
     let mut small = [0u8; 64];
     let err = iso.boot_catalog(&mut small).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    let mut exact = [0xff; 129];
+    let exact_catalog = iso.boot_catalog(&mut exact).unwrap().unwrap();
     let mut buf = [0u8; 2048];
     let catalog = iso.boot_catalog(&mut buf).unwrap().unwrap();
+    assert_eq!(exact_catalog.as_bytes().len(), 128);
+    assert_eq!(exact_catalog, catalog);
+    assert_eq!(exact[128], 0xff);
     let entries: Vec<_> = catalog.entries().collect();
     assert_eq!(entries.len(), 2);
     assert_eq!(catalog.default_entry(), entries[0]);
@@ -946,6 +951,40 @@ fn directories_have_no_length() {
         assert!(docs.file_type().is_dir());
         assert_eq!(docs.len(), 0, "{ns:?}");
     }
+}
+
+#[test]
+fn joliet_parent_uses_the_path_table_for_self_referencing_records() {
+    let mut iso = image(&sample(false, false), &full());
+    let (child, parent) = {
+        let mut view =
+            IsoFs::mount_namespace(&mut iso, MountOptions::new(), Namespace::Joliet).unwrap();
+        let child = view.resolve_path("/docs").unwrap();
+        (child, view.root())
+    };
+    let start = child.get() as usize;
+    let bytes = iso.get_mut();
+    let dotdot = start + usize::from(bytes[start]);
+    assert_eq!(bytes[dotdot + 33], 1);
+    let own_extent = (start / 2048) as u32;
+    bytes[dotdot + 2..dotdot + 6].copy_from_slice(&own_extent.to_le_bytes());
+    bytes[dotdot + 6..dotdot + 10].copy_from_slice(&own_extent.to_be_bytes());
+
+    let mut view =
+        IsoFs::mount_namespace(&mut iso, MountOptions::new(), Namespace::Joliet).unwrap();
+    assert_eq!(view.parent(child).unwrap(), parent);
+
+    #[cfg(feature = "async")]
+    common::block_on(async {
+        let mut view = hadris_iso::async_::IsoFs::mount_namespace(
+            &mut iso,
+            MountOptions::new(),
+            Namespace::Joliet,
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.parent(child).await.unwrap(), parent);
+    });
 }
 
 #[test]

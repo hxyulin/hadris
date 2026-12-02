@@ -5,12 +5,11 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use hadris_fs::FileType;
-use hadris_io::sync::Read;
 use tempfile::{NamedTempFile, TempDir, TempPath};
 
 use hadris_cpio::sync::Entry;
 
-use super::{GroupKey, Input, for_each_entry, link_key, open_reader};
+use super::{GroupKey, Input, entry_chunks, for_each_entry, link_key, open_reader};
 
 /// Where `name` goes below `output`, or `None` for a name that is the
 /// output directory itself, such as `.` or `./`. Leading `/` and `.`
@@ -288,16 +287,10 @@ impl Extractor {
     fn write_file(&mut self, entry: &mut Entry<'_, Input>, dest: &Path) -> Result<()> {
         let mut file = create_file(dest)?;
         self.created.insert(dest.to_path_buf());
-        loop {
-            let read = entry
-                .read(&mut self.buf)
-                .context("Failed to read file data")?;
-            if read == 0 {
-                break;
-            }
-            file.write_all(&self.buf[..read])
-                .with_context(|| format!("Failed to write file: {}", dest.display()))?;
-        }
+        entry_chunks(entry, &mut self.buf, "Failed to read file data", |chunk| {
+            file.write_all(chunk)
+                .with_context(|| format!("Failed to write file: {}", dest.display()))
+        })?;
         set_mode(&file, entry.mode() & self.mask);
         Ok(())
     }
@@ -335,15 +328,9 @@ impl Extractor {
             .and_then(|group| group.names.first().cloned())
         else {
             let mut data = NamedTempFile::new().context("Failed to retain hard link data")?;
-            loop {
-                let n = entry
-                    .read(&mut self.buf)
-                    .context("Failed to read file data")?;
-                if n == 0 {
-                    break;
-                }
-                data.write_all(&self.buf[..n])?;
-            }
+            entry_chunks(entry, &mut self.buf, "Failed to read file data", |chunk| {
+                Ok(data.write_all(chunk)?)
+            })?;
             self.links.groups.entry(key).or_default().data =
                 GroupData::Spooled(data.into_temp_path());
             return Ok(());
@@ -381,15 +368,15 @@ impl Extractor {
 
     fn symlink(&mut self, entry: &mut Entry<'_, Input>, dest: &Path) -> Result<()> {
         let mut target = Vec::new();
-        loop {
-            let read = entry
-                .read(&mut self.buf)
-                .context("Failed to read symlink target")?;
-            if read == 0 {
-                break;
-            }
-            target.extend_from_slice(&self.buf[..read]);
-        }
+        entry_chunks(
+            entry,
+            &mut self.buf,
+            "Failed to read symlink target",
+            |chunk| {
+                target.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?;
         let target = String::from_utf8(target).context("Symlink target is not valid UTF-8")?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, dest)

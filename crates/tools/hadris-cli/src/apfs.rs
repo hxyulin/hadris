@@ -10,6 +10,9 @@ use hadris::io::StdIo;
 use hadris::storage::sync::StreamDevice;
 use hadris::storage::{BlockSize, Partition, ReadOnly};
 
+use crate::common::print_warnings;
+use crate::vfs::{find_entry, is_plain_name, read_open_file};
+
 type Device = Partition<StreamDevice<ReadOnly<StdIo<std::fs::File>>>>;
 
 #[derive(clap::Args)]
@@ -232,25 +235,16 @@ pub fn run(args: Args) -> Result<()> {
             let mut fs = mount(&source)?;
             let node = fs.resolve(source.path.as_bytes(), Resolve::Follow)?;
             fs.open(node, OpenMode::Read)?;
-            let copied = (|| -> Result<()> {
-                let mut stdout = io::stdout().lock();
-                let mut buffer = [0u8; 64 * 1024];
-                let mut offset = 0;
-                loop {
-                    let count = fs.read(node, offset, &mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    stdout.write_all(&buffer[..count])?;
-                    offset += count as u64;
-                }
-                stdout.flush()?;
+            let mut stdout = io::stdout().lock();
+            let copied = read_open_file(&mut fs, node, &mut [0; 64 * 1024], move |chunk| {
+                match chunk {
+                    Some(bytes) => stdout.write_all(bytes),
+                    None => stdout.flush(),
+                }?;
                 Ok(())
-            })();
-            let closed = fs.close(node);
+            });
             fs.forget(node, 1);
             copied?;
-            closed?;
         }
         Command::Extract { source, output } => {
             if output.exists() && !output.is_dir() {
@@ -270,19 +264,12 @@ pub fn run(args: Args) -> Result<()> {
             } else {
                 let parent =
                     fs.resolve(format!("{}/..", source.path).as_bytes(), Resolve::Lexical)?;
-                let mut cursor = DirCursor::START;
-                let name = loop {
-                    match fs.readdir(parent, cursor)? {
-                        Some(entry) if entry.node() == node => {
-                            break entry.name().as_bytes().to_vec();
-                        }
-                        Some(entry) => cursor = entry.next_cursor(),
-                        None => bail!("path is not listed in its parent directory"),
-                    }
-                };
+                let entry = find_entry(&mut fs, parent, node)?
+                    .context("path is not listed in its parent directory")?;
+                let name = entry.name().as_bytes().to_vec();
                 fs.forget(parent, 1);
                 let name = std::str::from_utf8(&name)?;
-                if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
+                if !is_plain_name(name) {
                     bail!("directory name is not a plain host path component");
                 }
                 output.join(name)
@@ -290,10 +277,7 @@ pub fn run(args: Args) -> Result<()> {
             let volume = Volume::new(fs);
             let tree = read_tree(&volume, &source.path)?;
             std::fs::create_dir_all(&target)?;
-            let report = host::write_tree(&target, &tree)?;
-            for warning in report.warnings() {
-                eprintln!("warning: {warning}");
-            }
+            print_warnings(&host::write_tree(&target, &tree)?, true);
         }
     }
     Ok(())

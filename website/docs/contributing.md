@@ -40,17 +40,5 @@ npm run build
 docs only. A release rebuilds the deployed site, so a new minor appears
 without further changes.
 
-## Documentation responsibilities
-
-- The root README introduces the project and its architecture.
-- The documentation site owns concepts, crate selection, and task-oriented
-  workflows.
-- Crate READMEs explain package-specific features, minimum configurations, and
-  a quick start.
-- Rustdoc owns detailed API contracts and examples tied to individual items.
-
-Prefer linking between these layers instead of copying long sections. New
-website examples should come from a compiled workspace example when practical;
-otherwise verify the exact feature combination and API names before publishing.
-When Cargo features change, update the capability matrix and affected crate
-README in the same pull request.
+When Cargo features change, update the [feature matrix](./concepts/features.md)
+and affected crate README in the same pull request.

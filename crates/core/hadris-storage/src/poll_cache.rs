@@ -1,6 +1,7 @@
-use super::async_::BlockDevice;
+use crate::block_poll::{BlockDevice, cancel_pending, track_poll};
+use crate::device::check_blocks;
 use crate::{BlockIndex, BlockSize};
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, ready};
 use hadris_io::{Error, ErrorKind, ErrorType};
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct Cache<D> {
     inner: D,
     cache: crate::cache::CacheState,
     written: bool,
+    immediate: bool,
 }
 /// Independent progress for a cached operation.
 #[derive(Debug, Default)]
@@ -39,12 +41,16 @@ pub struct CacheOperation<S> {
 }
 impl<D: BlockDevice> Cache<D> {
     /// Caches at most `capacity` blocks; zero is treated as one.
+    #[cfg(feature = "async")]
     pub fn new(inner: D, capacity: usize) -> Self {
-        let size = inner.block_size().get() as usize;
+        Self::with_mode(inner, capacity, false)
+    }
+    pub(crate) fn with_mode(inner: D, capacity: usize, immediate: bool) -> Self {
         Self {
+            cache: crate::cache::CacheState::new(capacity, inner.block_size()),
             inner,
-            cache: crate::cache::CacheState::new(capacity, size),
             written: false,
+            immediate,
         }
     }
     /// Whether unflushed writes remain.
@@ -69,7 +75,7 @@ impl<D: BlockDevice> Cache<D> {
     }
     /// Most blocks the cache holds.
     pub fn capacity(&self) -> usize {
-        self.cache.capacity()
+        self.cache.blocks.capacity()
     }
     /// Flushes the cache and returns its device. On failure the cache comes
     /// back with the error, still holding the blocks it could not write.
@@ -78,6 +84,7 @@ impl<D: BlockDevice> Cache<D> {
     ///
     /// Returns the cache and the flush error, preserving blocks that could
     /// not be written. Completed writes are not rolled back.
+    #[cfg(feature = "async")]
     #[allow(clippy::result_large_err)]
     pub async fn finish(mut self) -> Result<D, (Self, Error<D::Error>)> {
         match self.flush().await {
@@ -92,34 +99,38 @@ impl<D: BlockDevice> Cache<D> {
         index: u64,
     ) -> Poll<Result<usize, Error<D::Error>>> {
         if state.phase != Phase::Evicting {
-            if let Some(slot) = self.cache.lookup(index) {
+            if let Some(slot) = self.cache.blocks.lookup(index) {
                 return Poll::Ready(Ok(slot));
             }
-            state.slot = self.cache.victim().unwrap_or_else(|| self.cache.grow());
+            state.slot = self.cache.blocks.replacement_slot();
             state.phase = Phase::Evicting;
         }
         if let Some(evicted) = self.cache.dirty_index(state.slot) {
-            state.pending = true;
-            let result = self.inner.poll_write_blocks(
-                &mut state.child,
-                cx,
-                BlockIndex::new(evicted),
-                self.cache.data(state.slot),
-            );
-            state.pending = result.is_pending();
-            match result {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    self.cache.clean_range(evicted, 1);
-                    state.child = Default::default();
-                }
-            }
+            ready!(self.write_back(state, cx, evicted, state.slot))?;
         }
-        self.cache.forget(state.slot);
-        self.cache.assign(state.slot, index);
+        self.cache.blocks.assign(state.slot, index);
         state.phase = Phase::Idle;
         Poll::Ready(Ok(state.slot))
+    }
+
+    fn write_back(
+        &mut self,
+        state: &mut CacheOperation<D::State>,
+        cx: &mut Context<'_>,
+        index: u64,
+        slot: usize,
+    ) -> Poll<Result<(), Error<D::Error>>> {
+        ready!(track_poll(&mut state.pending, || {
+            self.inner.poll_write_blocks(
+                &mut state.child,
+                cx,
+                BlockIndex::new(index),
+                self.cache.blocks.data(slot),
+            )
+        }))?;
+        self.cache.clean_range(index, 1);
+        state.child = Default::default();
+        Poll::Ready(Ok(()))
     }
 }
 impl<D: ErrorType> ErrorType for Cache<D> {
@@ -130,6 +141,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn block_size(&self) -> BlockSize {
         self.inner.block_size()
     }
+    #[cfg(feature = "async")]
     fn physical_block_size(&self) -> BlockSize {
         self.inner.physical_block_size()
     }
@@ -139,9 +151,11 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn max_block_count(&self) -> u64 {
         self.inner.max_block_count()
     }
+    #[cfg(feature = "async")]
     fn disk_offset(&self) -> u64 {
         self.inner.disk_offset()
     }
+    #[cfg(feature = "async")]
     fn writable(&self) -> bool {
         self.inner.writable()
     }
@@ -152,30 +166,30 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         first: BlockIndex,
         buf: &mut [u8],
     ) -> Poll<Result<(), Error<Self::Error>>> {
-        if let Err(error) =
-            crate::device::check_blocks(self.block_size(), self.block_count(), first, buf.len())
-        {
-            return Poll::Ready(Err(error));
+        if let Err(error) = check_blocks(self.block_size(), self.block_count(), first, buf.len()) {
+            return if self.immediate {
+                self.inner
+                    .poll_read_blocks(&mut state.child, cx, first, buf)
+            } else {
+                Poll::Ready(Err(error))
+            };
         }
         let size = self.block_size().get() as usize;
         let count = buf.len() / size;
-        if count >= self.cache.capacity() {
-            state.pending = true;
-            let result = self
-                .inner
-                .poll_read_blocks(&mut state.child, cx, first, buf);
-            state.pending = result.is_pending();
-            if let Poll::Ready(Ok(())) = result {
-                self.cache.overlay_dirty(first.get(), buf);
-            }
-            return result;
+        if count >= self.capacity() {
+            ready!(track_poll(&mut state.pending, || {
+                self.inner
+                    .poll_read_blocks(&mut state.child, cx, first, buf)
+            }))?;
+            self.cache.overlay_dirty(first.get(), buf);
+            return Poll::Ready(Ok(()));
         }
         while state.done < count {
             let index = first.get() + state.done as u64;
             if state.phase == Phase::Idle {
-                if let Some(slot) = self.cache.lookup(index) {
+                if let Some(slot) = self.cache.blocks.lookup(index) {
                     buf[state.done * size..(state.done + 1) * size]
-                        .copy_from_slice(self.cache.data(slot));
+                        .copy_from_slice(self.cache.blocks.data(slot));
                     state.done += 1;
                     continue;
                 }
@@ -183,35 +197,32 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
                 state.phase = Phase::Reading;
             }
             if state.phase == Phase::Reading {
-                state.pending = true;
-                let result = self.inner.poll_read_blocks(
-                    &mut state.child,
-                    cx,
-                    BlockIndex::new(index),
-                    &mut buf[state.done * size..state.loaded_end * size],
-                );
-                state.pending = result.is_pending();
-                match result {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) => {
-                        state.child = Default::default();
-                        state.phase = Phase::Installing;
-                    }
-                }
+                ready!(track_poll(&mut state.pending, || {
+                    self.inner.poll_read_blocks(
+                        &mut state.child,
+                        cx,
+                        BlockIndex::new(index),
+                        &mut buf[state.done * size..state.loaded_end * size],
+                    )
+                }))?;
+                state.child = Default::default();
+                state.phase = Phase::Installing;
             }
-            let slot = match self.slot(state, cx, index) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) if e.kind() == ErrorKind::ReadOnly => {
-                    state.phase = Phase::Idle;
+            let slot = match ready!(self.slot(state, cx, index)) {
+                Err(e) if e.kind() == ErrorKind::ReadOnly => {
                     state.child = Default::default();
                     state.done += 1;
+                    state.phase = if self.immediate && state.done < state.loaded_end {
+                        Phase::Installing
+                    } else {
+                        Phase::Idle
+                    };
                     continue;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(slot)) => slot,
+                result => result?,
             };
             self.cache
+                .blocks
                 .data_mut(slot)
                 .copy_from_slice(&buf[state.done * size..(state.done + 1) * size]);
             state.done += 1;
@@ -228,65 +239,38 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         first: BlockIndex,
         buf: &[u8],
     ) -> Poll<Result<(), Error<Self::Error>>> {
-        if let Err(error) =
-            crate::device::check_blocks(self.block_size(), self.max_block_count(), first, buf.len())
-        {
-            return Poll::Ready(Err(error));
+        if !self.immediate {
+            check_blocks(self.block_size(), self.max_block_count(), first, buf.len())?;
         }
         let size = self.block_size().get() as usize;
         let count = buf.len() / size;
-        let in_range = crate::device::check_blocks::<core::convert::Infallible>(
+        let in_range = check_blocks::<core::convert::Infallible>(
             self.block_size(),
             self.block_count(),
             first,
             buf.len(),
         )
         .is_ok();
-        if !self.written || !in_range || count >= self.cache.capacity() {
+        if !self.written || !in_range || count >= self.capacity() {
             if state.phase != Phase::PassThrough {
-                loop {
-                    let Some(index) = self.cache.dirty_in(first.get(), count).next() else {
-                        break;
-                    };
-                    let slot = self.cache.peek(index).unwrap_or_default();
-                    state.pending = true;
-                    let result = self.inner.poll_write_blocks(
-                        &mut state.child,
-                        cx,
-                        BlockIndex::new(index),
-                        self.cache.data(slot),
-                    );
-                    state.pending = result.is_pending();
-                    match result {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            self.cache.clean_range(index, 1);
-                            state.child = Default::default();
-                        }
-                    }
+                while let Some((index, slot)) = self.cache.first_dirty_in(first.get(), count) {
+                    ready!(self.write_back(state, cx, index, slot))?;
                 }
-                self.cache.invalidate(first.get(), count);
+                self.cache.blocks.invalidate(first.get(), count as u64);
                 state.phase = Phase::PassThrough;
             }
-            state.pending = true;
-            let result = self
-                .inner
-                .poll_write_blocks(&mut state.child, cx, first, buf);
-            state.pending = result.is_pending();
-            if let Poll::Ready(Ok(())) = result {
-                self.written = true;
-            }
-            return result;
+            ready!(track_poll(&mut state.pending, || {
+                self.inner
+                    .poll_write_blocks(&mut state.child, cx, first, buf)
+            }))?;
+            self.written = true;
+            return Poll::Ready(Ok(()));
         }
         while state.done < count {
             let index = first.get() + state.done as u64;
-            let slot = match self.slot(state, cx, index) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(slot)) => slot,
-            };
+            let slot = ready!(self.slot(state, cx, index))?;
             self.cache
+                .blocks
                 .data_mut(slot)
                 .copy_from_slice(&buf[state.done * size..(state.done + 1) * size]);
             self.cache.mark_dirty(slot);
@@ -310,36 +294,25 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
                     state.phase = Phase::Flushing;
                 }
             }
-            state.pending = true;
-            let result = if state.phase == Phase::WritingBack {
+            if state.phase == Phase::Flushing {
+                return track_poll(&mut state.pending, || {
+                    self.inner.poll_flush(&mut state.child, cx)
+                });
+            }
+            ready!(track_poll(&mut state.pending, || {
                 self.inner.poll_write_blocks(
                     &mut state.child,
                     cx,
                     BlockIndex::new(state.start),
                     self.cache.run(),
                 )
-            } else {
-                self.inner.poll_flush(&mut state.child, cx)
-            };
-            state.pending = result.is_pending();
-            match result {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    if state.phase == Phase::Flushing {
-                        return Poll::Ready(Ok(()));
-                    }
-                    self.cache.clean_range(state.start, state.len);
-                    state.child = Default::default();
-                    state.phase = Phase::Idle;
-                }
-            }
+            }))?;
+            self.cache.clean_range(state.start, state.len);
+            state.child = Default::default();
+            state.phase = Phase::Idle;
         }
     }
     fn cancel(&mut self, state: &mut Self::State) {
-        if state.pending {
-            self.inner.cancel(&mut state.child);
-            state.pending = false;
-        }
+        cancel_pending(&mut state.pending, || self.inner.cancel(&mut state.child));
     }
 }

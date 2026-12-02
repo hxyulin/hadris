@@ -178,28 +178,19 @@ rewritable disk solely by implementing whole-block reads.
 
 ## Unified asynchronous devices
 
-`async_::BlockDevice` accepts both local and Send devices. Each operation owns
-`State: Default + Unpin`; `read_blocks`, `write_blocks` and `flush` return concrete,
-unboxed futures. `SendBlockDevice` is implemented automatically when the device
-and its state are Send. Generic code requiring Send futures should use that
-marker, while filesystem algorithms can use the common device contract.
-`async_` adapters accept local devices without a wrapper. The poll-hook,
-buffer and cancellation rules are in
-[implement an asynchronous block device](https://hxyulin.github.io/hadris/guides/async-devices),
-and the [ISO guide](../../../docs/unified-async-iso.md) covers reader, writer
-and session usage.
+Use `async_::BlockDevice` to implement a backend and `SendBlockDevice` when
+generic code requires Send futures. The
+[asynchronous block device guide](https://hxyulin.github.io/hadris/guides/async-devices)
+covers operation state, poll hooks, buffer ownership, and cancellation.
 
 Borrowed devices, boxes, partitions, byte views, read-ahead and write-back caches
 use the same contract. Cancellation of a cache flush preserves dirty blocks for
 retry; completed partial writes are not rolled back. `host::FileDevice` implements
 the contract through synchronous OS I/O and therefore blocks the polling thread.
 
-Arbitrary borrowed async stream futures cannot be safely converted to
-resumable poll operations, so backends implement the poll contract directly. The unified `StreamDevice` accepts the poll-native
-`Stream` trait, whose state and cancellation follow the device contract.
-`Stream` only backs `StreamDevice`; cpio and lazy tree content read bytes
-through the `hadris_io` async `Read`, `Write` and `Seek` traits instead, and
-`ByteView` turns a block device into those traits.
+`StreamDevice` wraps the poll-native `Stream` trait. CPIO and lazy tree content
+use the `hadris_io` async byte-stream traits, which `ByteView` implements over a
+block device.
 `BlockingStream::new` keeps a fixed size; use `new_growable` only for a stream
 known to support extension. Reconstruct a `StreamDevice` after changing its
 length through `get_mut` so its readable block count stays accurate.

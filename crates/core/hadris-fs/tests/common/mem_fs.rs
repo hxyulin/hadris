@@ -33,6 +33,7 @@ pub struct MemFs {
     closes: u32,
     writable: bool,
     fail_next: Option<MemError>,
+    fail_listing: Option<(NodeId, DirCursor)>,
     fail_readlink: Option<MemError>,
     stall_next: bool,
     stall_in: Option<u32>,
@@ -70,6 +71,7 @@ impl MemFs {
             closes: 0,
             writable: true,
             fail_next: None,
+            fail_listing: None,
             fail_readlink: None,
             stall_next: false,
             stall_in: None,
@@ -204,6 +206,12 @@ impl MemFs {
     /// Makes the next device access fail with `err`.
     pub fn fail_next(&mut self, err: MemError) {
         self.fail_next = Some(err);
+    }
+
+    pub fn fail_listing_after(&mut self, path: &str) {
+        let index = self.find(path).expect("fixture path exists");
+        let parent = self.nodes[index].as_ref().unwrap().parent;
+        self.fail_listing = Some((id(parent), DirCursor::from_raw(index as u64 + 1)));
     }
 
     pub fn fail_readlink(&mut self, err: MemError) {
@@ -427,6 +435,10 @@ impl FileSystem for MemFs {
     async fn readdir(&mut self, dir: NodeId, from: DirCursor) -> FsResult<Option<DirEntry>, MemError> {
         self.tick().await;
         self.device()?;
+        if self.fail_listing == Some((dir, from)) {
+            self.fail_listing = None;
+            return Err(ErrorKind::Io.into());
+        }
         let dir = self.dir(dir)?;
         let start = (from.into_raw() as usize).max(1).min(self.nodes.len());
         let found = self

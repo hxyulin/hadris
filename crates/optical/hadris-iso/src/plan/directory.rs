@@ -200,9 +200,14 @@ impl DirectoryBuilder<'_, '_> {
             SplitSu::default()
         };
         let extents = p.file_extents(f);
+        let extents = if extents.is_empty() {
+            &[(0, 0)]
+        } else {
+            extents
+        };
         let last = extents.len() - 1;
         let time = p.record_time(&f.meta);
-        for (index, (block, len)) in extents.into_iter().enumerate() {
+        for (index, &(block, len)) in extents.iter().enumerate() {
             records.push(PendingRecord {
                 name: name.clone(),
                 split: split.clone(),

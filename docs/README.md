@@ -7,8 +7,7 @@ references, evidence and records that the site links to.
 ## For users
 
 - [Migrating from 2.x to 3.0](hadris-3.0.0-migration.md), with symbol tables
-- [One async ISO driver](unified-async-iso.md); the async device contract is
-  on the site: [implement an asynchronous block device](../website/docs/guides/async-devices.md)
+- [Implement an asynchronous block device](../website/docs/guides/async-devices.md)
 - [Function tracing](tracing.md)
 - [APFS use cases](apfs-v3-use-cases.md) and [APFS encryption scope](apfs-encryption.md)
 - Compliance profiles: [FAT](compliance/hadris-fat.md), [ISO 9660](compliance/hadris-iso.md),
