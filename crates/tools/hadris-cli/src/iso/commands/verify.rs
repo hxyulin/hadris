@@ -6,51 +6,25 @@ use hadris_iso_raw::{PathTableHeader, VolumeDescriptor};
 
 use super::super::args::VerifyArgs;
 
-use super::{Entry, View, list_dir, list_node, view};
-use crate::common::{Ancestors, join};
+use super::{View, list_dir, view};
+use crate::vfs::{WalkEvent, lossy_entries, walk_listed};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IssueSeverity {
-    Error,
-    Warning,
-}
-
-struct VerifyIssue {
-    severity: IssueSeverity,
-    message: String,
-}
-
-impl VerifyIssue {
-    fn error(message: impl Into<String>) -> Self {
-        Self {
-            severity: IssueSeverity::Error,
-            message: message.into(),
-        }
-    }
-
-    fn warning(message: impl Into<String>) -> Self {
-        Self {
-            severity: IssueSeverity::Warning,
-            message: message.into(),
-        }
-    }
+struct Issues {
+    errors: Vec<String>,
+    warnings: Vec<String>,
 }
 
 /// What the descriptor scan found.
 struct Descriptors {
     found_terminator: bool,
-    boot_catalog: Option<u32>,
+    boot_catalog: bool,
     path_table: Option<(u32, u32)>,
 }
 
-fn check_volume_descriptors(
-    iso: &mut View<'_>,
-    verbose: bool,
-    issues: &mut Vec<VerifyIssue>,
-) -> Descriptors {
+fn check_volume_descriptors(iso: &mut View<'_>, verbose: bool, issues: &mut Issues) -> Descriptors {
     let mut found = Descriptors {
         found_terminator: false,
-        boot_catalog: None,
+        boot_catalog: false,
         path_table: None,
     };
     let mut index = 0;
@@ -59,9 +33,9 @@ fn check_volume_descriptors(
             Ok(Some(descriptor)) => descriptor,
             Ok(None) => break,
             Err(error) => {
-                issues.push(VerifyIssue::error(format!(
-                    "Error reading volume descriptor {index}: {error}"
-                )));
+                issues
+                    .errors
+                    .push(format!("Error reading volume descriptor {index}: {error}"));
                 break;
             }
         };
@@ -80,9 +54,7 @@ fn check_volume_descriptors(
                 }
             }
             VolumeDescriptor::BootRecord(boot) => {
-                if boot.is_el_torito() {
-                    found.boot_catalog = Some(boot.catalog_ptr.get());
-                }
+                found.boot_catalog |= boot.is_el_torito();
                 if verbose {
                     println!(
                         "  Found Boot Record (catalog sector: {})",
@@ -107,9 +79,9 @@ fn check_volume_descriptors(
     }
 
     if !found.found_terminator {
-        issues.push(VerifyIssue::error(
-            "Missing Volume Descriptor Set Terminator",
-        ));
+        issues
+            .errors
+            .push("Missing Volume Descriptor Set Terminator".into());
     }
     found
 }
@@ -118,14 +90,12 @@ fn check_volume_descriptors(
 /// or the partition or offset window when `windowed`, which may be larger
 /// than the volume it holds.
 fn check_volume_size(
-    iso: &View<'_>,
+    declared_size: u64,
     file_size: u64,
     windowed: bool,
     verbose: bool,
-) -> Vec<VerifyIssue> {
-    let mut issues = Vec::new();
-    let declared_size =
-        u64::from(iso.info().volume_space_size()) * u64::from(iso.info().block_size());
+    issues: &mut Issues,
+) {
     let source = if windowed { "volume window" } else { "file" };
 
     if verbose {
@@ -133,90 +103,86 @@ fn check_volume_size(
     }
 
     if declared_size > file_size {
-        issues.push(VerifyIssue::error(format!(
+        issues.errors.push(format!(
             "Volume declares {declared_size} bytes but {source} is only {file_size} bytes (truncated image)"
-        )));
+        ));
     } else if !windowed && file_size > declared_size + 32 * 1024 {
-        issues.push(VerifyIssue::warning(format!(
+        issues.warnings.push(format!(
             "File size ({}) exceeds declared volume size ({}) by {} bytes (common with hybrid boot images)",
             file_size,
             declared_size,
             file_size - declared_size
-        )));
+        ));
     }
-
-    issues
 }
 
-fn check_boot_catalog(iso: &mut View<'_>, verbose: bool) -> Vec<VerifyIssue> {
-    let mut issues = Vec::new();
+fn check_boot_catalog(iso: &mut View<'_>, verbose: bool, issues: &mut Issues) {
+    let errors_before = issues.errors.len();
     let mut buf = [0u8; 32 * 1024];
     let catalog = match iso.boot_catalog(&mut buf) {
         Ok(Some(catalog)) => catalog,
-        Ok(None) => return issues,
+        Ok(None) => return,
         Err(error) => {
-            issues.push(VerifyIssue::error(format!(
-                "Failed to read boot catalog: {error}"
-            )));
-            return issues;
+            issues
+                .errors
+                .push(format!("Failed to read boot catalog: {error}"));
+            return;
         }
     };
 
     let validation: hadris_iso_raw::BootValidationEntry =
         bytemuck::pod_read_unaligned(&catalog.as_bytes()[..32]);
     if validation.header_id != 0x01 {
-        issues.push(VerifyIssue::error(format!(
+        issues.errors.push(format!(
             "Boot catalog validation entry has header_id {:#x} (expected 0x01)",
             validation.header_id
-        )));
+        ));
     }
     if validation.key != [0x55, 0xAA] {
-        issues.push(VerifyIssue::error(format!(
+        issues.errors.push(format!(
             "Boot catalog validation entry has key {:?} (expected [0x55, 0xAA])",
             validation.key
-        )));
+        ));
     }
     let stored = validation.checksum.get();
     let calculated = validation.expected_checksum();
     if stored != calculated {
-        issues.push(VerifyIssue::error(format!(
+        issues.errors.push(format!(
             "Boot catalog checksum mismatch: stored {stored:#06x}, calculated {calculated:#06x}"
-        )));
+        ));
     }
 
     let volume_blocks = iso.info().volume_space_size();
     for entry in catalog.entries() {
         if entry.is_bootable() && entry.load_block() >= volume_blocks {
-            issues.push(VerifyIssue::error(format!(
+            issues.errors.push(format!(
                 "Boot entry image at block {} is outside the volume ({volume_blocks} blocks)",
                 entry.load_block()
-            )));
+            ));
         }
     }
 
-    if verbose && issues.is_empty() {
+    if verbose && issues.errors.len() == errors_before {
         println!(
             "  Boot catalog validation passed ({} entries)",
             catalog.entries().count()
         );
     }
-
-    issues
 }
 
 fn check_path_table(
     iso: &mut View<'_>,
     (block, size): (u32, u32),
     verbose: bool,
-) -> Vec<VerifyIssue> {
-    let mut issues = Vec::new();
+    issues: &mut Issues,
+) {
     let mut table = vec![0u8; size as usize];
     let offset = u64::from(block) * u64::from(iso.info().block_size());
     if let Err(error) = iso.read_raw(offset, &mut table) {
-        issues.push(VerifyIssue::error(format!(
-            "Failed to read path table: {error}"
-        )));
-        return issues;
+        issues
+            .errors
+            .push(format!("Failed to read path table: {error}"));
+        return;
     }
 
     let header_len = size_of::<PathTableHeader>();
@@ -231,9 +197,9 @@ fn check_path_table(
         pos += header.record_len();
     }
     if pos > table.len() {
-        issues.push(VerifyIssue::error(
-            "Path table record runs past the table's end",
-        ));
+        issues
+            .errors
+            .push("Path table record runs past the table's end".into());
     }
 
     let total = records.len();
@@ -241,83 +207,63 @@ fn check_path_table(
         println!("  Path table entries: {total}");
     }
     if total == 0 {
-        issues.push(VerifyIssue::error("Path table is empty (no root entry)"));
-        return issues;
+        issues
+            .errors
+            .push("Path table is empty (no root entry)".into());
+        return;
     }
     if records[0].1 != 1 {
-        issues.push(VerifyIssue::error(format!(
+        issues.errors.push(format!(
             "Root path table entry has parent_index {} (expected 1)",
             records[0].1
-        )));
+        ));
     }
 
     let volume_blocks = iso.info().volume_space_size();
     for (i, &(extent, parent)) in records.iter().enumerate() {
         let idx = i + 1;
         if parent < 1 || parent > total {
-            issues.push(VerifyIssue::error(format!(
+            issues.errors.push(format!(
                 "Path table entry {idx} has invalid parent_index {parent} (valid range: 1..{total})"
-            )));
+            ));
         } else if parent > idx {
-            issues.push(VerifyIssue::warning(format!(
+            issues.warnings.push(format!(
                 "Path table entry {idx} names parent {parent}, which comes after it"
-            )));
+            ));
         }
         if extent >= volume_blocks {
-            issues.push(VerifyIssue::error(format!(
+            issues.errors.push(format!(
                 "Path table entry {idx} (LBA {extent}) is outside the volume ({volume_blocks} blocks)"
-            )));
+            ));
         }
     }
-
-    issues
 }
 
 /// Every entry below the root with its path, depth first.
-fn walk(view: &mut View<'_>, issues: &mut Vec<VerifyIssue>) -> Vec<(String, Entry)> {
-    fn visit(
-        view: &mut View<'_>,
-        dir: NodeId,
-        path: &str,
-        ancestors: &mut Ancestors,
-        out: &mut Vec<(String, Entry)>,
-        issues: &mut Vec<VerifyIssue>,
-    ) {
-        let entries = match list_node(view, dir) {
-            Ok(entries) => entries,
-            Err(error) => {
-                issues.push(VerifyIssue::error(format!(
-                    "Error reading directory {path}: {error}"
-                )));
-                return;
-            }
-        };
-        for entry in entries {
-            let child = join(path, &entry.name);
-            let node = entry.node;
-            let is_dir = entry.meta.file_type().is_dir();
-            out.push((child.clone(), entry));
-            if !is_dir {
-                continue;
-            }
-            match ancestors.enter(node, &child) {
-                Ok(()) => {
-                    visit(view, node, &child, ancestors, out, issues);
-                    ancestors.leave();
-                }
-                Err(error) => issues.push(VerifyIssue::error(error.to_string())),
-            }
-        }
-    }
-
+fn walk(view: &mut View<'_>, issues: &mut Issues) -> Result<Vec<(String, NodeId, FileType)>> {
     let mut out = Vec::new();
     let root = view.root();
-    visit(view, root, "/", &mut Ancestors::new(root), &mut out, issues);
-    out
+    walk_listed(
+        view,
+        root,
+        |view, dir, _| lossy_entries(view, dir),
+        |_, path, event| {
+            match event {
+                WalkEvent::Entry { entry, .. } => {
+                    out.push((path.to_owned(), entry.node, entry.meta.file_type()))
+                }
+                WalkEvent::ListError(error) => issues
+                    .errors
+                    .push(format!("Error reading directory {path}: {error}")),
+                WalkEvent::AncestorError(error) => issues.errors.push(error.to_string()),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
-fn check_root_directory(view: &mut View<'_>, verbose: bool) -> Vec<VerifyIssue> {
-    let mut issues = Vec::new();
+fn check_root_directory(view: &mut View<'_>, verbose: bool, issues: &mut Issues) {
     match list_dir(view, "/") {
         Ok(entries) => {
             if verbose {
@@ -329,105 +275,95 @@ fn check_root_directory(view: &mut View<'_>, verbose: bool) -> Vec<VerifyIssue> 
                 println!("  Directories in root: {dirs}");
             }
         }
-        Err(error) => issues.push(VerifyIssue::error(format!(
-            "Error reading root directory: {error:#}"
-        ))),
+        Err(error) => issues
+            .errors
+            .push(format!("Error reading root directory: {error:#}")),
     }
-    issues
 }
 
 fn check_extent_bounds(
     view: &mut View<'_>,
-    entries: &[(String, Entry)],
+    entries: &[(String, NodeId, FileType)],
     volume_size: u64,
     file_size: u64,
     verbose: bool,
-) -> Vec<VerifyIssue> {
-    let mut issues = Vec::new();
+    issues: &mut Issues,
+) {
     if verbose {
         println!("  Checking extent bounds...");
     }
-    for (path, entry) in entries {
+    for (path, node, _) in entries {
         let mut extents = [hadris_fs::Extent::new(0, 0); 64];
-        let n = match view.extents(entry.node, 0, &mut extents) {
+        let n = match view.extents(*node, 0, &mut extents) {
             Ok(n) => n,
             Err(error) => {
-                issues.push(VerifyIssue::error(format!(
-                    "Failed to read the extents of '{path}': {error}"
-                )));
+                issues
+                    .errors
+                    .push(format!("Failed to read the extents of '{path}': {error}"));
                 continue;
             }
         };
         for extent in extents[..n].iter().filter(|extent| !extent.is_empty()) {
             let end = extent.end();
             if end > volume_size {
-                issues.push(VerifyIssue::error(format!(
+                issues.errors.push(format!(
                     "Entry '{path}' extent end ({end}) exceeds volume size ({volume_size})"
-                )));
+                ));
             }
             if end > file_size {
-                issues.push(VerifyIssue::error(format!(
+                issues.errors.push(format!(
                     "Entry '{path}' extent end ({end}) exceeds file size ({file_size})"
-                )));
+                ));
             }
         }
     }
-    issues
 }
 
 fn check_rrip_fields(
     view: &mut View<'_>,
-    entries: &[(String, Entry)],
+    entries: &[(String, NodeId, FileType)],
     volume_blocks: u32,
     verbose: bool,
-) -> Vec<VerifyIssue> {
-    let mut issues = Vec::new();
+    issues: &mut Issues,
+) {
     if verbose {
         println!("  Checking RRIP field correctness...");
     }
-    for (path, entry) in entries {
-        let info = match view.rock_ridge(entry.node) {
+    for (path, node, kind) in entries {
+        let info = match view.rock_ridge(*node) {
             Ok(Some(info)) => info,
             Ok(None) => continue,
             Err(error) => {
-                issues.push(VerifyIssue::error(format!(
+                issues.errors.push(format!(
                     "Failed to read Rock Ridge entries of '{path}': {error}"
-                )));
+                ));
                 continue;
             }
         };
-        let is_dir = match record(view, entry.node) {
+        let is_dir = match record(view, *node) {
             Some(record) => record.header().is_directory(),
-            None => entry.meta.file_type() == FileType::Dir,
+            None => kind.is_dir(),
         };
         if let Some(mode) = info.mode() {
             let file_type = mode & 0o170000;
             if is_dir && file_type != 0o040000 && file_type != 0 {
-                issues.push(VerifyIssue::warning(format!(
+                issues.warnings.push(format!(
                     "PX mode type {file_type:#o} doesn't match directory flag for '{path}'"
-                )));
+                ));
             } else if !is_dir && file_type == 0o040000 {
-                issues.push(VerifyIssue::warning(format!(
+                issues.warnings.push(format!(
                     "PX mode indicates directory but entry '{path}' is not flagged as directory"
-                )));
+                ));
             }
         }
-        if let Some(block) = info.child_link()
-            && block >= volume_blocks
-        {
-            issues.push(VerifyIssue::error(format!(
-                "CL location {block} of '{path}' exceeds volume size ({volume_blocks} sectors)"
-            )));
-        }
-        if let Some(block) = info.parent_link()
-            && block >= volume_blocks
-        {
-            issues.push(VerifyIssue::error(format!(
-                "PL location {block} of '{path}' exceeds volume size ({volume_blocks} sectors)"
-            )));
+        for (field, link) in [("CL", info.child_link()), ("PL", info.parent_link())] {
+            if let Some(block) = link.filter(|&block| block >= volume_blocks) {
+                issues.errors.push(format!(
+                    "{field} location {block} of '{path}' exceeds volume size ({volume_blocks} sectors)"
+                ));
+            }
         }
     }
-    issues
 }
 
 /// Verify ISO image integrity
@@ -440,88 +376,80 @@ pub fn verify(args: VerifyArgs) -> Result<()> {
         println!("Verifying: {}", args.input.display());
     }
 
-    let mut all_issues = Vec::new();
-    let descriptors = check_volume_descriptors(&mut iso, args.verbose, &mut all_issues);
+    let mut issues = Issues {
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let descriptors = check_volume_descriptors(&mut iso, args.verbose, &mut issues);
     let windowed = args.locate.partition.is_some() || args.locate.offset.is_some();
-    all_issues.extend(check_volume_size(&iso, file_size, windowed, args.verbose));
-    if descriptors.boot_catalog.is_some() {
-        all_issues.extend(check_boot_catalog(&mut iso, args.verbose));
+    let volume_blocks = iso.info().volume_space_size();
+    let volume_size = u64::from(volume_blocks) * u64::from(iso.info().block_size());
+    check_volume_size(volume_size, file_size, windowed, args.verbose, &mut issues);
+    if descriptors.boot_catalog {
+        check_boot_catalog(&mut iso, args.verbose, &mut issues);
     }
     if args.strict
         && let Some(table) = descriptors.path_table
     {
-        all_issues.extend(check_path_table(&mut iso, table, args.verbose));
+        check_path_table(&mut iso, table, args.verbose, &mut issues);
     }
 
-    let volume_blocks = iso.info().volume_space_size();
-    let volume_size = u64::from(volume_blocks) * u64::from(iso.info().block_size());
     let has_rrip = iso.namespaces().contains(Namespace::RockRidge);
     {
         let mut view = view(&mut dev, Namespace::Primary)?;
-        all_issues.extend(check_root_directory(&mut view, args.verbose));
+        check_root_directory(&mut view, args.verbose, &mut issues);
         if args.strict {
-            let entries = walk(&mut view, &mut all_issues);
-            all_issues.extend(check_extent_bounds(
+            let entries = walk(&mut view, &mut issues)?;
+            check_extent_bounds(
                 &mut view,
                 &entries,
                 volume_size,
                 file_size,
                 args.verbose,
-            ));
+                &mut issues,
+            );
         }
     }
     if args.strict {
         if has_rrip {
             let mut view = view(&mut dev, Namespace::RockRidge)?;
-            let entries = walk(&mut view, &mut all_issues);
-            all_issues.extend(check_rrip_fields(
+            let entries = walk(&mut view, &mut issues)?;
+            check_rrip_fields(
                 &mut view,
                 &entries,
                 volume_blocks,
                 args.verbose,
-            ));
+                &mut issues,
+            );
         } else if args.verbose {
             println!("  No Rock Ridge detected, skipping RRIP checks");
         }
     }
 
-    let errors: Vec<_> = all_issues
-        .iter()
-        .filter(|i| i.severity == IssueSeverity::Error)
-        .collect();
-    let warnings: Vec<_> = all_issues
-        .iter()
-        .filter(|i| i.severity == IssueSeverity::Warning)
-        .collect();
-
     println!();
-    if errors.is_empty() && warnings.is_empty() {
+    if issues.errors.is_empty() && issues.warnings.is_empty() {
         println!("Verification passed: No issues found");
+    }
+    for (heading, prefix, messages) in [
+        ("Errors", "ERROR", &issues.errors),
+        ("Warnings", "WARNING", &issues.warnings),
+    ] {
+        if !messages.is_empty() {
+            println!("{heading} ({}):", messages.len());
+            for message in messages {
+                println!("  {prefix}: {message}");
+            }
+        }
+    }
+    if issues.errors.is_empty() {
         Ok(())
     } else {
-        if !errors.is_empty() {
-            println!("Errors ({}):", errors.len());
-            for issue in &errors {
-                println!("  ERROR: {}", issue.message);
-            }
-        }
-        if !warnings.is_empty() {
-            println!("Warnings ({}):", warnings.len());
-            for issue in &warnings {
-                println!("  WARNING: {}", issue.message);
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow!("{} error(s) found", errors.len()))
-        }
+        Err(anyhow!("{} error(s) found", issues.errors.len()))
     }
 }
 
 /// The directory record a node id names, read through `records`.
-fn record(view: &mut View<'_>, node: hadris_fs::NodeId) -> Option<hadris_iso_raw::DirectoryRecord> {
+fn record(view: &mut View<'_>, node: NodeId) -> Option<hadris_iso_raw::DirectoryRecord> {
     let mut out = [hadris_fs::Extent::new(0, 0); 1];
     view.records(node, &mut out).ok()?;
     let mut bytes = vec![0u8; out[0].len() as usize];

@@ -45,6 +45,22 @@ fn image(temp: &Path) -> String {
 }
 
 #[test]
+fn tree_prints_optical_names_and_respects_depth() {
+    let temp = tempfile::tempdir().unwrap();
+    let image = image(temp.path());
+
+    assert_eq!(stdout_of(&["tree", &image, "--depth", "0"]), "/\n");
+    assert_eq!(
+        stdout_of(&["tree", &image, "--depth", "1"]),
+        "/\n├── docs/\n└── readme.txt\n"
+    );
+    assert_eq!(
+        stdout_of(&["tree", &image, "/docs"]),
+        "/docs\n├── deep/\n│   └── data.bin\n└── guide.txt\n"
+    );
+}
+
+#[test]
 fn extract_merges_the_root_and_names_other_paths() {
     let temp = tempfile::tempdir().unwrap();
     let image = image(temp.path());

@@ -3,15 +3,15 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
+use core::ops::Range;
 
 use hadris_fs::{
     Content, DeviceNumber, DirCursor, ErrorKind, Extent, FileType, Location, Metadata, MountError,
-    MountOptions, Node, NodeId, PathError, Report, SetAttr, Tree, TreeEntry, Warning, WarningKind,
+    MountOptions, Node, NodeId, PathError, Report, SetAttr, Tree, Warning, WarningKind,
 };
-use hadris_io::ErrorType;
 use hadris_part::raw::{RawMbr, RawMbrEntry};
 use hadris_part::{Disk, Gpt, GptEntry, Hybrid, HybridMbr, MbrType, PartitionKind, PartitionTable};
-use hadris_storage::{BlockIndex, BlockSize};
+use hadris_storage::BlockSize;
 
 use super::FileSystem;
 use super::image::IsoFs;
@@ -74,30 +74,24 @@ fn span(report: &Report, path: &[u8]) -> Option<Extent> {
     ))
 }
 
-/// The byte ranges a session write puts inside the old image: the system
-/// area when `system` is set, and the descriptor set at block 16, which an
-/// appended session copies from `descriptors`.
-fn fixed_blocks(plan: &plan::Plan, descriptors: u64, system: bool) -> Vec<(u64, u64)> {
-    let start = u64::from(raw::DESCRIPTOR_START) * SECTOR;
-    let mut out = Vec::new();
-    if system {
-        out.push((0, start));
-    }
-    let len = plan.regions.iter().find_map(|region| match region {
-        Region::Bytes { block, data } if *block == descriptors => Some(data.len() as u64),
+fn region_bytes(plan: &plan::Plan, at: u64) -> Option<&[u8]> {
+    plan.regions.iter().find_map(|region| match region {
+        Region::Bytes { block, data } if *block == at => Some(data.as_slice()),
         _ => None,
-    });
-    out.push((start, start + len.unwrap_or(0).div_ceil(SECTOR) * SECTOR));
-    out
+    })
 }
 
-/// Whether `len` bytes at `offset` meet a range of `fixed`.
-fn covers(fixed: &[(u64, u64)], offset: u64, len: u64) -> bool {
-    let end = offset.saturating_add(len);
-    len > 0
-        && fixed
-            .iter()
-            .any(|&(start, stop)| offset < stop && start < end)
+/// The byte range a session write puts inside the old image: the system
+/// area when `system` is set, and the descriptor set at block 16, which an
+/// appended session copies from `descriptors`.
+fn fixed_blocks(plan: &plan::Plan, descriptors: u64, system: bool) -> Range<u64> {
+    let start = u64::from(raw::DESCRIPTOR_START) * SECTOR;
+    let len = region_bytes(plan, descriptors).map_or(0, |bytes| bytes.len() as u64);
+    (if system { 0 } else { start })..(start + len.div_ceil(SECTOR) * SECTOR)
+}
+
+fn covers(fixed: &Range<u64>, offset: u64, len: u64) -> bool {
+    len > 0 && offset < fixed.end && fixed.start < offset.saturating_add(len)
 }
 
 /// A tree error while reading an image: the image holds what no tree can.
@@ -106,25 +100,6 @@ fn tree_error<E>(_: PathError) -> Error<E> {
         ErrorKind::Corrupt,
         "the image's directories do not form a tree",
     )
-}
-
-/// Every file of `tree` with its path, depth first.
-fn files(tree: &Tree) -> Vec<(Vec<u8>, TreeEntry<'_>)> {
-    let mut out = Vec::new();
-    let mut pending = vec![(Vec::new(), tree.root())];
-    while let Some((prefix, dir)) = pending.pop() {
-        for (name, child) in dir.children() {
-            let mut path = prefix.clone();
-            path.push(b'/');
-            path.extend_from_slice(name.as_bytes());
-            if child.node().file_type() == FileType::Dir {
-                pending.push((path, child));
-            } else if child.node().content().is_some() {
-                out.push((path, child));
-            }
-        }
-    }
-    out
 }
 
 /// An entry of a kept boot catalog whose boot image is a file of the tree.
@@ -139,160 +114,7 @@ struct BootImage {
     table: BootInfo,
 }
 
-/// A 512-byte-block window on a device, for reading partition tables.
-struct Sectors<'a, D> {
-    dev: &'a mut D,
-    len: u64,
-}
-
-impl<D: BlockDevice> ErrorType for Sectors<'_, D> {
-    type Error = D::Error;
-}
-
 io_transform! {
-
-
-sync_only! {
-impl<D: BlockDevice> BlockDevice for Sectors<'_, D> {
-    fn block_size(&self) -> BlockSize {
-        const { BlockSize::new(512).unwrap() }
-    }
-
-    fn block_count(&self) -> u64 {
-        self.len / 512
-    }
-
-    async fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
-        let past_end = || {
-            Error::new(ErrorKind::InvalidInput, "block request past the end of the device")
-                .with_location(Location::Block(first.get()))
-        };
-        let offset = first.get().checked_mul(512).ok_or_else(past_end)?;
-        if offset.saturating_add(buf.len() as u64) > self.len {
-            return Err(past_end());
-        }
-        let len = self.len;
-        super::image::read_bytes(self.dev, len, offset, buf).await
-    }
-}
-
-}
-
-async_only! {
-struct SectorsState<S> {
-    inner: S,
-    scratch: [u8; 4096],
-    done: usize,
-    pending: bool,
-}
-
-impl<S: Default> Default for SectorsState<S> {
-    fn default() -> Self {
-        Self {
-            inner: S::default(),
-            scratch: [0; 4096],
-            done: 0,
-            pending: false,
-        }
-    }
-}
-
-impl<D: BlockDevice> BlockDevice for Sectors<'_, D> {
-    type State = SectorsState<D::State>;
-
-    fn block_size(&self) -> BlockSize {
-        const { BlockSize::new(512).unwrap() }
-    }
-
-    fn block_count(&self) -> u64 {
-        self.len / 512
-    }
-
-    fn poll_read_blocks(
-        &mut self,
-        state: &mut Self::State,
-        cx: &mut core::task::Context<'_>,
-        first: BlockIndex,
-        buf: &mut [u8],
-    ) -> core::task::Poll<Result<(), Error<Self::Error>>> {
-        use core::task::Poll;
-        let past_end = || {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "block request past the end of the device",
-            )
-            .with_location(Location::Block(first.get()))
-        };
-        let Some(offset) = first.get().checked_mul(512) else {
-            return Poll::Ready(Err(past_end()));
-        };
-        if offset
-            .checked_add(buf.len() as u64)
-            .is_none_or(|end| end > self.len)
-        {
-            return Poll::Ready(Err(past_end()));
-        }
-        let bs = self.dev.block_size().get() as usize;
-        if bs > 4096 {
-            return Poll::Ready(Err(ErrorKind::Unsupported.into()));
-        }
-        while state.done < buf.len() {
-            let pos = offset + state.done as u64;
-            let within = (pos % bs as u64) as usize;
-            let left = buf.len() - state.done;
-            let block = BlockIndex::new(pos / bs as u64);
-            let aligned = within == 0 && left >= bs;
-            let whole = if aligned { left - left % bs } else { bs };
-            if block
-                .get()
-                .checked_add((whole / bs) as u64)
-                .is_none_or(|end| end > self.dev.block_count())
-            {
-                return Poll::Ready(Err(past_end()));
-            }
-            state.pending = true;
-            let result = if aligned {
-                self.dev.poll_read_blocks(
-                    &mut state.inner,
-                    cx,
-                    block,
-                    &mut buf[state.done..state.done + whole],
-                )
-            } else {
-                self.dev
-                    .poll_read_blocks(&mut state.inner, cx, block, &mut state.scratch[..bs])
-            };
-            match result {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => {
-                    state.pending = false;
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Ready(Ok(())) => {
-                    state.pending = false;
-                    state.inner = D::State::default();
-                    if aligned {
-                        state.done += whole;
-                    } else {
-                        let take = (bs - within).min(left);
-                        buf[state.done..state.done + take]
-                            .copy_from_slice(&state.scratch[within..within + take]);
-                        state.done += take;
-                    }
-                }
-            }
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    fn cancel(&mut self, state: &mut Self::State) {
-        if state.pending {
-            self.dev.cancel(&mut state.inner);
-            state.pending = false;
-        }
-    }
-}
-}
 
 /// An existing image read into a [`Tree`] to be written back.
 ///
@@ -427,7 +249,8 @@ impl<D: BlockDevice> Session<D> {
         }
         let plan = plan::lay_out(&self.tree, opts, &contents, Base::image())?;
         check_output(&out, &plan)?;
-        self.check_export_contents(&plan)?;
+        let source_len = self.dev.block_count().saturating_mul(u64::from(self.dev.block_size().get()));
+        check_contents(&self.tree, &plan, Some(source_len))?;
         super::write::emit_from(&mut out, &self.tree, &plan, Some(&mut self.dev)).await?;
         Ok(plan.report)
     }
@@ -480,7 +303,7 @@ impl<D: BlockDevice> Session<D> {
         }
         let source_len = self.dev.block_count().saturating_mul(u64::from(self.dev.block_size().get()));
         let old_end = source_len.min(start_lba * SECTOR);
-        for (path, entry) in files(&self.tree) {
+        for (path, entry) in self.tree.leaf_paths() {
             if let Some(extents) = contents.get(&entry.id()).and_then(|info| info.stored.as_deref()) {
                 if extents.iter().any(|extent| extent.offset().checked_add(extent.len()).is_none_or(|end| end > old_end)) {
                     return Err(PathError::from(Detail::OutsideImage.corrupt::<Infallible>()).with_path(path));
@@ -498,37 +321,9 @@ impl<D: BlockDevice> Session<D> {
         plan.output_start = start_lba;
         plan.report.set_size((plan.total_blocks - start_lba) * SECTOR);
         check_output(&out, &plan)?;
-        self.check_export_contents(&plan)?;
+        check_contents(&self.tree, &plan, Some(source_len))?;
         super::write::emit_from(&mut out, &self.tree, &plan, Some(&mut self.dev)).await?;
         Ok(plan.report)
-    }
-
-    fn check_export_contents(&self, plan: &plan::Plan) -> Result<(), PathError> {
-        for region in &plan.regions {
-            let content = match region {
-                Region::File { path, len, .. } => Some(super::write::planned_content(&self.tree, path, *len)?),
-                Region::Content { content, .. } => Some(content),
-                Region::Bytes { .. } => None,
-            };
-            if let Some(content) = content {
-                if let Some(extents) = content.stored_extents() {
-                    let len = self.dev.block_count().saturating_mul(u64::from(self.dev.block_size().get()));
-                    if extents.iter().any(|extent| extent.offset().checked_add(extent.len()).is_none_or(|end| end > len)) {
-                        let err = PathError::from(Detail::OutsideImage.corrupt::<Infallible>());
-                        return Err(match region {
-                            Region::File { path, .. } => err.with_path(path),
-                            _ => err,
-                        });
-                    }
-                } else {
-                    super::fs::ContentReader::check(content).map_err(|err| match region {
-                        Region::File { path, .. } => err.with_path(path),
-                        _ => err,
-                    })?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Writes the tree back as `mode` says and returns the [`Report`].
@@ -579,11 +374,12 @@ impl<D: BlockDevice> Session<D> {
         check_block_size(&self.dev)?;
         let mut contents = plan::measure(&self.tree, true)?;
         let old = self.volume_blocks;
+        let append = mode == SessionMode::Append;
         let keep_tables = mode == SessionMode::Rewrite && opts.hybrid().is_none();
         let existing = self.partition_tables(old, keep_tables).await?;
         let has_tables = existing.is_some();
         let mut floor = existing.as_ref().map_or(old, |tables| tables.floor.max(old));
-        if mode == SessionMode::Append {
+        if append {
             floor = floor.max(existing.as_ref().map_or(0, |tables| tables.backup_end.div_ceil(4)));
         }
         let tables = if keep_tables { existing } else { None };
@@ -594,25 +390,15 @@ impl<D: BlockDevice> Session<D> {
         if keep_catalog.is_some() {
             self.check_boot_images()?;
         }
-        let base = match mode {
-            SessionMode::Append => Base {
-                descriptors: floor + u64::from(raw::DESCRIPTOR_START),
-                first_block: floor,
-                fill_gaps: false,
-                system_area: false,
-                keep_catalog,
-                gpt_backup: false,
-            },
-            _ => Base {
-                descriptors: u64::from(raw::DESCRIPTOR_START),
-                first_block: floor,
-                fill_gaps: false,
-                system_area: opts.hybrid().is_some(),
-                keep_catalog,
-                gpt_backup: tables.as_ref().is_some_and(|tables| tables.gpt),
-            },
+        let descriptors = u64::from(raw::DESCRIPTOR_START) + if append { floor } else { 0 };
+        let base = Base {
+            descriptors,
+            first_block: floor,
+            fill_gaps: false,
+            system_area: !append && opts.hybrid().is_some(),
+            keep_catalog,
+            gpt_backup: tables.as_ref().is_some_and(|tables| tables.gpt),
         };
-        let descriptors = base.descriptors;
         let rewrites_system = base.system_area || tables.is_some();
         let mut plan = plan::lay_out(&self.tree, opts, &contents, base.clone())?;
         let fixed = fixed_blocks(&plan, descriptors, rewrites_system);
@@ -630,16 +416,12 @@ impl<D: BlockDevice> Session<D> {
             plan = plan::lay_out(&self.tree, opts, &contents, base)?;
         }
         check_output(&self.dev, &plan)?;
-        check_contents(&self.tree, &plan)?;
-        if mode == SessionMode::Append {
-            let copy = plan.regions.iter().find_map(|region| match region {
-                Region::Bytes { block, data } if *block == descriptors => Some(data.clone()),
-                _ => None,
-            });
-            if let Some(data) = copy {
+        check_contents(&self.tree, &plan, None)?;
+        if append {
+            if let Some(bytes) = region_bytes(&plan, descriptors) {
                 plan.regions.push(Region::Bytes {
                     block: u64::from(raw::DESCRIPTOR_START),
-                    data,
+                    data: bytes.to_vec(),
                 });
             }
             if opts.hybrid().is_some() {
@@ -707,7 +489,7 @@ impl<D: BlockDevice> Session<D> {
     /// every name of a hard link on one node.
     fn store_new_files(&mut self, report: &Report, contents: &BTreeMap<usize, plan::ContentInfo>) -> Result<(), PathError> {
         let mut groups: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
-        for (path, entry) in files(&self.tree) {
+        for (path, entry) in self.tree.leaf_paths() {
             if contents.get(&entry.id()).is_some_and(|info| info.stored.is_none() && info.len > 0) {
                 groups.entry(entry.id()).or_default().push(path);
             }
@@ -738,16 +520,17 @@ impl<D: BlockDevice> Session<D> {
             return Ok(());
         };
         let bytes = self.read_catalog(block).await?;
-        let entries = catalog_entries(&bytes);
+        let mut entries = BootCatalog::new(block, &bytes).entries();
         let mut firsts = BTreeMap::new();
-        for (path, entry) in files(&self.tree) {
+        for (path, entry) in self.tree.leaf_paths() {
             let Some(content) = entry.node().content() else { continue };
             if let Some(first) = content.stored_extents().and_then(|extents| extents.first()) {
                 firsts.entry(first.offset()).or_insert((path, content.len()));
             }
         }
         let len = self.dev.block_count().saturating_mul(u64::from(self.dev.block_size().get()));
-        for (at, rba) in entries {
+        while let Some((at, entry)) = entries.next_with_offset() {
+            let rba = entry.load_block();
             let offset = u64::from(rba) * SECTOR;
             let Some((path, image_len)) = firsts.get(&offset) else {
                 continue;
@@ -791,17 +574,9 @@ impl<D: BlockDevice> Session<D> {
                 if trim_slashes(path) != want {
                     continue;
                 }
-                let fail = |detail: Detail| PathError::from(detail.invalid::<Infallible>()).with_path(&boot.path);
-                if *len < boot.table.min_len() {
-                    return Err(fail(Detail::BootInfoTable));
-                }
-                let block = u32::try_from(*block).map_err(|_| fail(Detail::ImageTooLarge))?;
-                let len = u32::try_from(*len).map_err(|_| fail(Detail::BootInfoTable))?;
-                *info = Some(InfoTable {
-                    kind: boot.table,
-                    block,
-                    len,
-                });
+                *info = Some(InfoTable::new(boot.table, *block, *len).map_err(|detail| {
+                    PathError::from(detail.invalid::<Infallible>()).with_path(&boot.path)
+                })?);
             }
         }
         Ok(())
@@ -822,23 +597,16 @@ impl<D: BlockDevice> Session<D> {
     async fn read_catalog(&mut self, block: u32) -> Result<Vec<u8>, Error<D::Error>> {
         let len = self.dev.block_count().saturating_mul(u64::from(self.dev.block_size().get()));
         let offset = u64::from(block) * SECTOR;
-        use crate::boot::{CatalogParser, Step};
+        use crate::boot::CatalogParser;
 
         let mut parser = CatalogParser::new();
         let mut bytes = Vec::new();
-        let mut end = 0;
         while !parser.is_done() {
-            if end == bytes.len() {
-                let start = bytes.len();
-                bytes.resize(start + SECTOR_SIZE, 0);
-                super::image::read_bytes(&mut self.dev, len, offset + start as u64, &mut bytes[start..]).await?;
-            }
-            let mut chunk = [0u8; 32];
-            chunk.copy_from_slice(&bytes[end..end + 32]);
-            match parser.feed(&chunk).map_err(|()| Detail::BootCatalog.corrupt())? {
-                Step::Done => break,
-                Step::Entry(_) | Step::More => end += 32,
-            }
+            let start = bytes.len();
+            bytes.resize(start + SECTOR_SIZE, 0);
+            let sector = &mut bytes[start..];
+            super::image::read_bytes(&mut self.dev, len, offset + start as u64, sector).await?;
+            parser.consume(sector).map_err(|()| Detail::BootCatalog.corrupt())?;
         }
         Ok(bytes)
     }
@@ -902,8 +670,7 @@ impl<D: BlockDevice> Session<D> {
                     .with_location(Location::Byte(offset as u64)));
             }
         }
-        let mut sectors = Sectors { dev: &mut self.dev, len };
-        let Ok(disk) = super::part::read(&mut sectors).await else {
+        let Ok(disk) = super::part::read_512(&mut self.dev, len).await else {
             return Ok(None);
         };
         let mut floor = disk
@@ -944,13 +711,7 @@ impl<D: BlockDevice> Session<D> {
             return Ok(bootstrap);
         };
         let new = plan.catalog.and_then(|block| {
-            plan.regions
-                .iter()
-                .find_map(|region| match region {
-                    Region::Bytes { block: at, data } if *at == u64::from(block) => Some(data),
-                    _ => None,
-                })
-                .map_or(Some(old), |bytes| default_bios_image(bytes))
+            region_bytes(plan, u64::from(block)).map_or(Some(old), default_bios_image)
         });
         if new == Some(old) {
             return Ok(bootstrap);
@@ -977,7 +738,7 @@ impl<D: BlockDevice> Session<D> {
         &mut self,
         tables: Tables,
         plan: &plan::Plan,
-        fixed: &[(u64, u64)],
+        fixed: &Range<u64>,
     ) -> Result<Tables512, Error<D::Error>> {
         let bad = |_| Detail::HybridBoot.invalid();
         let end = plan.end_blocks;
@@ -1220,26 +981,6 @@ fn info_table_of(head: &[u8; 64], rba: u32, len: u64) -> BootInfo {
     } else {
         BootInfo::Table
     }
-}
-
-/// The byte offset and load block of each boot entry in the El Torito
-/// catalog `bytes`: the default entry and the entries of each section.
-fn catalog_entries(bytes: &[u8]) -> Vec<(usize, u32)> {
-    use crate::boot::{CatalogParser, Step};
-
-    let mut parser = CatalogParser::new();
-    let mut out = Vec::new();
-    for (index, chunk) in bytes.chunks_exact(32).enumerate() {
-        if parser.is_done() {
-            break;
-        }
-        match parser.feed(chunk.try_into().unwrap()) {
-            Ok(Step::Entry(entry)) => out.push((index * 32, entry.load_block())),
-            Ok(Step::More) => {}
-            Ok(Step::Done) | Err(()) => break,
-        }
-    }
-    out
 }
 
 fn backup_array(gpt: &Gpt) -> u64 {

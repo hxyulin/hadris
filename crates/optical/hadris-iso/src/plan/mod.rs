@@ -30,8 +30,8 @@ use crate::options::{
 use crate::volume_info::{IsoDate, IsoId};
 use hadris_iso_raw::{
     self as raw, BootRecordVolumeDescriptor, DecDateTime, DirDateTime, IsoStr, PathTableHeader,
-    PrimaryVolumeDescriptor, RootDirectoryRecord, SECTOR_SIZE, SupplementaryVolumeDescriptor,
-    U16Both, U32Be, U32Both, U32Le, VolumeDescriptorHeader, VolumeDescriptorSetTerminator,
+    RootDirectoryRecord, SECTOR_SIZE, SupplementaryVolumeDescriptor, U16Both, U32Be, U32Both,
+    U32Le, VolumeDescriptorHeader, VolumeDescriptorSetTerminator,
 };
 
 mod directory;
@@ -111,6 +111,19 @@ pub(crate) struct InfoTable {
     pub(crate) kind: BootInfo,
     pub(crate) block: u32,
     pub(crate) len: u32,
+}
+
+impl InfoTable {
+    pub(crate) fn new(kind: BootInfo, block: u64, len: u64) -> Result<Self, Detail> {
+        if len < kind.min_len() {
+            return Err(Detail::BootInfoTable);
+        }
+        Ok(Self {
+            kind,
+            block: u32::try_from(block).map_err(|_| Detail::ImageTooLarge)?,
+            len: u32::try_from(len).map_err(|_| Detail::BootInfoTable)?,
+        })
+    }
 }
 
 /// One piece of the image, written by the mode's writer.
@@ -216,6 +229,16 @@ enum FileKind {
     Catalog {
         len: u64,
     },
+}
+
+impl FileKind {
+    fn extent_key_and_len(self) -> Option<(usize, u64)> {
+        match self {
+            Self::Data { node, len } => Some((node, len)),
+            Self::Catalog { len } => Some((CATALOG, len)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -363,44 +386,19 @@ pub(crate) fn measure(
     tree: &Tree,
     stored: bool,
 ) -> Result<BTreeMap<usize, ContentInfo>, PathError> {
-    let mut out = BTreeMap::new();
-    let mut pending = vec![(Vec::new(), tree.root())];
-    while let Some((dir_path, dir)) = pending.pop() {
-        for (name, child) in dir.children() {
-            let mut path = dir_path.clone();
-            path.push(b'/');
-            path.extend_from_slice(name.as_bytes());
-            let node = child.node();
-            if node.file_type() == FileType::Dir {
-                pending.push((path, child));
-                continue;
-            }
-            let Some(content) = node.content() else {
-                continue;
-            };
-            if out.contains_key(&child.id()) {
-                continue;
-            }
-            let info = match content.stored_extents() {
-                Some(extents) if stored => ContentInfo {
-                    len: content.len(),
-                    stored: Some(extents.to_vec()),
-                },
-                Some(_) => {
-                    return Err(PathError::from(
-                        Detail::StoredContent.error::<Infallible>(ErrorKind::Unsupported),
-                    )
-                    .with_path(path));
-                }
-                None => ContentInfo {
-                    len: content.len(),
-                    stored: None,
-                },
-            };
-            out.insert(child.id(), info);
+    tree.collect_file_contents(|content, path| {
+        let extents = content.stored_extents();
+        if extents.is_some() && !stored {
+            return Err(PathError::from(
+                Detail::StoredContent.error::<Infallible>(ErrorKind::Unsupported),
+            )
+            .with_path(path));
         }
-    }
-    Ok(out)
+        Ok(Some(ContentInfo {
+            len: content.len(),
+            stored: extents.map(<[_]>::to_vec),
+        }))
+    })
 }
 
 fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
@@ -1050,16 +1048,11 @@ impl Planner<'_> {
     }
 
     /// The extents of a file, as `(block, length)` pairs.
-    fn file_extents(&self, file: &PFile) -> Vec<(u32, u64)> {
-        let key = match file.kind {
-            FileKind::Data { node, .. } => node,
-            FileKind::Catalog { .. } => CATALOG,
-            _ => return vec![(0, 0)],
-        };
-        match self.extents.get(&key) {
-            Some(extents) if !extents.is_empty() => extents.clone(),
-            _ => vec![(0, 0)],
-        }
+    fn file_extents(&self, file: &PFile) -> &[(u32, u64)] {
+        file.kind
+            .extent_key_and_len()
+            .and_then(|(key, _)| self.extents.get(&key))
+            .map_or(&[], Vec::as_slice)
     }
 
     // -----------------------------------------------------------------------
@@ -1165,14 +1158,8 @@ impl Planner<'_> {
                 continue;
             }
             let (block, len) = self.entry_image(entry)?;
-            if len < entry.boot_info().min_len() {
-                return Err(invalid(Detail::BootInfoTable));
-            }
-            let table = InfoTable {
-                kind: entry.boot_info(),
-                block,
-                len: u32::try_from(len).map_err(|_| invalid(Detail::BootInfoTable))?,
-            };
+            let table =
+                InfoTable::new(entry.boot_info(), u64::from(block), len).map_err(invalid)?;
             match (entry.image(), entry.appended()) {
                 (Some(path), _) => {
                     let node = self
@@ -1243,30 +1230,23 @@ impl Planner<'_> {
     // -----------------------------------------------------------------------
     // Descriptors.
 
-    fn identifier<const N: usize>(&self, id: IsoId) -> PlanResult<IsoStr<N>> {
+    fn identifier<const N: usize>(&self, tree: TreeKind, id: IsoId) -> PlanResult<IsoStr<N>> {
         let text = self.opts.id(id).unwrap_or("");
-        if text.len() > N {
-            return Err(invalid(Detail::Identifier));
+        if !matches!(tree, TreeKind::Joliet(_)) {
+            return IsoStr::padded(text.as_bytes()).ok_or(invalid(Detail::Identifier));
         }
-        IsoStr::padded(text.as_bytes()).ok_or(invalid(Detail::Identifier))
+        let mut bytes = [0u8; N];
+        let units = text.encode_utf16().chain(core::iter::repeat(0x0020));
+        for (pair, unit) in bytes.chunks_exact_mut(2).zip(units) {
+            pair.copy_from_slice(&unit.to_be_bytes());
+        }
+        Ok(IsoStr::from_bytes(bytes))
     }
 
     fn date(&self, date: IsoDate) -> DecDateTime {
         self.opts
             .date(date)
             .map_or(DecDateTime::UNSPECIFIED, DecDateTime::from_datetime)
-    }
-
-    fn ucs2<const N: usize>(text: &str) -> IsoStr<N> {
-        let mut bytes = [0u8; N];
-        let paired = N & !1;
-        for pair in bytes[..paired].chunks_exact_mut(2) {
-            pair.copy_from_slice(&[0x00, 0x20]);
-        }
-        for (pair, unit) in bytes[..paired].chunks_exact_mut(2).zip(text.encode_utf16()) {
-            pair.copy_from_slice(&unit.to_be_bytes());
-        }
-        IsoStr::from_bytes(bytes)
     }
 
     fn root_record(&self, ti: usize) -> RootDirectoryRecord {
@@ -1280,11 +1260,21 @@ impl Planner<'_> {
         tables: &[PathTableLocation],
         catalog: Option<u32>,
     ) -> PlanResult<Vec<u8>> {
+        use raw::DescriptorType::{Primary, Supplementary};
+
         let mut out = Vec::new();
-        for (ti, (tree, _)) in self.trees.iter().enumerate() {
+        for (ti, &(tree, _)) in self.trees.iter().enumerate() {
             let table = &tables[ti];
-            let mut d: PrimaryVolumeDescriptor = bytemuck::Zeroable::zeroed();
-            d.header = VolumeDescriptorHeader::new(raw::DescriptorType::Primary);
+            let (kind, version, escapes) = match tree {
+                TreeKind::Primary => (Primary, 1, [0; 32]),
+                TreeKind::Enhanced => (Supplementary, 2, [0; 32]),
+                TreeKind::Joliet(level) => (Supplementary, 1, level.escape_sequences()),
+            };
+            // Zero flags and escape sequences occupy the primary descriptor's unused fields.
+            let mut d: SupplementaryVolumeDescriptor = bytemuck::Zeroable::zeroed();
+            d.header = VolumeDescriptorHeader::new(kind);
+            d.header.version = version;
+            d.escape_sequences = escapes;
             d.volume_space_size = U32Both::new(volume_blocks);
             d.volume_set_size = U16Both::new(1);
             d.volume_sequence_number = U16Both::new(1);
@@ -1297,51 +1287,17 @@ impl Planner<'_> {
             d.modification_date = self.date(IsoDate::Modified);
             d.expiration_date = self.date(IsoDate::Expires);
             d.effective_date = self.date(IsoDate::Effective);
-            d.file_structure_version = 1;
-            match tree {
-                TreeKind::Joliet(level) => {
-                    let mut s: SupplementaryVolumeDescriptor = bytemuck::cast(d);
-                    s.header = VolumeDescriptorHeader::new(raw::DescriptorType::Supplementary);
-                    s.escape_sequences = level.escape_sequences();
-                    s.system_identifier = Self::ucs2(self.opts.id(IsoId::System).unwrap_or(""));
-                    s.volume_identifier = Self::ucs2(self.opts.id(IsoId::Volume).unwrap_or(""));
-                    s.volume_set_identifier =
-                        Self::ucs2(self.opts.id(IsoId::VolumeSet).unwrap_or(""));
-                    s.publisher_identifier =
-                        Self::ucs2(self.opts.id(IsoId::Publisher).unwrap_or(""));
-                    s.preparer_identifier = Self::ucs2(self.opts.id(IsoId::Preparer).unwrap_or(""));
-                    s.application_identifier =
-                        Self::ucs2(self.opts.id(IsoId::Application).unwrap_or(""));
-                    s.copyright_file_identifier =
-                        Self::ucs2(self.opts.id(IsoId::CopyrightFile).unwrap_or(""));
-                    s.abstract_file_identifier =
-                        Self::ucs2(self.opts.id(IsoId::AbstractFile).unwrap_or(""));
-                    s.bibliographic_file_identifier =
-                        Self::ucs2(self.opts.id(IsoId::BibliographicFile).unwrap_or(""));
-                    out.extend_from_slice(bytemuck::bytes_of(&s));
-                }
-                _ => {
-                    d.system_identifier = self.identifier(IsoId::System)?;
-                    d.volume_identifier = self.identifier(IsoId::Volume)?;
-                    d.volume_set_identifier = self.identifier(IsoId::VolumeSet)?;
-                    d.publisher_identifier = self.identifier(IsoId::Publisher)?;
-                    d.preparer_identifier = self.identifier(IsoId::Preparer)?;
-                    d.application_identifier = self.identifier(IsoId::Application)?;
-                    d.copyright_file_identifier = self.identifier(IsoId::CopyrightFile)?;
-                    d.abstract_file_identifier = self.identifier(IsoId::AbstractFile)?;
-                    d.bibliographic_file_identifier = self.identifier(IsoId::BibliographicFile)?;
-                    if *tree == TreeKind::Enhanced {
-                        let mut s: SupplementaryVolumeDescriptor = bytemuck::cast(d);
-                        s.header = VolumeDescriptorHeader::new(raw::DescriptorType::Supplementary);
-                        s.header.version = 2;
-                        s.escape_sequences = [0; 32];
-                        s.file_structure_version = 2;
-                        out.extend_from_slice(bytemuck::bytes_of(&s));
-                    } else {
-                        out.extend_from_slice(bytemuck::bytes_of(&d));
-                    }
-                }
-            }
+            d.file_structure_version = version;
+            d.system_identifier = self.identifier(tree, IsoId::System)?;
+            d.volume_identifier = self.identifier(tree, IsoId::Volume)?;
+            d.volume_set_identifier = self.identifier(tree, IsoId::VolumeSet)?;
+            d.publisher_identifier = self.identifier(tree, IsoId::Publisher)?;
+            d.preparer_identifier = self.identifier(tree, IsoId::Preparer)?;
+            d.application_identifier = self.identifier(tree, IsoId::Application)?;
+            d.copyright_file_identifier = self.identifier(tree, IsoId::CopyrightFile)?;
+            d.abstract_file_identifier = self.identifier(tree, IsoId::AbstractFile)?;
+            d.bibliographic_file_identifier = self.identifier(tree, IsoId::BibliographicFile)?;
+            out.extend_from_slice(bytemuck::bytes_of(&d));
             if ti == 0
                 && let Some(block) = catalog
             {
@@ -1538,15 +1494,8 @@ impl Planner<'_> {
         let mut report = Report::new();
         report.set_size(total * SECTOR);
         for f in &self.files {
-            let key = match f.kind {
-                FileKind::Data { node, .. } => node,
-                FileKind::Catalog { .. } => CATALOG,
-                _ => continue,
-            };
-            if let Some(list) = self.extents.get(&key) {
-                for &(block, len) in list {
-                    report.push_extent(&f.path, Extent::new(u64::from(block) * SECTOR, len));
-                }
+            for &(block, len) in self.file_extents(f) {
+                report.push_extent(&f.path, Extent::new(u64::from(block) * SECTOR, len));
             }
         }
         for warning in &self.warnings {

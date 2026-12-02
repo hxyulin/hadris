@@ -250,6 +250,7 @@ mod cancellation {
         inner: MemDevice<Vec<u8>>,
         suspend: std::sync::Arc<std::sync::atomic::AtomicBool>,
         reads: usize,
+        reject_large_reads: bool,
     }
     impl ErrorType for Yielding {
         type Error = core::convert::Infallible;
@@ -271,6 +272,13 @@ mod cancellation {
             buf: &mut [u8],
         ) -> core::task::Poll<Result<(), Error<Self::Error>>> {
             self.reads += 1;
+            if self.reject_large_reads && buf.len() > 16 {
+                buf.fill(255);
+                return core::task::Poll::Ready(Err(Error::new(
+                    hadris_io::ErrorKind::Io,
+                    "read limit",
+                )));
+            }
             if let core::task::Poll::Ready(Err(e)) =
                 self.inner.poll_read_blocks(state, cx, first, buf)
             {
@@ -313,6 +321,7 @@ mod cancellation {
                 inner: image(),
                 suspend: suspend.clone(),
                 reads: 0,
+                reject_large_reads: false,
             },
             16,
         );
@@ -334,12 +343,42 @@ mod cancellation {
     }
 
     #[test]
+    fn a_pending_retry_resumes_without_repeating_failed_read_ahead() {
+        use core::task::{Context, Poll, Waker};
+        use std::sync::atomic::Ordering;
+
+        let suspend = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut dev = ReadAhead::new(
+            Yielding {
+                inner: image(),
+                suspend: suspend.clone(),
+                reads: 0,
+                reject_large_reads: true,
+            },
+            16,
+        );
+        let mut buf = [0; 16];
+        block_on(dev.read_blocks(BlockIndex::new(0), &mut buf)).unwrap();
+        suspend.store(true, Ordering::Relaxed);
+        {
+            let mut read = core::pin::pin!(dev.read_blocks(BlockIndex::new(1), &mut buf));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            suspend.store(false, Ordering::Relaxed);
+            assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        }
+        assert_eq!(buf, [1; 16]);
+        assert_eq!(dev.get_ref().reads, 4);
+    }
+
+    #[test]
     fn writes_invalidate_only_the_windows_they_overlap() {
         let mut dev = ReadAhead::new(
             Yielding {
                 inner: image(),
                 suspend: Default::default(),
                 reads: 0,
+                reject_large_reads: false,
             },
             16,
         );

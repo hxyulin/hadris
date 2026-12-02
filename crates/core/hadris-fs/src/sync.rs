@@ -29,7 +29,7 @@ mod api;
 #[doc(hidden)]
 pub use api::contract;
 #[cfg(feature = "alloc")]
-pub use api::{ContentReader, copy_tree};
+pub use api::{ContentReader, copy_tree, copy_tree_with_default_time};
 #[cfg(feature = "std")]
 pub use api::{
     File, ReadDir, Volume, VolumeGuard, WalkDir, WalkDirEntry, read_tree, read_tree_with_options,

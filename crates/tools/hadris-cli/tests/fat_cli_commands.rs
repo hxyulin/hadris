@@ -349,4 +349,12 @@ fn fixed_root_chain_and_directory_loops_fail_cleanly() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("Directory loop"), "{command}: {stderr}");
     }
+    assert!(
+        run(&["tree", "--depth", "2", text(&looped)])
+            .status
+            .success()
+    );
+    let output = run(&["tree", "--depth", "3", text(&looped)]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Directory loop at /Sub/deep/deep"));
 }

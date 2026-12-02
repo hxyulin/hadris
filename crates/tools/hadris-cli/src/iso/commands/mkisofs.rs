@@ -1,15 +1,14 @@
 use anyhow::Result;
-use hadris_iso::{BootEntry, BootInfo, ElTorito, Hybrid, IsoId, IsoOptions};
+use hadris_iso::{Hybrid, IsoId, IsoOptions};
 
 use super::super::args::MkisofsArgs;
 
-use super::create::CATALOG_PATH;
-use super::{normalize_path, write_image};
+use super::{with_boot, with_extensions, write_image};
 use crate::common::{build_time, read_source};
 
 /// xorriso-compatible mkisofs mode
 pub fn mkisofs(args: MkisofsArgs) -> Result<()> {
-    let output_path = args.output.clone().unwrap_or_else(|| {
+    let output_path = args.output.unwrap_or_else(|| {
         let mut p = args.source.clone();
         p.set_extension("iso");
         p
@@ -21,26 +20,16 @@ pub fn mkisofs(args: MkisofsArgs) -> Result<()> {
     let mut options = IsoOptions::default()
         .with_id(IsoId::Volume, volume)
         .with_time(build_time()?);
-    if args.joliet {
-        options = options.with_joliet();
-    }
-    if args.rock_ridge {
-        options = options.with_rock_ridge();
-    }
+    options = with_extensions(options, args.joliet, args.rock_ridge);
 
     if let Some(boot_path) = &args.boot_image {
-        let mut bios = BootEntry::bios(&normalize_path(boot_path))
-            .with_load_size(args.boot_load_size.unwrap_or(4));
-        if args.boot_info_table {
-            bios = bios.with_boot_info(BootInfo::Table);
-        }
-        let mut el_torito = ElTorito::new()
-            .with_entry(bios)
-            .with_catalog_path(CATALOG_PATH);
-        if let Some(efi_path) = &args.efi_boot {
-            el_torito = el_torito.with_entry(BootEntry::uefi(&normalize_path(efi_path)));
-        }
-        options = options.with_el_torito(el_torito);
+        options = with_boot(
+            options,
+            Some(boot_path),
+            args.efi_boot.as_deref(),
+            Some(args.boot_load_size.unwrap_or(4)),
+            args.boot_info_table,
+        );
     }
 
     if let Some(mbr) = &args.isohybrid_mbr {
@@ -48,13 +37,13 @@ pub fn mkisofs(args: MkisofsArgs) -> Result<()> {
     }
 
     let target = crate::common::Target {
-        output: output_path.clone(),
+        output: output_path,
         force: args.force,
     };
     let report = write_image(&target, &tree, &options, false)?;
     println!(
         "Written to {} ({} bytes)",
-        output_path.display(),
+        target.output.display(),
         report.size().max(32 * 2048)
     );
 

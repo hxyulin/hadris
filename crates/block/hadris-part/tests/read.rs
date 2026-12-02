@@ -407,19 +407,29 @@ fn crafted_gpt_parses_and_large_entries_are_supported() {
         (1, 34, 33, 33 * 512)
     );
 
-    let image = crafted_gpt(
-        100,
-        8,
-        256,
-        &[(0, entry(0xAF, 40, 49)), (5, entry(0xBF, 50, 59))],
-    );
-    let mut dev = device(image);
-    let disk = read(&mut dev).unwrap();
-    let starts: Vec<_> = disk.partitions().map(|p| (p.slot(), p.start())).collect();
-    assert_eq!(starts, [(0, 40), (5, 50)]);
-    write(&mut dev, &disk).unwrap();
-    assert_eq!(read(&mut dev).unwrap(), disk);
-    assert_eq!(gpt(&mut dev).damaged_copy(), None);
+    for size in [256, 1024, 4096] {
+        let image = crafted_gpt(
+            200,
+            8,
+            size,
+            &[(0, entry(0xAF, 80, 89)), (5, entry(0xBF, 90, 99))],
+        );
+        let mut dev = device(image.clone());
+        let disk = read(&mut dev).unwrap();
+        let starts: Vec<_> = disk.partitions().map(|p| (p.slot(), p.start())).collect();
+        assert_eq!(starts, [(0, 80), (5, 90)]);
+        let mut listed = Vec::new();
+        scan(&mut dev, |p| {
+            listed.push((p.slot(), p.start()));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(listed, starts);
+        write(&mut dev, &disk).unwrap();
+        assert_eq!(&dev.get_ref()[512..], &image[512..]);
+        assert_eq!(read(&mut dev).unwrap(), disk);
+        assert_eq!(gpt(&mut dev).damaged_copy(), None);
+    }
 }
 
 #[test]

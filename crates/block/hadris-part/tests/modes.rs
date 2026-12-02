@@ -143,6 +143,30 @@ fn every_mode_falls_back_to_the_backup_gpt() {
     assert_eq!(from_async, recovered);
 }
 
+#[test]
+fn image_tables_keep_512_byte_lbas_on_other_device_block_sizes() {
+    for layout in layouts() {
+        let mut native = MemDevice::new(vec![0u8; 8192 * 512], B512);
+        hadris_part::sync::create(&mut native, &layout).unwrap();
+        if native.get_ref()[512..520] == *b"EFI PART" {
+            native.get_mut()[512 + 8] ^= 0xff;
+        }
+        let expected = hadris_part::sync::read(&mut native).unwrap();
+        let bytes = native.into_inner();
+        let len = bytes.len() as u64;
+
+        for size in [256, 2048, 4096] {
+            let mut dev = MemDevice::new(bytes.as_slice(), BlockSize::new(size).unwrap());
+            assert_eq!(
+                hadris_part::sync::read_512(&mut dev, len).unwrap(),
+                expected
+            );
+            let read = assert_send(hadris_part::async_::read_512(&mut dev, len));
+            assert_eq!(block_on(read).unwrap(), expected);
+        }
+    }
+}
+
 trait Delay: Default + Unpin {
     fn ready(&mut self) -> bool;
 }
@@ -180,7 +204,7 @@ impl<M, S: Delay> hadris_storage::async_::BlockDevice for PollDevice<M, S> {
     type State = S;
     fn block_size(&self) -> BlockSize {
         let _ = &self.marker;
-        B512
+        hadris_storage::sync::BlockDevice::block_size(&self.inner)
     }
     fn block_count(&self) -> u64 {
         hadris_storage::sync::BlockDevice::block_count(&self.inner)
@@ -232,6 +256,34 @@ impl<M, S: Delay> hadris_storage::async_::BlockDevice for PollDevice<M, S> {
     fn cancel(&mut self, _: &mut S) {
         self.cancellations += 1;
     }
+}
+
+#[test]
+fn dropping_a_pending_image_sector_read_cancels_the_device_request() {
+    let layout = &layouts()[0];
+    let mut native = MemDevice::new(vec![0u8; 8192 * 512], B512);
+    let expected = hadris_part::sync::create(&mut native, layout).unwrap();
+    let bytes = native.into_inner();
+    let len = bytes.len() as u64;
+    let mut dev = PollDevice::<_, bool> {
+        inner: MemDevice::new(bytes, BlockSize::new(2048).unwrap()),
+        marker: (),
+        state: core::marker::PhantomData,
+        cancellations: 0,
+    };
+
+    let error = block_on(hadris_part::async_::read_512(&mut dev, 511)).unwrap_err();
+    assert_eq!(error.kind(), hadris_fs::ErrorKind::InvalidInput);
+    {
+        let mut read = std::pin::pin!(hadris_part::async_::read_512(&mut dev, len));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(dev.cancellations, 1);
+    assert_eq!(
+        block_on(hadris_part::async_::read_512(&mut dev, len)).unwrap(),
+        expected
+    );
 }
 
 fn check_local_table<D: hadris_storage::async_::BlockDevice>(

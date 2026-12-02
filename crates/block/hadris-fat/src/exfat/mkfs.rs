@@ -6,7 +6,7 @@ use super::block_io::{new_block, write_bytes};
 use super::storage::BlockDevice;
 use hadris_fat_raw::exfat::{self as raw, BootSector, ENTRY_SIZE, Geometry, RawEntry};
 
-use super::fatmkfs::{grow, offset_sectors, volume_bytes};
+use super::fatmkfs::{finish_format, offset_sectors, sector_size, volume_bytes};
 use crate::exfat::ExFatOptions;
 use crate::options::serial;
 
@@ -16,6 +16,7 @@ const MIN_VOLUME: u64 = 1 << 20;
 const MAX_CLUSTER: u32 = 32 << 20;
 /// Bytes written at once when filling the bitmap.
 const CHUNK: usize = 512;
+const EXTENDED_BOOT_SECTORS: core::ops::RangeInclusive<u64> = 1..=8;
 
 /// Where `format` puts the volume's structures, in sectors and clusters.
 #[derive(Debug, Clone, Copy)]
@@ -83,12 +84,9 @@ fn plan(
     physical: u32,
     options: &ExFatOptions,
 ) -> Result<Layout, ErrorKind> {
-    let sector = options.sector_size.unwrap_or(match block_size {
-        512 | 1024 | 2048 | 4096 => block_size,
-        _ => 512,
-    }) as u64;
+    let sector = u64::from(sector_size(options.sector_size, block_size)?);
     let fats = options.fat_count;
-    if !matches!(sector, 512 | 1024 | 2048 | 4096) || !matches!(fats, 1 | 2) {
+    if !matches!(fats, 1 | 2) {
         return Err(ErrorKind::InvalidInput);
     }
     let sector_shift = shift_of(sector).ok_or(ErrorKind::InvalidInput)?;
@@ -197,12 +195,7 @@ fn root_entries(layout: &Layout, options: &ExFatOptions) -> ([RawEntry; 5], usiz
     let mut entries = [[0u8; ENTRY_SIZE]; 5];
     let mut count = 0;
     if let Some(label) = &options.label {
-        let entry = &mut entries[count];
-        entry[0] = raw::ENTRY_LABEL;
-        entry[1] = label.as_utf16().len() as u8;
-        for (index, unit) in label.as_utf16().iter().enumerate() {
-            entry[2 + index * 2..4 + index * 2].copy_from_slice(&unit.to_le_bytes());
-        }
+        entries[count] = crate::exfat::entry::label_entry(Some(label));
         count += 1;
     }
     if let Some(guid) = options.resolved_guid() {
@@ -297,15 +290,7 @@ io_transform! {
 /// writes. Nothing is written unless the options are valid.
 #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::exfat", level = "trace", skip_all))]
 pub async fn format<D: BlockDevice>(dev: &mut D, options: &ExFatOptions) -> FsResult<Geometry, D::Error> {
-    Ok(format_volume(dev, options).await?.0)
-}
-
-/// [`format`], also returning the volume's length in bytes.
-pub(crate) async fn format_volume<D: BlockDevice>(
-    dev: &mut D,
-    options: &ExFatOptions,
-) -> FsResult<(Geometry, u64), D::Error> {
-    format_prepared(dev, options, prepare(dev, options)?).await
+    Ok(format_prepared(dev, options, prepare(dev, options)?).await?.0)
 }
 
 async fn format_prepared<D: BlockDevice>(dev: &mut D, options: &ExFatOptions, prepared: Prepared) -> FsResult<(Geometry, u64), D::Error> {
@@ -369,21 +354,13 @@ async fn format_prepared<D: BlockDevice>(dev: &mut D, options: &ExFatOptions, pr
     let boot = bytemuck::bytes_of(&boot);
     let signature = raw::EXTENDED_BOOT_SIGNATURE.to_le_bytes();
     let mut sum = raw::boot_checksum(0, 0, boot);
-    let zeros = [0u8; CHUNK];
-    for index in 0..raw::BOOT_REGION_SECTORS - 1 {
-        let mut left = if index == 0 { sector as usize - boot.len() } else { sector as usize };
-        while left > 0 {
-            let n = left.min(CHUNK);
-            let mut bytes = zeros;
-            if (1..=8).contains(&index) && n == left {
-                bytes[n - 4..n].copy_from_slice(&signature);
-            }
-            sum = raw::boot_checksum(sum, index.max(1), &bytes[..n]);
-            left -= n;
-        }
+    // Whole sectors of zeros and boot padding leave the checksum unchanged.
+    // Before each signature, rotate past the sector's zeros modulo 32.
+    for _ in EXTENDED_BOOT_SECTORS {
+        sum = raw::table_checksum(sum.rotate_left(signature.len() as u32), &signature);
     }
     for base in [region, 0] {
-        for index in 1..=8u64 {
+        for index in EXTENDED_BOOT_SECTORS {
             let at = base + (index + 1) * sector - 4;
             write_bytes(dev, block, at, Some(&signature), 4).await?;
         }
@@ -394,8 +371,7 @@ async fn format_prepared<D: BlockDevice>(dev: &mut D, options: &ExFatOptions, pr
         write_bytes(dev, block, base, Some(boot), boot.len()).await?;
     }
     let volume = layout.volume_sectors << layout.sector_shift;
-    grow(dev, block, volume).await?;
-    dev.flush().await?;
+    finish_format(dev, block, volume).await?;
     Ok((geometry, volume))
 }
 
@@ -417,8 +393,7 @@ mod tree {
     use hadris_fs::{MountOptions, PathError, Report, Tree};
 
     use super::super::ExFatFs;
-    use super::super::fatmkfs::{Capacity, check_capacity, stamped, tree_seed};
-    use super::super::fsapi::copy_tree;
+    use super::super::fatmkfs::{Capacity, check_capacity, check_contents, populate, tree_seed};
     use super::super::storage::BlockDevice;
     use super::{format_prepared, prepare, root_entries};
     use crate::exfat::ExFatOptions;
@@ -456,23 +431,17 @@ mod tree {
     /// The async mode requires pointer-sized atomics for cancellation cleanup.
     pub async fn write<D: BlockDevice>(mut out: D, tree: &Tree, options: &ExFatOptions) -> Result<Report, PathError> {
         let options = options.with_seed(tree_seed(options.time, options.seed, tree));
-        let tree = stamped(tree, options.time)?;
+        check_contents(tree)?;
         let prepared = prepare(&out, &options)?;
         let layout = &prepared.layout;
-        check_capacity(&tree, Capacity {
+        check_capacity(tree, Capacity {
             cluster: layout.cluster(), clusters: u64::from(layout.cluster_count - (layout.used() - 1)),
             root_slots: None, root_entries: root_entries(layout, &options).1 as u64, subdir_entries: 0,
             max_dir_entries: hadris_fat_raw::exfat::MAX_DIRECTORY_SIZE / 32, max_file: u64::MAX,
         }, |name| hadris_fat_raw::exfat::NameUnits::encode(name).map(|name| 2 + name.entries() as u32))?;
         let (_, volume) = format_prepared(&mut out, &options, prepared).await?;
         let fs = ExFatFs::mount(out, MountOptions::new()).await?;
-        let root = fs.root();
-        sync_only! { let mut fs = fs; let mut report = copy_tree(&tree, &mut fs, root).await?; }
-        async_only! {
-            let target_volume = hadris_fs::async_::Volume::new(fs);
-            let mut report = copy_tree(&tree, &target_volume, root).await?;
-            let fs = target_volume.into_inner().await.map_err(|_| PathError::new(hadris_fs::ErrorKind::Busy, "copy volume is still shared"))?;
-        }
+        let (fs, mut report) = populate(tree, fs, options.time).await?;
         fs.unmount().await?;
         report.set_size(volume);
         Ok(report)

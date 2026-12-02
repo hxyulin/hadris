@@ -8,6 +8,7 @@ mod detect;
 mod fat;
 mod generic;
 mod iso;
+mod optical;
 mod output;
 mod udf;
 mod vfs;

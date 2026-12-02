@@ -4,13 +4,12 @@ use core::convert::Infallible;
 use hadris_fs::{ErrorKind, PathError, Report, Tree};
 #[cfg(feature = "bridge")]
 use hadris_iso::IsoOptions;
-use hadris_storage::BlockIndex;
 
 use super::fs::ContentReader;
-use super::storage::BlockDevice;
+use super::storage::{BlockDevice, write_sectors, zero_sectors};
 #[cfg(feature = "bridge")]
 use crate::bridge;
-use crate::error::{Detail, Error};
+use crate::error::Detail;
 use crate::options::UdfOptions;
 use crate::plan::{self, Plan, RegionKind, SECTOR};
 
@@ -74,7 +73,7 @@ io_transform! {
 #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all))]
 pub async fn write<D: BlockDevice>(mut out: D, tree: &Tree, opts: &UdfOptions) -> Result<Report, PathError> {
     check_block_size(&out)?;
-    let contents = plan::measure(tree, false, true)?;
+    let contents = plan::measure(tree, false)?;
     let plan = plan::lay_out(tree, opts, &contents, true, None, plan::Layout::Write)?;
     check_output(&out, plan.total_blocks)?;
     check_contents(tree, &plan)?;
@@ -111,23 +110,6 @@ pub async fn write_bridge<D: BlockDevice>(mut out: D, tree: &Tree, iso: &IsoOpti
     Ok(report)
 }
 
-async fn write_sectors<D: BlockDevice>(out: &mut D, sector: u64, data: &[u8]) -> Result<(), Error<D::Error>> {
-    let per_sector = (SECTOR / out.block_size().get() as usize) as u64;
-    out.write_blocks(BlockIndex::new(sector * per_sector), data).await?;
-    Ok(())
-}
-
-async fn zero<D: BlockDevice>(out: &mut D, from: u64, to: u64, buf: &mut [u8]) -> Result<(), Error<D::Error>> {
-    buf.fill(0);
-    let mut sector = from;
-    while sector < to {
-        let count = (to - sector).min((buf.len() / SECTOR) as u64);
-        write_sectors(out, sector, &buf[..count as usize * SECTOR]).await?;
-        sector += count;
-    }
-    Ok(())
-}
-
 /// Writes the regions of `plan` in order, zero-filling the gaps when the
 /// plan asks for it, and flushes.
 #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all))]
@@ -136,19 +118,19 @@ async fn emit<D: BlockDevice>(out: &mut D, tree: &Tree, plan: &Plan<'_>) -> Resu
     let mut buf = vec![0u8; CHUNK];
     for region in &plan.regions {
         if plan.fill_gaps {
-            zero(out, next, region.block, &mut buf).await?;
+            zero_sectors::<SECTOR, _>(out, next, region.block, &mut buf[..CHUNK]).await?;
         }
         if let RegionKind::File(index) = region.kind {
             let (path, len) = plan.file(index);
-            file(out, tree, region.block, path, len, &mut buf).await?;
+            file(out, tree, region.block, path, len, &mut buf[..CHUNK]).await?;
         } else {
-            let data = plan.encode(region)?;
-            write_sectors(out, region.block, &data).await?;
+            let data = plan.encode(region, &mut buf)?;
+            write_sectors::<SECTOR, _>(out, region.block, data).await?;
         }
         next = region.block + region.blocks;
     }
     if plan.fill_gaps {
-        zero(out, next, plan.total_blocks, &mut buf).await?;
+        zero_sectors::<SECTOR, _>(out, next, plan.total_blocks, &mut buf[..CHUNK]).await?;
     }
     out.flush().await?;
     Ok(())
@@ -171,16 +153,12 @@ async fn file<D: BlockDevice>(
     if reader.len() != len {
         return Err(changed());
     }
-    let mut offset = 0u64;
-    let mut sector = block;
-    while offset < len {
+    for offset in (0..len).step_by(buf.len()) {
         let take = (len - offset).min(buf.len() as u64) as usize;
         reader.read_exact_at(offset, &mut buf[..take]).await.map_err(|err| err.with_path(path))?;
         let padded = take.div_ceil(SECTOR) * SECTOR;
         buf[take..padded].fill(0);
-        write_sectors(out, sector, &buf[..padded]).await?;
-        sector += (padded / SECTOR) as u64;
-        offset += take as u64;
+        write_sectors::<SECTOR, _>(out, block + offset / SECTOR as u64, &buf[..padded]).await?;
     }
     Ok(())
 }

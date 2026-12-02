@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use crate::DeviceNumber;
 use crate::sync::ContentReader;
+use crate::tree::{ChildPaths, child_path};
 use crate::{
     Attributes, Content, DateTime, Error, ErrorKind, Field, FileType, Node, Owner, PathError,
     Report, SetAttr, Tree, TreeEntry, Warning, WarningKind,
@@ -451,9 +452,7 @@ impl Reader<'_> {
                     self.fail(err.with_path(&prefix))?;
                     continue;
                 };
-                let mut path = prefix.clone();
-                path.push(b'/');
-                path.extend_from_slice(bytes);
+                let path = child_path(&prefix, bytes);
                 match self.add(&host, &path) {
                     Ok(true) => dirs.push((host, path, depth + 1)),
                     Ok(false) => {}
@@ -768,33 +767,15 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
         buf: alloc::vec![0u8; 64 * 1024],
     };
     let mut directories = Vec::new();
-    let root = tree.root();
-    type Frame<'t> = (
-        Vec<(&'t crate::Name, TreeEntry<'t>)>,
-        usize,
-        PathBuf,
-        Vec<u8>,
-        Option<SetAttr>,
-    );
-    let mut stack: Vec<Frame<'_>> = alloc::vec![(
-        root.children().collect(),
-        0,
-        dir.to_path_buf(),
-        Vec::new(),
-        None
-    )];
-    while let Some((children, next, host_dir, prefix, _)) = stack.last_mut() {
-        let Some(&(name, entry)) = children.get(*next) else {
-            if let Some((_, _, host, path, Some(attrs))) = stack.pop() {
-                directories.push((attrs, host, path));
+    let root = ChildPaths::new(tree.root(), Vec::new());
+    let mut stack = alloc::vec![(root, dir.to_path_buf(), None)];
+    while let Some((children, host_dir, _)) = stack.last_mut() {
+        let Some((name, entry, path)) = children.next_child() else {
+            if let Some((children, host, Some(attrs))) = stack.pop() {
+                directories.push((attrs, host, children.path));
             }
             continue;
         };
-        *next += 1;
-        let mut path = prefix.clone();
-        path.push(b'/');
-        path.extend_from_slice(name.as_bytes());
-        let host_dir = host_dir.clone();
         let Some(host_part) = host_name(name.as_bytes()) else {
             return Err(
                 PathError::new(ErrorKind::InvalidInput, "name cannot be a host file name")
@@ -814,13 +795,7 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
                 create_host_dir(&host).map_err(|err| {
                     host_error(err, "cannot create host directory", &host).with_path(&path)
                 })?;
-                stack.push((
-                    entry.children().collect(),
-                    0,
-                    host,
-                    path,
-                    Some(*node.attrs()),
-                ));
+                stack.push((ChildPaths::new(entry, path), host, Some(*node.attrs())));
             }
             FileType::File => writer
                 .file(entry, &host)

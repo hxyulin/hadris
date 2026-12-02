@@ -210,16 +210,13 @@ impl core::fmt::Debug for CatalogEntries<'_> {
     }
 }
 
-impl Iterator for CatalogEntries<'_> {
-    type Item = CatalogEntry;
-
-    fn next(&mut self) -> Option<CatalogEntry> {
-        while let Some(chunk) = self.bytes.get(self.pos..self.pos + 32) {
+impl CatalogEntries<'_> {
+    pub(crate) fn next_with_offset(&mut self) -> Option<(usize, CatalogEntry)> {
+        while let Some(chunk) = self.bytes[self.pos..].first_chunk::<32>() {
+            let offset = self.pos;
             self.pos += 32;
-            let mut entry = [0u8; 32];
-            entry.copy_from_slice(chunk);
-            match self.parser.feed(&entry) {
-                Ok(Step::Entry(entry)) => return Some(entry),
+            match self.parser.feed(chunk) {
+                Ok(Step::Entry(entry)) => return Some((offset, entry)),
                 Ok(Step::More) => {}
                 _ => break,
             }
@@ -229,12 +226,19 @@ impl Iterator for CatalogEntries<'_> {
     }
 }
 
+impl Iterator for CatalogEntries<'_> {
+    type Item = CatalogEntry;
+
+    fn next(&mut self) -> Option<CatalogEntry> {
+        self.next_with_offset().map(|(_, entry)| entry)
+    }
+}
+
 impl core::iter::FusedIterator for CatalogEntries<'_> {}
 
 /// Parses a catalog 32 bytes at a time.
 #[derive(Clone)]
 pub(crate) struct CatalogParser {
-    validation: Option<raw::BootValidationEntry>,
     state: State,
     entries: usize,
     chunks: usize,
@@ -243,7 +247,9 @@ pub(crate) struct CatalogParser {
 #[derive(Clone, Copy)]
 enum State {
     Validation,
-    Default,
+    Default {
+        platform: u8,
+    },
     Header {
         section: usize,
     },
@@ -274,11 +280,22 @@ impl CatalogParser {
 
     pub(crate) fn new() -> Self {
         Self {
-            validation: None,
             state: State::Validation,
             entries: 0,
             chunks: 0,
         }
+    }
+
+    /// Consumes whole records, excluding padding after the catalog.
+    pub(crate) fn consume(&mut self, bytes: &[u8]) -> Result<usize, ()> {
+        let mut used = 0;
+        for chunk in bytes.as_chunks::<32>().0 {
+            if self.is_done() || matches!(self.feed(chunk)?, Step::Done) {
+                break;
+            }
+            used += chunk.len();
+        }
+        Ok(used)
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8; 32]) -> Result<Step, ()> {
@@ -303,12 +320,12 @@ impl CatalogParser {
                 if !validation.is_valid() {
                     return Err(());
                 }
-                self.validation = Some(validation);
-                self.state = State::Default;
+                self.state = State::Default {
+                    platform: validation.platform_id,
+                };
                 Ok(Step::More)
             }
-            State::Default => {
-                let platform = self.validation.map_or(0, |v| v.platform_id);
+            State::Default { platform } => {
                 self.state = State::Header { section: 0 };
                 Ok(Step::Entry(CatalogEntry {
                     raw: bytemuck::cast(*chunk),

@@ -544,6 +544,91 @@ fn coalesced_reads_reject_cycles_and_contiguous_heap_overflow() {
     }
 }
 
+#[test]
+fn oversized_cluster_index_preserves_the_readers_offset_checks() {
+    let mut fs = common::small(4 << 20, 512);
+    let root = fs.root();
+    common::write(&mut fs, root, "big.bin", b"data");
+    fs.sync().unwrap();
+    let mut image = common::image(fs);
+    let geo = Geometry::of(&image);
+    let set = geo.set(&image, geo.root, "big.bin");
+    let offset = (u64::from(u32::MAX) + 1) * 512;
+    let len = (offset + 4).to_le_bytes();
+    let stream = set[1];
+    image[stream + 8..stream + 16].copy_from_slice(&len);
+    image[stream + 24..stream + 32].copy_from_slice(&len);
+    geo.reseal(&mut image, &set);
+
+    let mut token = MountToken::new();
+    let mut embedded = mount(&mut token, &image);
+    let file = embedded
+        .open(embedded.root(), "big.bin", OpenOptions::new().read())
+        .unwrap();
+    embedded.seek(&file, SeekFrom::Start(offset)).unwrap();
+    let mut buf = [0; 4];
+    assert_eq!(
+        embedded.read(&file, &mut buf).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(embedded.seek(&file, SeekFrom::Current(0)).unwrap(), offset);
+
+    let mut hosted = hadris_fat::exfat::sync::ExFatFs::mount(
+        common::device(image, 512),
+        hadris_fs::MountOptions::new(),
+    )
+    .unwrap();
+    let node = hosted
+        .lookup(hosted.root(), hadris_fs::Name::new("big.bin"))
+        .unwrap();
+    assert_eq!(hosted.read(node, offset, &mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"data");
+}
+
+#[test]
+fn readers_agree_on_name_entries_and_benign_secondaries() {
+    use hadris_fat_raw::exfat::{CATEGORY_SECONDARY, ENTRY_SIZE, ENTRY_VENDOR_EXTENSION};
+
+    let name = "two name entries.txt";
+    let mut fs = common::small(4 << 20, 512);
+    let root = fs.root();
+    common::write(&mut fs, root, name, b"data");
+    fs.sync().unwrap();
+    let image = common::image(fs);
+    let geo = Geometry::of(&image);
+    let mut set = geo.set(&image, geo.root, name);
+    let last_name = set[3];
+    let extra = last_name + ENTRY_SIZE;
+    assert_eq!(image[extra], 0);
+    set.push(extra);
+
+    for (invalid_name, invalid_extra) in [(false, false), (true, false), (false, true)] {
+        let mut image = image.clone();
+        image[set[0] + 1] += 1;
+        image[extra] = if invalid_extra {
+            ENTRY_VENDOR_EXTENSION & !CATEGORY_SECONDARY
+        } else {
+            ENTRY_VENDOR_EXTENSION
+        };
+        if invalid_name {
+            image[last_name] = ENTRY_VENDOR_EXTENSION;
+        }
+        geo.reseal(&mut image, &set);
+
+        let mut token = MountToken::new();
+        let mut embedded = mount(&mut token, &image);
+        let root = embedded.root();
+        let mut hosted = common::mount(&image);
+        let expected: Vec<_> = if invalid_name || invalid_extra {
+            Vec::new()
+        } else {
+            vec![name]
+        };
+        assert_eq!(names(&mut embedded, root), expected);
+        assert_eq!(common::names(&mut hosted, "/"), expected);
+    }
+}
+
 #[path = "common/cancel.rs"]
 mod cancellation;
 

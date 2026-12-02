@@ -1,6 +1,6 @@
 //! `&mut F` and `Box<F>` forward every trait method (R10). The methods are
 //! read from the trait definition itself, so a method added to
-//! `FileSystem` fails here until the forwarding macro has it too.
+//! `FileSystem` fails here until the forwarding implementation has it too.
 
 use std::collections::BTreeSet;
 
@@ -19,7 +19,7 @@ fn forwarding_covers_the_trait() {
     let start = source.find("pub trait FileSystem {").unwrap();
     let body = &source[start..];
     let declared = methods(&body[..body.find("\n}\n").unwrap()]);
-    let start = source.find("macro_rules! forward_fs_methods").unwrap();
+    let start = source.find("impl<P: super::FileSystemPointer").unwrap();
     let body = &source[start..];
     let forwarded = methods(&body[..body.find("\n}\n").unwrap()]);
     assert!(declared.len() > 20, "{declared:?}");

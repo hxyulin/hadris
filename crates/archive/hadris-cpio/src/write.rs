@@ -148,7 +148,8 @@ io_transform! {
 /// archive. An owned `out` is dropped on return; pass `&mut output` to retain it.
 #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::cpio", level = "trace", skip_all))]
 pub async fn write<W: Write>(out: W, tree: &Tree, options: &CpioOptions) -> Result<Report, PathError> {
-    let (entries, report) = plan_tree(tree, options)?;
+    let mut entries = Vec::new();
+    let report = plan_tree(tree, options, |entry| entries.push(entry))?;
     for entry in &entries {
         check_data(&entry.data, &entry.path)?;
     }
@@ -160,19 +161,20 @@ pub async fn write<W: Write>(out: W, tree: &Tree, options: &CpioOptions) -> Resu
     Ok(report)
 }
 
+async fn put<W: Write>(out: &mut W, bytes: &mut u64, data: &[u8]) -> Result<(), Error<W::Error>> {
+    out.write_all(data).await.map_err(write_failed)?;
+    *bytes += data.len() as u64;
+    Ok(())
+}
+
 impl<W: Write> Writer<W> {
     async fn put(&mut self, data: &[u8]) -> Result<(), Error<W::Error>> {
-        self.out.write_all(data).await.map_err(write_failed)?;
-        self.bytes += data.len() as u64;
-        Ok(())
+        put(&mut self.out, &mut self.bytes, data).await
     }
 
     /// Writes a header and name the planner checked, or the trailer's.
     async fn header(&mut self, path: &[u8], fields: &Fields) -> Result<(), PathError> {
-        let namesize = match path == TRAILER_NAME {
-            true => TRAILER_NAME.len() + 1,
-            false => build::namesize(path)?,
-        };
+        let namesize = path.len() + 1;
         let mut raw = [0u8; raw::NEWC_HEADER_LEN];
         let len = build::encode::<W::Error>(self.planner.format, fields, namesize, &mut raw)
             .map_err(|err| PathError::from(err).with_path(path))?;
@@ -199,12 +201,8 @@ impl<W: Write> Writer<W> {
         if self.planner.format == Format::Crc && fields.mode & raw::S_IFMT == raw::S_IFREG {
             fields.check = match (&data, &mut reader) {
                 (Data::Bytes(bytes), _) => header::checksum(0, bytes),
-                (_, Some(reader)) => {
-                    let mut buf = core::mem::take(&mut self.buf);
-                    let sum = checksum(reader, fields.len, &mut buf).await;
-                    self.buf = buf;
-                    sum.map_err(|err| err.with_path(path))?
-                }
+                (_, Some(reader)) => checksum(reader, fields.len, &mut self.buf).await
+                    .map_err(|err| err.with_path(path))?,
                 _ => 0,
             };
         }
@@ -212,10 +210,7 @@ impl<W: Write> Writer<W> {
         match (data, &mut reader) {
             (Data::Bytes(bytes), _) => self.put(bytes).await?,
             (_, Some(reader)) => {
-                let mut buf = core::mem::take(&mut self.buf);
-                let copied = self.copy(reader, fields.len, &mut buf).await;
-                self.buf = buf;
-                copied.map_err(|err| err.with_path(path))?;
+                self.copy(reader, fields.len).await.map_err(|err| err.with_path(path))?;
             }
             _ => {}
         }
@@ -223,12 +218,13 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    async fn copy(&mut self, reader: &mut ContentReader<'_>, len: u64, buf: &mut [u8]) -> Result<(), PathError> {
+    async fn copy(&mut self, reader: &mut ContentReader<'_>, len: u64) -> Result<(), PathError> {
         let mut offset = 0u64;
         while offset < len {
-            let take = (len - offset).min(buf.len() as u64) as usize;
-            reader.read_exact_at(offset, &mut buf[..take]).await?;
-            self.put(&buf[..take]).await?;
+            let take = (len - offset).min(self.buf.len() as u64) as usize;
+            let chunk = &mut self.buf[..take];
+            reader.read_exact_at(offset, chunk).await?;
+            put(&mut self.out, &mut self.bytes, chunk).await?;
             offset += take as u64;
         }
         Ok(())
@@ -257,12 +253,7 @@ impl<W: Write> Writer<W> {
         self.check_idle()?;
         let (mut fields, data) = self.planner.node(node, path)?;
         check_data(&data, path)?;
-        fields.ino = self.planner.ino();
-        let start = self.planner.entry(path, &fields, node.attrs())?;
-        self.planner.take_ino();
-        if node.file_type() == FileType::File {
-            self.planner.extent(path, start, fields.len);
-        }
+        self.planner.single_entry(path, &mut fields, node.attrs())?;
         self.emit(path, fields, data).await
     }
 
@@ -336,10 +327,7 @@ impl<W: Write> Writer<W> {
         }
         let mut fields = self.planner.fields(attrs, raw::S_IFREG, 0o644);
         fields.len = len;
-        fields.ino = self.planner.ino();
-        let start = self.planner.entry(path, &fields, attrs)?;
-        self.planner.take_ino();
-        self.planner.extent(path, start, len);
+        self.planner.single_entry(path, &mut fields, attrs)?;
         self.header(path, &fields).await?;
         self.open_entry = true;
         Ok(EntryWriter { writer: self, path: path.to_vec(), len, remaining: len })

@@ -334,19 +334,12 @@ impl FileExtentRecord {
         if header.record_type != FS_TYPE_FILE_EXTENT {
             return Err(crate::ApfsError::InvalidValue("file extent key type"));
         }
-        let length_and_flags = le_u64(value, 0)?;
-        Ok(Self {
-            id: header.id,
-            logical_address: le_u64(key, 8)?,
-            length: length_and_flags & 0x00ff_ffff_ffff_ffff,
-            flags: ((length_and_flags >> 56) & 0xff) as u8,
-            physical_block: le_u64(value, 8)?,
-            cryptography_id: le_u64(value, 16)?,
-        })
+        let mut extent = Self::parse_fext(key, value)?;
+        extent.id = header.id;
+        extent.cryptography_id = le_u64(value, 16)?;
+        Ok(extent)
     }
-}
 
-impl FileExtentRecord {
     /// Parses a sealed volume's file extent tree entry (`fext_tree_key_t`
     /// and `fext_tree_val_t`). Such extents are never encrypted.
     ///
@@ -364,6 +357,15 @@ impl FileExtentRecord {
             physical_block: le_u64(value, 8)?,
             cryptography_id: 0,
         })
+    }
+
+    #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
+    pub(crate) fn fits_container(&self, block_size: u64, block_count: u64) -> bool {
+        self.physical_block == 0
+            || self
+                .physical_block
+                .checked_add(self.length.div_ceil(block_size))
+                .is_some_and(|end| end <= block_count)
     }
 }
 

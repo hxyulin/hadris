@@ -244,7 +244,7 @@ extern crate alloc;
 mod cache;
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 mod directory_space;
-#[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
+#[cfg(any(feature = "sync", feature = "async"))]
 mod free_slots;
 #[cfg(any(feature = "sync", feature = "async"))]
 mod names;
@@ -301,6 +301,8 @@ pub mod sync {
 
     #[path = "dirs.rs"]
     pub(crate) mod dirs;
+    #[path = "mutation.rs"]
+    pub(crate) mod mutation;
 
     #[cfg(any(feature = "alloc", feature = "write"))]
     #[path = "block_io.rs"]
@@ -328,41 +330,118 @@ pub mod sync {
 #[path = "async.rs"]
 pub mod async_;
 
+#[cfg(any(feature = "sync", feature = "async"))]
+fn note_refusal<T, E>(
+    read_only: &mut bool,
+    result: hadris_fs::FsResult<T, E>,
+) -> hadris_fs::FsResult<T, E> {
+    if let Err(error) = &result
+        && error.kind() == hadris_fs::ErrorKind::ReadOnly
+    {
+        *read_only = true;
+    }
+    result
+}
+
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 use names::{permissions, read_only_bit};
 
-/// Adds the run `(file offset, device offset, bytes)` to `out` from
-/// `*count` on when it holds bytes of the file from `from`, cut to the
-/// file's `len` and split where its bytes past `valid` read as zeros.
-/// Returns true when `out` was full before the run was added whole.
 #[cfg(any(feature = "sync", feature = "async"))]
-fn push_run(
-    out: &mut [hadris_fs::Extent],
-    count: &mut usize,
-    (file, disk, bytes): (u64, u64, u64),
-    from: u64,
-    len: u64,
-    valid: u64,
-) -> bool {
-    let end = file + bytes.min(len - file);
-    let split = valid.clamp(file, end);
-    for (start, stop, unwritten) in [(file, split, false), (split, end, true)] {
-        if stop <= start || stop <= from {
-            continue;
+#[derive(Debug, Clone, Copy)]
+struct Pending<O, A = hadris_fat_raw::io::Held> {
+    held: A,
+    owner: O,
+}
+
+#[cfg(any(feature = "sync", feature = "async"))]
+impl<O, A: From<hadris_fat_raw::io::Held>> Pending<O, A> {
+    fn chain(head: u32, owner: O) -> Self {
+        Self {
+            held: hadris_fat_raw::io::Held::new(head, 0).into(),
+            owner,
         }
-        let Some(slot) = out.get_mut(*count) else {
-            return true;
-        };
-        let extent =
-            hadris_fs::Extent::new(disk + (start - file), stop - start).with_file_offset(start);
-        *slot = if unwritten {
-            extent.with_unwritten()
-        } else {
-            extent
-        };
-        *count += 1;
     }
-    false
+}
+
+#[cfg(any(feature = "sync", feature = "async"))]
+struct ExtentRuns<'a> {
+    out: &'a mut [hadris_fs::Extent],
+    file: core::ops::Range<u64>,
+    valid: u64,
+    run: Option<(u64, u64, u64)>,
+    count: usize,
+}
+
+#[cfg(any(feature = "sync", feature = "async"))]
+impl<'a> ExtentRuns<'a> {
+    fn new(out: &'a mut [hadris_fs::Extent], from: u64, len: u64, valid: u64) -> Self {
+        Self {
+            out,
+            file: from..len,
+            valid,
+            run: None,
+            count: 0,
+        }
+    }
+
+    fn add_cluster(
+        &mut self,
+        index: u64,
+        at: u64,
+        size: u64,
+        max_cluster: u32,
+    ) -> Result<bool, hadris_fs::ErrorKind> {
+        let full = self.add(index * size, at, size);
+        if !full && index + 1 >= u64::from(max_cluster) {
+            return Err(hadris_fs::ErrorKind::Corrupt);
+        }
+        Ok(full)
+    }
+
+    fn finish(mut self) -> usize {
+        self.flush();
+        self.count
+    }
+
+    /// Returns true when there was too little room to emit the preceding run.
+    fn add(&mut self, file: u64, at: u64, size: u64) -> bool {
+        if let Some((_, disk, bytes)) = &mut self.run
+            && *disk + *bytes == at
+        {
+            *bytes += size;
+            return false;
+        }
+        if self.flush() {
+            return true;
+        }
+        self.run = Some((file, at, size));
+        false
+    }
+
+    fn flush(&mut self) -> bool {
+        let Some((file, disk, bytes)) = self.run.take() else {
+            return false;
+        };
+        let end = file + bytes.min(self.file.end - file);
+        let split = self.valid.clamp(file, end);
+        for (start, stop, unwritten) in [(file, split, false), (split, end, true)] {
+            if stop <= start || stop <= self.file.start {
+                continue;
+            }
+            let Some(slot) = self.out.get_mut(self.count) else {
+                return true;
+            };
+            let extent =
+                hadris_fs::Extent::new(disk + (start - file), stop - start).with_file_offset(start);
+            *slot = if unwritten {
+                extent.with_unwritten()
+            } else {
+                extent
+            };
+            self.count += 1;
+        }
+        false
+    }
 }
 
 pub use hadris_fat_raw::{ChainError, Detail, FatKind, Geometry, RootLocation};

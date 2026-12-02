@@ -283,6 +283,35 @@ fn dropped_path_calls_leave_no_pins() {
     });
 }
 
+#[test]
+fn dropped_recursive_removal_releases_all_directory_pins() {
+    use hadris_fs::FileType;
+
+    block_on(async {
+        for calls in 0.. {
+            let mut fs = fixture();
+            fs.add("/etc", "sub", FileType::Dir, b"");
+            fs.add("/etc/sub", "nested", FileType::Dir, b"");
+            fs.add("/etc/sub/nested", "file", FileType::File, b"");
+            let vol = Volume::new(fs);
+            vol.lock().await.unwrap().stall_in(calls);
+            let pending = poll_once(vol.remove_dir_all("/etc"));
+            let mut fs = vol.into_inner().await.unwrap();
+            assert_eq!(fs.open_nodes(), 1, "stalled at call {calls}");
+            if !pending {
+                assert_eq!(
+                    fs.resolve(b"/etc", Resolve::Lexical)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+                break;
+            }
+        }
+    });
+}
+
 /// Polls `future` once and drops it. Whether it was still waiting.
 fn poll_once<F: core::future::Future>(future: F) -> bool {
     let mut context = core::task::Context::from_waker(core::task::Waker::noop());
@@ -375,6 +404,13 @@ fn futures_are_send() {
     fn assert_send<T: Send>(t: T) -> T {
         t
     }
+    async fn stat_root<F: hadris_fs::async_::SendFileSystem>(mut fs: F) {
+        let root = fs.root();
+        assert!(fs.stat(root).await.unwrap().file_type().is_dir());
+    }
+    block_on(assert_send(stat_root(&mut fixture())));
+    block_on(assert_send(stat_root(Box::new(fixture()))));
+
     let vol = Volume::new(fixture());
     let task = async {
         let mut file = vol.open("/a.txt", OpenOptions::new().read()).await.unwrap();

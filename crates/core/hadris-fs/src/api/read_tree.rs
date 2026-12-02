@@ -1,4 +1,5 @@
 use super::filesystem::FileSystem;
+use super::handle::{PathWalk, Pinned};
 use super::volume::{Held, Volume};
 use crate::tree::Content;
 use crate::{
@@ -21,43 +22,6 @@ fn link_buffer(len: u64) -> Result<Vec<u8>, ErrorKind> {
     }
 }
 
-/// Directories a tree walk descends before [`ErrorKind::LimitExceeded`].
-const MAX_TREE_DEPTH: usize = 1024;
-
-/// Checks that a walk may enter the directory `child` below the directories
-/// of `path`, the current path from the top: a directory already on it is a
-/// cycle, which only a corrupt volume holds.
-fn enter(path: impl ExactSizeIterator<Item = NodeId>, child: NodeId) -> Result<(), ErrorKind> {
-    if path.len() >= MAX_TREE_DEPTH {
-        return Err(ErrorKind::LimitExceeded);
-    }
-    let mut path = path;
-    if path.any(|node| node == child) {
-        return Err(ErrorKind::Corrupt);
-    }
-    Ok(())
-}
-
-/// The attributes of a tree node that reproduce `meta`.
-pub(super) fn attrs_of(meta: &Metadata) -> SetAttr {
-    let mut attrs = SetAttr::new()
-        .with_permissions(meta.permissions())
-        .with_attributes(meta.attributes());
-    if let Some(time) = meta.created() {
-        attrs = attrs.with_created(time);
-    }
-    if let Some(time) = meta.modified() {
-        attrs = attrs.with_modified(time);
-    }
-    if let Some(time) = meta.accessed() {
-        attrs = attrs.with_accessed(time);
-    }
-    if let Some(owner) = meta.owner() {
-        attrs = attrs.with_owner(owner);
-    }
-    attrs
-}
-
 /// The tree node of a device node, FIFO or socket.
 fn special(meta: &Metadata) -> Node {
     let device = match meta.file_type() {
@@ -66,36 +30,24 @@ fn special(meta: &Metadata) -> Node {
         }
         _ => None,
     };
-    Node::special(meta.file_type(), device).with_attrs(attrs_of(meta))
-}
-
-/// A pinned file of a volume, read through a clone of the volume.
-struct VolumeContent<F: FileSystem> {
-    vol: Volume<F>,
-    node: NodeId,
-}
-
-impl<F: FileSystem> Drop for VolumeContent<F> {
-    fn drop(&mut self) {
-        self.vol.release(self.node, false);
-    }
+    Node::special(meta.file_type(), device)
 }
 
 io_transform! {
 
-impl<F: FileSystem> VolumeContent<F> {
+impl<F: FileSystem> Pinned<F> {
     async fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, PathError> {
         watched!(self.vol, {
             let mut fs = self.vol.enter().await?;
             let scope = fs.read_scope();
-            super::volume::read_opened(&mut *fs, scope, self.node, offset, buf).await
+            super::volume::read_opened(&mut *fs, scope, self.node(), offset, buf).await
         })
     }
 }
 
 /// A filesystem whose files `read_tree` turns into content read lazily.
 trait Lazy: FileSystem + Sized + 'static {
-    fn lazy(content: VolumeContent<Self>, len: u64) -> Content;
+    fn lazy(content: Pinned<Self>, len: u64) -> Content;
 }
 
 }
@@ -217,13 +169,11 @@ async fn read_tree_of<F: Lazy>(vol: &Volume<F>, path: &[u8], options: ReadTreeOp
             tree.insert(&name, node)?;
             return Ok(tree);
         }
-        if let Err(err) = tree.replace("/", Node::dir().with_attrs(attrs_of(&meta))) {
+        if let Err(err) = tree.replace("/", Node::dir().with_attrs(SetAttr::from_metadata(&meta))) {
             top.forget(&mut *fs);
             return Err(err);
         }
-        let mut stack: Vec<(NodeId, DirCursor, Vec<u8>)> = alloc::vec![(top.node(), DirCursor::START, Vec::new())];
-        let mut seen: Vec<(NodeId, Vec<u8>)> = Vec::new();
-        let result = walk(&mut *fs, vol, &mut tree, &mut stack, &mut seen, options).await;
+        let result = walk(&mut *fs, vol, &mut tree, top.node(), options).await;
         top.forget(&mut *fs);
         result.map(|()| tree)
     })
@@ -256,7 +206,7 @@ async fn stored_name<F: FileSystem>(
     found
 }
 
-/// Adds everything below the directories on `stack` to `tree`. The walk
+/// Adds everything below `top` to `tree`. The walk
 /// holds the lock throughout, so it lists directories by the ids `readdir`
 /// returned without pinning them and takes their metadata, and that of
 /// special files, from the listing. Files and symlinks are looked up to
@@ -266,38 +216,30 @@ async fn walk<F: Lazy>(
     fs: &mut F,
     vol: &Volume<F>,
     tree: &mut Tree,
-    stack: &mut Vec<(NodeId, DirCursor, Vec<u8>)>,
-    seen: &mut Vec<(NodeId, Vec<u8>)>,
+    top: NodeId,
     options: ReadTreeOptions,
 ) -> Result<(), PathError> {
-    while let Some((dir, cursor, prefix)) = stack.last_mut() {
-        let dir = *dir;
-        let entry = match fs.readdir(dir, *cursor).await {
-            Ok(Some(entry)) => entry,
-            Ok(None) => {
-                stack.pop();
-                continue;
-            }
-            Err(err) => return Err(PathError::from(err).with_path(&prefix[..])),
-        };
-        *cursor = entry.next_cursor();
-        let mut path = prefix.clone();
-        path.push(b'/');
-        path.extend_from_slice(entry.name().as_bytes());
+    let mut paths = PathWalk::new(top, b"");
+    let mut seen: Vec<(NodeId, Vec<u8>)> = Vec::new();
+    while let Some(found) = paths.walk.next(fs).await
+        .map_err(|err| PathError::from(err).with_path(paths.directory_path()))?
+    {
+        let dir = paths.advance(&found);
+        let entry = found.entry();
+        let path = paths.path.as_slice();
         let meta = entry.metadata();
         if meta.file_type().is_dir() {
-            enter(stack.iter().map(|(node, ..)| *node), entry.node())
+            paths.walk.descend(true)
                 .map_err(PathError::from)
-                .and_then(|()| tree.insert(&path, Node::dir().with_attrs(attrs_of(meta))))
-                .map_err(|err| err.with_path(&path))?;
-            stack.push((entry.node(), DirCursor::START, path));
+                .and_then(|()| tree.insert(path, Node::dir().with_attrs(SetAttr::from_metadata(meta))))
+                .map_err(|err| err.with_path(path))?;
             continue;
         }
         if !matches!(meta.file_type(), FileType::File | FileType::Symlink) {
-            tree.insert(&path, special(meta))?;
+            tree.insert(path, special(meta).with_attrs(SetAttr::from_metadata(meta)))?;
             continue;
         }
-        let child = vol.hold(fs.lookup(dir, entry.name()).await.map_err(|err| PathError::from(err).with_path(&path))?);
+        let child = vol.hold(fs.lookup(dir, entry.name()).await.map_err(|err| PathError::from(err).with_path(path))?);
         let meta = if child.node() == entry.node() && entry.has_complete_metadata() {
             Ok(*meta)
         } else {
@@ -310,24 +252,24 @@ async fn walk<F: Lazy>(
             Ok(meta) => meta,
             Err(err) => {
                 child.forget(fs);
-                return Err(PathError::from(err).with_path(&path));
+                return Err(PathError::from(err).with_path(path));
             }
         };
         if meta.file_type().is_file() && meta.nlink() > 1 {
             if let Some((_, first)) = seen.iter().find(|(node, _)| *node == child.node()) {
                 child.forget(fs);
-                tree.link(first, &path)?;
+                tree.link(first, path)?;
                 continue;
             }
-            seen.push((child.node(), path.clone()));
+            seen.push((child.node(), path.to_vec()));
         }
         let node = match node_of(fs, vol, child, &meta, options.skip_unsupported_symlinks).await {
             Ok(node) => node,
             Err(err) if options.skip_unsupported_symlinks
                 && meta.file_type() == FileType::Symlink && err.kind() == ErrorKind::Unsupported => continue,
-            Err(err) => return Err(err.with_path(&path)),
+            Err(err) => return Err(err.with_path(path)),
         };
-        tree.insert(&path, node)?;
+        tree.insert(path, node)?;
     }
     Ok(())
 }
@@ -342,10 +284,10 @@ async fn node_of<F: Lazy>(
     meta: &Metadata,
     skip_unsupported_symlinks: bool,
 ) -> Result<Node, PathError> {
-    let attrs = attrs_of(meta);
+    let attrs = SetAttr::from_metadata(meta);
     let made = match meta.file_type() {
         FileType::File => {
-            let content = VolumeContent { vol: vol.clone(), node: node.keep() };
+            let content = Pinned::new(vol.clone(), node.keep());
             return Ok(Node::file(F::lazy(content, meta.len())).with_attrs(attrs));
         }
         FileType::Symlink => match link_buffer(meta.len()) {
@@ -370,9 +312,9 @@ async fn node_of<F: Lazy>(
 }
 
 sync_only! {
-    impl<F: FileSystem + Send + 'static> crate::tree::SyncSource for VolumeContent<F> {
+    impl<F: FileSystem + Send + 'static> crate::tree::SyncSource for Pinned<F> {
         fn source_node(&self, origin: *const ()) -> Option<NodeId> {
-            (origin == self.vol.origin()).then_some(self.node)
+            (origin == self.vol.origin()).then_some(self.node())
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, PathError> {
@@ -381,7 +323,7 @@ sync_only! {
     }
 
     impl<F: FileSystem + Send + 'static> Lazy for F {
-        fn lazy(content: VolumeContent<F>, len: u64) -> Content {
+        fn lazy(content: Pinned<F>, len: u64) -> Content {
             Content::sync_source(Arc::new(content), len)
         }
     }
@@ -389,19 +331,19 @@ sync_only! {
 
 async_only! {
     impl<F: crate::async_::SendFileSystem + 'static> crate::tree::AsyncSource
-        for VolumeContent<crate::async_::Sendable<F>>
+        for Pinned<crate::async_::Sendable<F>>
     {
         fn read_at<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> crate::tree::ReadFuture<'a> {
             alloc::boxed::Box::pin(self.read(offset, buf))
         }
 
         fn source_node(&self, origin: *const ()) -> Option<NodeId> {
-            (origin == self.vol.origin()).then_some(self.node)
+            (origin == self.vol.origin()).then_some(self.node())
         }
     }
 
     impl<F: crate::async_::SendFileSystem + 'static> Lazy for crate::async_::Sendable<F> {
-        fn lazy(content: VolumeContent<Self>, len: u64) -> Content {
+        fn lazy(content: Pinned<Self>, len: u64) -> Content {
             Content::async_source(Arc::new(content), len)
         }
     }

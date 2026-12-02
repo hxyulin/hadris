@@ -123,7 +123,7 @@ pub mod sync {
     mod io;
     #[cfg(feature = "alloc")]
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
-    pub use io::{create, read, write};
+    pub use io::{create, read, read_512, write};
     pub use io::{open, scan};
 }
 
@@ -145,7 +145,7 @@ pub mod async_ {
     mod io;
     #[cfg(feature = "alloc")]
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
-    pub use io::{create, read, write};
+    pub use io::{create, read, read_512, write};
     pub use io::{open, scan};
 }
 

@@ -99,7 +99,7 @@ mod table {
     use super::HybridMbr;
     use crate::disk::Partitions;
     use crate::error::{Detail, TableError};
-    use crate::raw::{Chs, RawMbrEntry};
+    use crate::raw::RawMbrEntry;
     use crate::{Gpt, MbrType, Partition, PartitionFlags};
 
     /// A GPT together with a hybrid MBR that mirrors some of its partitions.
@@ -166,21 +166,12 @@ mod table {
                     first_mirror = first_mirror.min(partition.start());
                 }
             }
-            let last_block = gpt.block_count().saturating_sub(1).min(u64::from(u32::MAX)) as u32;
-            let end = if first_mirror == u64::MAX {
-                last_block
+            let last = if first_mirror == u64::MAX {
+                gpt.block_count().saturating_sub(1)
             } else {
-                (first_mirror - 1).min(u64::from(u32::MAX)) as u32
-            }
-            .max(1);
-            entries[protective] = RawMbrEntry {
-                boot_indicator: 0,
-                start_chs: Chs::from_lba(1),
-                kind: MbrType::GPT_PROTECTIVE.code(),
-                end_chs: Chs::from_lba(end),
-                start_lba: 1u32.to_le_bytes(),
-                sector_count: end.to_le_bytes(),
+                first_mirror - 1
             };
+            entries[protective] = RawMbrEntry::protective(last.max(1));
             Ok(Self { gpt, entries })
         }
 

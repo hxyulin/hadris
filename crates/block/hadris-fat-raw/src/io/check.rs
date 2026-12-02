@@ -1,10 +1,14 @@
 use hadris_fs::{CheckReport, ErrorKind, Finding, FsResult, Location, Severity};
 
 use super::block::read_bytes;
+use super::check_chain::{Chain, ChainSource, End, Link};
 use super::fat::{get, read_slot, slot_offset};
 use super::storage::BlockDevice;
 use crate::boot::{BOOT_SECTOR_LEN, Geometry, RootLocation, check_fs_info, parse_boot};
 use crate::bpb::{RawBpb, RawBpbExt32, RawFsInfo};
+use crate::check_report::{
+    CheckBlock, ClaimWindow, Findings, PATH_LEN, Scope, check_block, utf16_component,
+};
 use crate::detail::Detail;
 use crate::dirent::{ENTRY_SIZE, LFN_LAST_ENTRY, LFN_SEQUENCE_MASK};
 use crate::entry::{ChainError, FIRST_DATA_CLUSTER, FatKind};
@@ -14,12 +18,6 @@ use crate::lfn;
 use crate::short_name;
 use crate::slot::{MAX_DIR_ENTRIES, ShortEntry, Slot};
 
-/// The largest device block `check` reads.
-const MAX_BLOCK: usize = 4096;
-/// Bytes of the scratch buffer that hold the path of a finding.
-const PATH_LEN: usize = 1024;
-/// The smallest cluster bitmap: 4096 clusters a pass.
-const MIN_BITMAP: usize = 512;
 /// Bytes of each FAT copy compared at once.
 const CHUNK: usize = 512;
 const DOT: [u8; 11] = *b".          ";
@@ -30,27 +28,6 @@ const BAD_NAME_BYTES: &[u8] = b"\"*+,./:;<=>?[\\]|\x7F";
 const FSINFO_FREE_COUNT: u64 = 488;
 const UNKNOWN_FREE: u32 = u32::MAX;
 const BPB_LEN: usize = size_of::<RawBpb>();
-
-/// Where a chain ends.
-#[derive(Clone, Copy)]
-enum End {
-    Eoc,
-    Bad(u32),
-    Broken(u32),
-    Cycle(u32),
-}
-
-/// A chain's length in distinct clusters and how it ends.
-#[derive(Clone, Copy)]
-struct Chain {
-    len: u32,
-    end: End,
-}
-
-enum Link {
-    Next(u32),
-    End(End),
-}
 
 /// A directory being scanned.
 #[derive(Clone, Copy)]
@@ -77,16 +54,6 @@ struct Run {
     orphan: bool,
 }
 
-/// What a finding's path names.
-#[derive(Clone, Copy)]
-enum Scope {
-    Volume,
-    /// The directory being walked.
-    Dir,
-    /// The entry being checked, or the directory when there is none.
-    Entry,
-}
-
 fn bad_name(name: &[u8; 11]) -> bool {
     name[0] == b' '
         || name.iter().enumerate().any(|(i, &byte)| {
@@ -100,6 +67,9 @@ fn bad_name(name: &[u8; 11]) -> bool {
 /// there is one, else the short name with its case bits, other bytes as
 /// stored. Returns the length, or `None` when it does not fit.
 fn put_name(out: &mut [u8], entry: &ShortEntry, long: Option<&[u16]>) -> Option<usize> {
+    if let Some(units) = long {
+        return utf16_component(out, units);
+    }
     let mut len = 0;
     let mut push = |bytes: &[u8]| -> Option<()> {
         out.get_mut(len..len + bytes.len())?.copy_from_slice(bytes);
@@ -107,17 +77,6 @@ fn put_name(out: &mut [u8], entry: &ShortEntry, long: Option<&[u16]>) -> Option<
         Some(())
     };
     push(b"/")?;
-    if let Some(units) = long {
-        for ch in char::decode_utf16(units.iter().copied()) {
-            let mut utf8 = [0u8; 4];
-            push(
-                ch.unwrap_or(char::REPLACEMENT_CHARACTER)
-                    .encode_utf8(&mut utf8)
-                    .as_bytes(),
-            )?;
-        }
-        return Some(len);
-    }
     let mut name = entry.name();
     short_name::from_disk(&mut name);
     let (base, ext) = name.split_at(8);
@@ -144,28 +103,15 @@ fn put_name(out: &mut [u8], entry: &ShortEntry, long: Option<&[u16]>) -> Option<
 
 struct Checker<'a, D, F> {
     dev: &'a mut D,
-    block: BlockBuf<[u8; MAX_BLOCK]>,
+    block: CheckBlock,
     fat: Fat,
-    /// The path of the directory being walked, `dir_len` bytes, followed by
-    /// `/` and the name of the entry being checked, `name_len` bytes.
-    path: &'a mut [u8],
-    dir_len: usize,
-    name_len: usize,
-    /// Directories entered whose names did not fit `path`.
-    hidden: u32,
-    bits: &'a mut [u8],
-    /// The clusters this pass tracks, `lo..hi`.
-    lo: u32,
-    hi: u32,
-    first_pass: bool,
-    findings: u64,
-    passes: u32,
+    findings: Findings<'a, F>,
+    claims: ClaimWindow<'a>,
     free: u32,
-    sink: F,
     run: Run,
     names: lfn::Assembler,
     /// A run of lost clusters not yet reported.
-    lost: (u32, u32),
+    lost: Option<u32>,
 }
 
 io_transform! {
@@ -213,11 +159,7 @@ pub async fn check<D: BlockDevice, F: FnMut(&Finding<'_>)>(
     scratch: &mut [u8],
     on_finding: F,
 ) -> FsResult<CheckReport, D::Error> {
-    if scratch.len() < PATH_LEN + MIN_BITMAP {
-        return Err(ErrorKind::LimitExceeded.into());
-    }
-    let mut block = BlockBuf::<[u8; MAX_BLOCK]>::new(dev.block_size().get() as usize)
-        .ok_or(ErrorKind::Unsupported)?;
+    let mut block = check_block(scratch, || dev.block_size())?;
     let mut sector = [0u8; BOOT_SECTOR_LEN];
     read_bytes(dev, &mut block, 0, &mut sector).await?;
     let (geo, backup) = match parse_boot(&sector) {
@@ -237,24 +179,15 @@ pub async fn check<D: BlockDevice, F: FnMut(&Finding<'_>)>(
         dev,
         block,
         fat: Fat::new(geo),
-        path,
-        dir_len: 0,
-        name_len: 0,
-        hidden: 0,
-        bits,
-        lo: FIRST_DATA_CLUSTER,
-        hi: FIRST_DATA_CLUSTER,
-        first_pass: true,
-        findings: 0,
-        passes: 0,
+        findings: Findings::new(path, on_finding),
+        claims: ClaimWindow::new(bits, FIRST_DATA_CLUSTER, geo.max_cluster(), u32::MAX),
         free: 0,
-        sink: on_finding,
         run: Run::default(),
         names: lfn::Assembler::new(),
-        lost: (0, 0),
+        lost: None,
     };
     checker.check(&sector, backup).await?;
-    Ok(CheckReport::new(checker.findings, checker.passes))
+    Ok(checker.findings.total(checker.claims.passes))
 }
 
 /// The geometry of a FAT32 backup boot sector at sector 6, read into
@@ -286,54 +219,37 @@ pub(super) async fn read_backup<D: BlockDevice>(
     Ok(None)
 }
 
-impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
-    fn report(&mut self, finding: Finding<'static>, scope: Scope) {
-        self.findings += 1;
-        let end = match scope {
-            Scope::Volume => None,
-            Scope::Dir => Some(self.dir_len),
-            Scope::Entry => Some(self.dir_len + self.name_len),
-        };
-        let mut finding: Finding<'_> = finding;
-        if let Some(end) = end {
-            finding = finding.with_path(if end == 0 { b"/" } else { &self.path[..end] });
-        }
-        (self.sink)(&finding);
-    }
+impl<D: BlockDevice, F> ChainSource for Checker<'_, D, F> {
+    type DeviceError = D::Error;
 
-    /// Reports a finding that every pass would make, in the first pass only.
-    fn once(&mut self, finding: Finding<'static>, scope: Scope) {
-        if self.first_pass {
-            self.report(finding, scope);
-        }
+    async fn link(&mut self, cluster: u32) -> FsResult<Link, D::Error> {
+        let stored = get(self.dev, &mut self.block, &self.fat, cluster).await?;
+        Ok(match self.fat.geometry().kind().next(stored, self.fat.geometry().max_cluster()) {
+            Ok(Some(next)) => Link::Next(next),
+            Ok(None) => Link::End(End::Eoc),
+            Err(ChainError::Bad) => Link::End(End::Bad(cluster)),
+            Err(ChainError::OutOfBounds(_)) => Link::End(End::Broken(cluster)),
+        })
     }
+}
+
+impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
 
     async fn check(&mut self, sector: &[u8; BOOT_SECTOR_LEN], backup: Option<u64>) -> FsResult<(), D::Error> {
         let recorded = self.boot(sector, backup).await?;
         self.fat_copies().await?;
-        let max = self.fat.geometry().max_cluster();
-        let window = (self.bits.len() as u64 * 8).min(u32::MAX as u64) as u32;
-        let mut lo = FIRST_DATA_CLUSTER;
-        loop {
-            self.lo = lo;
-            self.hi = lo.saturating_add(window).min(max + 1);
-            self.bits.fill(0);
-            self.passes += 1;
+        while self.claims.advance() {
             self.walk_tree().await?;
             self.scan_window().await?;
-            self.first_pass = false;
-            if self.hi > max {
-                break;
-            }
-            lo = self.hi;
+            self.findings.finish_pass();
         }
-        self.flush_lost();
+        self.findings.cluster_run(&mut self.lost, None, found(Detail::LostClusters));
         if let Some((at, recorded)) = recorded
             && recorded != UNKNOWN_FREE
             && recorded != self.free
         {
             let finding = found(Detail::FreeCount).with_severity(Severity::Notice).with_location(Location::Byte(at + FSINFO_FREE_COUNT));
-            self.report(finding, Scope::Volume);
+            self.findings.emit(finding, Scope::Volume);
         }
         Ok(())
     }
@@ -349,19 +265,19 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
         let at = Location::Byte(backup.unwrap_or(0));
         if backup.is_some() {
             let finding = said(Detail::BootSector, "boot sector is damaged; checked from the backup").with_location(Location::Byte(0));
-            self.report(finding, Scope::Volume);
+            self.findings.emit(finding, Scope::Volume);
         }
         let bpb: RawBpb = bytemuck::pod_read_unaligned(&sector[..BPB_LEN]);
         let geo = *self.fat.geometry();
         let reserved = bpb.reserved_sector_count.get();
         let media = bpb.media_type;
         if !matches!(media, 0xF0 | 0xF8..=0xFF) {
-            self.report(said(Detail::BootSector, "invalid media descriptor").with_location(at), Scope::Volume);
+            self.findings.emit(said(Detail::BootSector, "invalid media descriptor").with_location(at), Scope::Volume);
         }
         let total16 = u16::from_le_bytes(bpb.total_sectors_16);
         let total32 = u32::from_le_bytes(bpb.total_sectors_32);
         if total16 != 0 && (total32 != 0 || geo.kind() == FatKind::Fat32) {
-            self.report(said(Detail::BootSector, "conflicting total sector counts").with_location(at), Scope::Volume);
+            self.findings.emit(said(Detail::BootSector, "conflicting total sector counts").with_location(at), Scope::Volume);
         }
         let mut recorded = None;
         if geo.kind() == FatKind::Fat32 {
@@ -371,13 +287,13 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
             if backup.is_none() && copy_at != 0 && copy_at != 0xFFFF {
                 if copy_at >= reserved {
                     let message = "backup boot sector is outside the reserved sectors";
-                    self.report(said(Detail::BootSector, message).with_location(at), Scope::Volume);
+                    self.findings.emit(said(Detail::BootSector, message).with_location(at), Scope::Volume);
                 } else {
                     let offset = copy_at as u64 * geo.sector_size() as u64;
                     let mut copy = [0u8; BOOT_SECTOR_LEN];
                     self.read(offset, &mut copy).await?;
                     if copy != *sector {
-                        self.report(found(Detail::BackupBootSector).with_location(Location::Byte(offset)), Scope::Volume);
+                        self.findings.emit(found(Detail::BackupBootSector).with_location(Location::Byte(offset)), Scope::Volume);
                     }
                 }
             }
@@ -385,7 +301,7 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
             if info != 0 && info != 0xFFFF {
                 if info >= reserved {
                     let message = "FSInfo sector is outside the reserved sectors";
-                    self.report(said(Detail::BootSector, message).with_location(at), Scope::Volume);
+                    self.findings.emit(said(Detail::BootSector, message).with_location(at), Scope::Volume);
                 } else {
                     let offset = info as u64 * geo.sector_size() as u64;
                     let mut raw = [0u8; BOOT_SECTOR_LEN];
@@ -394,7 +310,7 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
                     if check_fs_info(&info).is_ok() {
                         recorded = Some((offset, info.free_count.get()));
                     } else {
-                        self.report(found(Detail::FsInfo).with_location(Location::Byte(offset)), Scope::Volume);
+                        self.findings.emit(found(Detail::FsInfo).with_location(Location::Byte(offset)), Scope::Volume);
                     }
                 }
             }
@@ -404,9 +320,9 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
         let second = self.entry(active, 1).await?;
         let fat = Location::Byte(geo.fat_copy(active));
         if !geo.kind().reserved_entries_valid(media, first, second) {
-            self.report(found(Detail::ReservedEntries).with_location(fat), Scope::Volume);
+            self.findings.emit(found(Detail::ReservedEntries).with_location(fat), Scope::Volume);
         } else if second & geo.kind().clean_bit() == 0 && geo.kind() != FatKind::Fat12 {
-            self.report(found(Detail::Dirty).with_severity(Severity::Notice).with_location(fat), Scope::Volume);
+            self.findings.emit(found(Detail::Dirty).with_severity(Severity::Notice).with_location(fat), Scope::Volume);
         }
         Ok(recorded)
     }
@@ -457,65 +373,10 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
             }
             if differ {
                 let finding = found(Detail::FatCopiesDiffer).with_location(Location::Cluster(first as u64));
-                self.report(finding, Scope::Volume);
+                self.findings.emit(finding, Scope::Volume);
             }
         }
         Ok(())
-    }
-
-    async fn link(&mut self, cluster: u32) -> FsResult<Link, D::Error> {
-        let stored = get(self.dev, &mut self.block, &self.fat, cluster).await?;
-        Ok(match self.fat.geometry().kind().next(stored, self.fat.geometry().max_cluster()) {
-            Ok(Some(next)) => Link::Next(next),
-            Ok(None) => Link::End(End::Eoc),
-            Err(ChainError::Bad) => Link::End(End::Bad(cluster)),
-            Err(ChainError::OutOfBounds(_)) => Link::End(End::Broken(cluster)),
-        })
-    }
-
-    /// Follows a link known to be valid.
-    async fn step(&mut self, cluster: u32) -> FsResult<u32, D::Error> {
-        match self.link(cluster).await? {
-            Link::Next(next) => Ok(next),
-            Link::End(_) => Err(ErrorKind::Corrupt.into()),
-        }
-    }
-
-    /// Measures the chain at `first`, a data cluster, finding a cycle with
-    /// Brent's algorithm.
-    async fn analyze(&mut self, first: u32) -> FsResult<Chain, D::Error> {
-        let mut tortoise = first;
-        let mut hare = match self.link(first).await? {
-            Link::Next(next) => next,
-            Link::End(end) => return Ok(Chain { len: 1, end }),
-        };
-        let (mut steps, mut power, mut lambda) = (1u32, 1u32, 1u32);
-        while tortoise != hare {
-            if power == lambda {
-                tortoise = hare;
-                power = power.saturating_mul(2);
-                lambda = 0;
-            }
-            hare = match self.link(hare).await? {
-                Link::Next(next) => next,
-                Link::End(end) => return Ok(Chain { len: steps + 1, end }),
-            };
-            steps += 1;
-            lambda += 1;
-        }
-        let (mut tortoise, mut hare, mut last) = (first, first, first);
-        for _ in 0..lambda {
-            last = hare;
-            hare = self.step(hare).await?;
-        }
-        let mut mu = 0;
-        while tortoise != hare {
-            tortoise = self.step(tortoise).await?;
-            last = hare;
-            hare = self.step(hare).await?;
-            mu += 1;
-        }
-        Ok(Chain { len: mu + lambda, end: End::Cycle(last) })
     }
 
     fn chain_end(&mut self, chain: &Chain) {
@@ -525,7 +386,7 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
             End::Broken(cluster) => (Detail::BrokenChain, cluster),
             End::Cycle(cluster) => (Detail::CyclicChain, cluster),
         };
-        self.once(found(detail).with_location(Location::Cluster(cluster as u64)), Scope::Entry);
+        self.findings.once(found(detail).with_location(Location::Cluster(cluster as u64)), Scope::Entry);
     }
 
     /// Claims the first `len` clusters of the chain at `first` for the
@@ -533,14 +394,8 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
     async fn mark(&mut self, first: u32, len: u32) -> FsResult<(), D::Error> {
         let mut cluster = first;
         for index in 0..len {
-            if (self.lo..self.hi).contains(&cluster) {
-                let bit = (cluster - self.lo) as usize;
-                let (byte, mask) = (bit / 8, 1u8 << (bit % 8));
-                if self.bits[byte] & mask != 0 {
-                    self.report(found(Detail::CrossLink).with_location(Location::Cluster(cluster as u64)), Scope::Entry);
-                } else {
-                    self.bits[byte] |= mask;
-                }
+            if self.claims.claim(cluster) {
+                self.findings.emit(found(Detail::CrossLink).with_location(Location::Cluster(cluster as u64)), Scope::Entry);
             }
             if index + 1 < len {
                 cluster = self.step(cluster).await?;
@@ -646,7 +501,7 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
             _ => false,
         };
         if !dot || !dot_dot {
-            self.once(found(Detail::DotEntries).with_location(Location::Byte(at)), Scope::Entry);
+            self.findings.once(found(Detail::DotEntries).with_location(Location::Byte(at)), Scope::Entry);
         }
         Ok(dot_dot && self.first_naming(parent, cluster, slot).await?.is_none())
     }
@@ -664,28 +519,13 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
             .first_naming(&parent, dir.cluster, u32::MAX)
             .await?
             .ok_or(ErrorKind::Corrupt)?;
-        if self.hidden > 0 {
-            self.hidden -= 1;
-        } else {
-            self.dir_len = self.path[..self.dir_len].iter().rposition(|&b| b == b'/').unwrap_or(0);
-        }
-        self.name_len = 0;
+        self.findings.ascend();
         Ok((parent, slot + 1))
-    }
-
-    /// Makes the directory entry being checked the directory walked.
-    fn descend(&mut self) {
-        if self.hidden > 0 || self.name_len == 0 {
-            self.hidden += 1;
-        } else {
-            self.dir_len += self.name_len;
-        }
-        self.name_len = 0;
     }
 
     fn orphan(&mut self, entry: u64) {
         if !self.run.orphan {
-            self.once(found(Detail::OrphanLfn).with_location(Location::Byte(entry)), Scope::Dir);
+            self.findings.once(found(Detail::OrphanLfn).with_location(Location::Byte(entry)), Scope::Dir);
             self.run.orphan = true;
         }
     }
@@ -730,9 +570,9 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
         if self.run.pending {
             let at = Location::Byte(self.run.start);
             if self.run.expect != 0 {
-                self.once(found(Detail::OrphanLfn).with_location(at), Scope::Dir);
+                self.findings.once(found(Detail::OrphanLfn).with_location(at), Scope::Dir);
             } else if self.run.checksum != lfn::checksum(name) {
-                self.once(found(Detail::LfnChecksum).with_location(at), Scope::Entry);
+                self.findings.once(found(Detail::LfnChecksum).with_location(at), Scope::Entry);
             }
         }
         self.run = Run::default();
@@ -749,10 +589,7 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
     /// path.
     fn stage_name(&mut self, entry: &ShortEntry) {
         let long = self.names.finish(entry.lfn_checksum());
-        self.name_len = match self.hidden {
-            0 => put_name(&mut self.path[self.dir_len..], entry, long).unwrap_or(0),
-            _ => 0,
-        };
+        self.findings.stage_name(|out| put_name(out, entry, long));
     }
 
     /// Checks the chain of the file or directory entry `short` and claims
@@ -764,15 +601,15 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
         let is_dir = short.is_dir();
         if first == 0 {
             if is_dir {
-                self.once(found(Detail::InvalidCluster).with_location(Location::Cluster(0)), Scope::Entry);
+                self.findings.once(found(Detail::InvalidCluster).with_location(Location::Cluster(0)), Scope::Entry);
             } else if short.size() > 0 {
                 let finding = said(Detail::SizeMismatch, "file has a size but no clusters");
-                self.once(finding.with_location(Location::Byte(entry)), Scope::Entry);
+                self.findings.once(finding.with_location(Location::Byte(entry)), Scope::Entry);
             }
             return Ok(None);
         }
         if !self.fat.is_cluster(first) || Some(first) == self.root_cluster() {
-            self.once(found(Detail::InvalidCluster).with_location(Location::Cluster(first as u64)), Scope::Entry);
+            self.findings.once(found(Detail::InvalidCluster).with_location(Location::Cluster(first as u64)), Scope::Entry);
             return Ok(None);
         }
         let chain = self.analyze(first).await?;
@@ -788,7 +625,7 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
                 return Ok(Some(chain.len));
             };
             let finding = said(Detail::SizeMismatch, message);
-            self.once(finding.with_location(Location::Byte(entry)), Scope::Entry);
+            self.findings.once(finding.with_location(Location::Byte(entry)), Scope::Entry);
         }
         Ok(Some(chain.len))
     }
@@ -796,7 +633,7 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
     /// Walks the tree from the root, depth first, through `..` entries.
     async fn walk_tree(&mut self) -> FsResult<(), D::Error> {
         let kind = self.fat.geometry().kind();
-        (self.dir_len, self.name_len, self.hidden) = (0, 0, 0);
+        self.findings.reset_path();
         let mut dir = self.root().await?;
         let mut walk = DirWalk::new(dir.start);
         let mut slot = 0;
@@ -829,13 +666,13 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
                 }
                 Some((offset, Slot::Short(entry))) => (offset, entry),
             };
-            self.name_len = 0;
+            self.findings.clear_name();
             slot += 1;
             if entry.is_label() {
                 self.close_run(&entry.name());
                 self.names.reset();
                 if !dir.root || label {
-                    self.once(found(Detail::Label).with_location(Location::Byte(offset)), Scope::Dir);
+                    self.findings.once(found(Detail::Label).with_location(Location::Byte(offset)), Scope::Dir);
                 }
                 label |= dir.root;
                 continue;
@@ -843,27 +680,27 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
             if entry.name() == DOT || entry.name() == DOT_DOT {
                 self.close_run(&entry.name());
                 self.names.reset();
-                self.once(found(Detail::DotEntries).with_location(Location::Byte(offset)), Scope::Dir);
+                self.findings.once(found(Detail::DotEntries).with_location(Location::Byte(offset)), Scope::Dir);
                 continue;
             }
             self.stage_name(&entry);
             self.close_run(&entry.name());
             if bad_name(&entry.name()) {
-                self.once(found(Detail::BadName).with_location(Location::Byte(offset)), Scope::Entry);
+                self.findings.once(found(Detail::BadName).with_location(Location::Byte(offset)), Scope::Entry);
             }
             if !entry.is_dir() {
                 self.entry_chain(offset, &entry).await?;
                 continue;
             }
             if entry.size() != 0 {
-                self.once(found(Detail::DirectorySize).with_location(Location::Byte(offset)), Scope::Entry);
+                self.findings.once(found(Detail::DirectorySize).with_location(Location::Byte(offset)), Scope::Entry);
             }
             let cluster = entry.first_cluster(kind);
             if self.entry_chain(offset, &entry).await?.is_some()
                 && self.may_enter(&dir, slot - 1, cluster).await?
             {
                 dir = self.dir_at(cluster).await?;
-                self.descend();
+                self.findings.descend();
                 walk = DirWalk::new(dir.start);
                 slot = 2;
             }
@@ -874,33 +711,17 @@ impl<D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'_, D, F> {
     /// allocated ones no chain claimed.
     async fn scan_window(&mut self) -> FsResult<(), D::Error> {
         let kind = self.fat.geometry().kind();
-        for cluster in self.lo..self.hi {
+        for cluster in self.claims.clusters.clone() {
             let value = get(self.dev, &mut self.block, &self.fat, cluster).await? & kind.mask();
-            let bit = (cluster - self.lo) as usize;
-            let claimed = self.bits[bit / 8] & (1 << (bit % 8)) != 0;
             if value == 0 {
                 self.free += 1;
-            } else if !kind.is_bad(value) && !claimed {
-                if self.lost.1 > 0 && self.lost.0 + self.lost.1 == cluster {
-                    self.lost.1 += 1;
-                } else {
-                    self.flush_lost();
-                    self.lost = (cluster, 1);
-                }
-                continue;
             }
-            self.flush_lost();
+            let lost = value != 0 && !kind.is_bad(value) && !self.claims.is_claimed(cluster);
+            self.findings.cluster_run(&mut self.lost, lost.then_some(cluster), found(Detail::LostClusters));
         }
         Ok(())
     }
 
-    fn flush_lost(&mut self) {
-        if self.lost.1 > 0 {
-            let first = self.lost.0;
-            self.lost = (0, 0);
-            self.report(found(Detail::LostClusters).with_location(Location::Cluster(first as u64)), Scope::Volume);
-        }
-    }
 }
 
 }

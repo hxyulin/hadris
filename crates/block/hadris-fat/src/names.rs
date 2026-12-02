@@ -4,10 +4,10 @@
 
 use hadris_fat_raw::lfn::{self, Encoded};
 use hadris_fat_raw::{self as raw, ShortEntry, date, name as names, short_name};
-use hadris_fs::{Attributes, CodePage, DateTime, ErrorKind, Metadata, Permissions};
+use hadris_fs::{Attributes, CodePage, DateTime, ErrorKind, Metadata, Permissions, SetAttr};
 
 /// Short-name candidates a directory scan checks at once.
-pub(crate) const CANDIDATES: usize = 6;
+const CANDIDATES: usize = 6;
 
 /// The attribute bits [`Attributes`] maps to.
 pub(crate) const ATTR_MAPPED: [(u8, Attributes); 4] = [
@@ -40,6 +40,18 @@ pub(crate) const NO_NAME: &[u8; 11] = b"NO NAME    ";
 /// a label and a filesystem type; `0x28` has only the serial.
 pub(crate) const EXT_BOOT_SIGNATURE_LABEL: u8 = 0x29;
 
+pub(crate) fn decode_label<'b>(
+    entry: &ShortEntry,
+    code_page: &dyn CodePage,
+    buf: &'b mut [u8],
+) -> Result<&'b str, ErrorKind> {
+    let mut text = [0u8; short_name::DISPLAY_MAX];
+    let len = short_name::display_label(&entry.name(), |byte| code_page.decode(byte), &mut text);
+    let out = buf.get_mut(..len).ok_or(ErrorKind::LimitExceeded)?;
+    out.copy_from_slice(&text[..len]);
+    core::str::from_utf8(out).map_err(|_| ErrorKind::Corrupt)
+}
+
 /// Byte offset of the serial in the boot sector; the label follows it.
 pub(crate) const fn bpb_serial_offset(kind: raw::FatKind) -> u64 {
     match kind {
@@ -71,6 +83,31 @@ pub(crate) struct NewName<'a> {
 }
 
 impl<'a> NewName<'a> {
+    pub(crate) fn unavailable(&self) -> u8 {
+        u8::from(self.candidates[CANDIDATES - 1][0] == 0) << (CANDIDATES - 1)
+    }
+
+    pub(crate) fn occupied(&self, name: [u8; 11]) -> u8 {
+        self.candidates
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (bit, candidate)| {
+                mask | (u8::from(name == *candidate) << bit)
+            })
+    }
+
+    pub(crate) fn short_candidate(&self, taken: u8) -> Result<Option<[u8; 11]>, ErrorKind> {
+        if self.lossless && taken & 1 == 0 {
+            return Ok(Some(self.candidates[0]));
+        }
+        if self.short_only() {
+            return Err(ErrorKind::AlreadyExists);
+        }
+        Ok((1..CANDIDATES)
+            .find(|bit| taken & (1 << bit) == 0)
+            .map(|bit| self.candidates[bit]))
+    }
+
     /// Checks `text` and generates its short-name candidates, folding the
     /// case of non-ASCII characters with `fold` before `code_page` maps
     /// them.
@@ -105,12 +142,12 @@ impl<'a> NewName<'a> {
             encoded,
             candidates,
             lossless,
-            case_bits: short_name::case_bits(text),
+            case_bits: short_name::case_bits(text).filter(|_| lossless),
         })
     }
 
     pub(crate) fn short_only(&self) -> bool {
-        self.lossless && self.case_bits.is_some()
+        self.case_bits.is_some()
     }
 
     /// Directory slots the name needs.
@@ -345,29 +382,70 @@ pub(crate) fn is_exact(
     short[..len] == *query.as_bytes()
 }
 
-/// Sets the entry's creation time and the modification and access times.
-pub(crate) fn stamp(
-    entry: &mut ShortEntry,
-    created: DateTime,
-    modified: DateTime,
-    accessed: DateTime,
+pub(crate) fn new_entry(
+    name: [u8; 11],
+    nt_case: u8,
+    is_dir: bool,
+    attrs: &SetAttr,
+    now: DateTime,
     zone: Option<i16>,
-) {
-    let (date, time, tenths) = date::encode(created, zone);
-    entry.set_created(date, time, tenths);
-    let (date, time, _) = date::encode(modified, zone);
-    entry.set_modified(date, time);
-    entry.set_accessed_date(date::encode(accessed, zone).0);
+) -> ShortEntry {
+    let attr = if is_dir {
+        raw::ATTR_DIRECTORY
+    } else {
+        raw::ATTR_ARCHIVE
+    };
+    let mut entry = ShortEntry::new(name, attr);
+    let read_only = attrs
+        .permissions()
+        .filter(|mode| mode.bits() & 0o222 == 0)
+        .map(|_| true);
+    entry.set_nt_case(nt_case);
+    update_entry(&mut entry, attrs, read_only, Some(now), zone);
+    entry
 }
 
-pub(crate) fn set_read_only(entry: &mut ShortEntry, read_only: bool) {
+pub(crate) fn update_entry(
+    entry: &mut ShortEntry,
+    attrs: &SetAttr,
+    read_only: Option<bool>,
+    default_time: Option<DateTime>,
+    zone: Option<i16>,
+) {
+    if let Some(attributes) = attrs.attributes() {
+        apply_attributes(entry, attributes);
+    }
+    if let Some(read_only) = read_only {
+        set_read_only(entry, read_only);
+    }
+    if let Some(time) = attrs.created().or(default_time) {
+        let (date, time, tenths) = date::encode(time, zone);
+        entry.set_created(date, time, tenths);
+    }
+    if let Some(time) = attrs.modified().or(default_time) {
+        let (date, time, _) = date::encode(time, zone);
+        entry.set_modified(date, time);
+    }
+    if let Some(time) = attrs.accessed().or(default_time) {
+        entry.set_accessed_date(date::encode(time, zone).0);
+    }
+}
+
+pub(crate) fn stamp_label(entry: &mut ShortEntry, now: DateTime, zone: Option<i16>) {
+    let (date, time, tenths) = date::encode(now, zone);
+    entry.set_created(date, time, tenths);
+    entry.set_modified(date, time);
+    entry.set_accessed_date(date);
+}
+
+fn set_read_only(entry: &mut ShortEntry, read_only: bool) {
     match read_only {
         true => entry.set_attributes(entry.attributes() | raw::ATTR_READ_ONLY),
         false => entry.set_attributes(entry.attributes() & !raw::ATTR_READ_ONLY),
     }
 }
 
-pub(crate) fn apply_attributes(entry: &mut ShortEntry, attributes: Attributes) {
+fn apply_attributes(entry: &mut ShortEntry, attributes: Attributes) {
     for (bit, flag) in ATTR_MAPPED {
         if attributes.contains(flag) {
             entry.set_attributes(entry.attributes() | bit);
@@ -435,6 +513,19 @@ pub(crate) fn metadata(entry: &ShortEntry, dir: bool, len: u64, zone: Option<i16
 mod query_tests {
     use super::*;
     use hadris_fs::{Ascii, Cp437};
+
+    #[test]
+    fn label_decoding_preserves_spaces_and_checks_utf8_capacity() {
+        let entry = ShortEntry::new(*b"A \x82        ", raw::ATTR_VOLUME_ID);
+        let mut short = [b'_'; 3];
+        assert_eq!(
+            decode_label(&entry, &Cp437, &mut short),
+            Err(ErrorKind::LimitExceeded)
+        );
+        assert_eq!(short, *b"___");
+        let mut exact = [0; 4];
+        assert_eq!(decode_label(&entry, &Cp437, &mut exact), Ok("A é"));
+    }
 
     #[test]
     fn prepared_queries_preserve_long_names_aliases_and_code_pages() {

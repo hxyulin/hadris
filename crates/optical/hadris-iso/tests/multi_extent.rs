@@ -168,7 +168,7 @@ fn listing_the_end_of_a_4_gib_directory_stops() {
     );
 }
 
-fn record_chain_image(mismatched: bool) -> (Vec<u8>, hadris_fs::NodeId) {
+fn record_chain_image(dir_size: u32, mismatched: bool) -> (Vec<u8>, hadris_fs::NodeId) {
     use hadris_iso_raw::{DirectoryRecord, FileFlags, U16Both, U32Both};
 
     fn record(name: &[u8], block: u32, len: u32, flags: FileFlags) -> DirectoryRecord {
@@ -182,8 +182,8 @@ fn record_chain_image(mismatched: bool) -> (Vec<u8>, hadris_fs::NodeId) {
     }
 
     let mut bytes = vec![0; 64 * 2048];
-    let dot = record(&[0], 20, 4096, FileFlags::DIRECTORY);
-    let dotdot = record(&[1], 20, 4096, FileFlags::DIRECTORY);
+    let dot = record(&[0], 20, dir_size, FileFlags::DIRECTORY);
+    let dotdot = record(&[1], 20, dir_size, FileFlags::DIRECTORY);
     let pvd = &mut bytes[16 * 2048..17 * 2048];
     pvd[..7].copy_from_slice(b"\x01CD001\x01");
     pvd[80..88].copy_from_slice(bytemuck::bytes_of(&U32Both::new(64)));
@@ -225,7 +225,7 @@ macro_rules! chain_use_cases {
                 use hadris_iso::$mode::IsoFs;
                 use hadris_storage::MemDevice;
 
-                let (bytes, node) = record_chain_image(false);
+                let (bytes, node) = record_chain_image(4096, false);
                 let mut iso =
                     IsoFs::mount(MemDevice::new(bytes, common::SECTOR), MountOptions::new())
                         .await
@@ -273,7 +273,7 @@ macro_rules! chain_use_cases {
                         .is_none()
                 );
 
-                let (bytes, node) = record_chain_image(true);
+                let (bytes, node) = record_chain_image(4096, true);
                 let mut iso =
                     IsoFs::mount(MemDevice::new(bytes, common::SECTOR), MountOptions::new())
                         .await
@@ -289,6 +289,17 @@ macro_rules! chain_use_cases {
                     assert_eq!(error.kind(), ErrorKind::Corrupt);
                     assert_eq!(Detail::of(&error), Some(Detail::MultiExtent));
                 }
+
+                let (bytes, node) = record_chain_image(2048, false);
+                let mut iso =
+                    IsoFs::mount(MemDevice::new(bytes, common::SECTOR), MountOptions::new())
+                        .await
+                        .unwrap();
+                let error = iso.readdir(iso.root(), DirCursor::START).await.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Corrupt);
+                assert_eq!(Detail::of(&error), Some(Detail::MultiExtent));
+                assert_eq!(iso.read(node, 3, &mut buf).await.unwrap(), 5);
+                assert_eq!(&buf[..5], b"defgh");
             });
         }
     };

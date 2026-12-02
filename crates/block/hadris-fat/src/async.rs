@@ -17,6 +17,8 @@ use hadris_storage::async_ as storage;
 
 #[path = "dirs.rs"]
 pub(crate) mod dirs;
+#[path = "mutation.rs"]
+pub(crate) mod mutation;
 
 #[cfg(any(feature = "alloc", feature = "write"))]
 #[path = "block_io.rs"]

@@ -45,6 +45,7 @@ struct Native {
     data: Vec<u8>,
     pos: usize,
     suspend: Option<&'static str>,
+    suspend_write_at: Option<usize>,
     error: Option<&'static str>,
     zero: bool,
     instant: bool,
@@ -56,6 +57,7 @@ impl Native {
             data: vec![0; 16],
             pos: 0,
             suspend: None,
+            suspend_write_at: None,
             error: None,
             zero: false,
             instant: false,
@@ -158,6 +160,9 @@ impl Stream for Native {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, Error<Self::Error>>> {
+        if self.suspend_write_at == Some(self.pos) {
+            return Poll::Pending;
+        }
         match self.advance(state, cx, "write") {
             Poll::Ready(Ok(())) => {
                 let n = if self.zero { 0 } else { buf.len().min(2) };
@@ -237,6 +242,28 @@ fn all_pending_stream_phases_cancel_and_allow_reuse() {
         assert_eq!(buf, [3; 4]);
     }
 }
+#[test]
+fn cancelled_growing_write_keeps_the_completed_blocks() {
+    let mut native = Native::new();
+    native.instant = true;
+    native.suspend_write_at = Some(20);
+    let cancels = native.cancels.clone();
+    let mut device = StreamDevice::with_block_count(native, BlockSize::new(4).unwrap(), 4);
+    {
+        let mut write = core::pin::pin!(device.write_blocks(BlockIndex::new(4), &[9; 8]));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(device.block_count(), 5);
+    assert_eq!(&device.get_ref().data[16..], &[9; 4]);
+    device.get_mut().suspend_write_at = None;
+    run(device.write_blocks(BlockIndex::new(5), &[8; 4]))
+        .0
+        .unwrap();
+    assert_eq!(device.block_count(), 6);
+}
+
 #[test]
 fn stream_errors_zero_progress_and_read_only_are_reported() {
     for phase in ["seek", "read", "write", "flush"] {

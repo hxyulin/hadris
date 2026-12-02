@@ -112,6 +112,13 @@ pub use time::{CivilDate, CivilTime, Clock, DateTime, DateTimeError, NoClock};
 pub use tree::{Content, Node, Tree, TreeEntry};
 pub use walk::{WalkEntry, WalkFrame};
 
+#[cfg(any(feature = "sync", feature = "async"))]
+trait FileSystemPointer: core::ops::DerefMut {}
+#[cfg(any(feature = "sync", feature = "async"))]
+impl<F: ?Sized> FileSystemPointer for &mut F {}
+#[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
+impl<F: ?Sized> FileSystemPointer for alloc::boxed::Box<F> {}
+
 /// The blocking API: the `FileSystem` trait, and with `std` the `Volume`
 /// with its `File` and `ReadDir` handles.
 #[cfg(feature = "sync")]

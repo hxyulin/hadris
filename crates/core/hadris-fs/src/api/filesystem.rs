@@ -15,6 +15,8 @@ io_transform! {
 /// and `fsync` to success, so a read-only format implements only the read
 /// half and gains writes later by overriding them.
 ///
+/// `&mut F` and, with `alloc`, `Box<F>` forward to the underlying filesystem.
+///
 /// The contract:
 ///
 /// - `lookup`, `parent`, `resolve`, `create` and `mkdir` pin the node they
@@ -329,100 +331,88 @@ pub trait FileSystem {
     }
 }
 
-/// Every [`FileSystem`] method, forwarded to `**self`.
-macro_rules! forward_fs_methods {
-    () => {
-        fn capabilities(&self) -> Capabilities {
-            (**self).capabilities()
-        }
-        fn root(&self) -> NodeId {
-            (**self).root()
-        }
-        async fn statfs(&mut self) -> FsResult<FsStats, Self::DeviceError> {
-            (**self).statfs().await
-        }
-        async fn label<'b>(&mut self, buf: &'b mut [u8]) -> FsResult<Option<&'b str>, Self::DeviceError> {
-            (**self).label(buf).await
-        }
-        async fn lookup(&mut self, dir: NodeId, name: &Name) -> FsResult<NodeId, Self::DeviceError> {
-            (**self).lookup(dir, name).await
-        }
-        fn forget(&mut self, node: NodeId, count: u64) {
-            (**self).forget(node, count)
-        }
-        async fn parent(&mut self, dir: NodeId) -> FsResult<NodeId, Self::DeviceError> {
-            (**self).parent(dir).await
-        }
-        async fn resolve(&mut self, path: &[u8], how: Resolve) -> FsResult<NodeId, Self::DeviceError> {
-            (**self).resolve(path, how).await
-        }
-        async fn stat(&mut self, node: NodeId) -> FsResult<Metadata, Self::DeviceError> {
-            (**self).stat(node).await
-        }
-        async fn readdir(&mut self, dir: NodeId, from: DirCursor) -> FsResult<Option<DirEntry>, Self::DeviceError> {
-            (**self).readdir(dir, from).await
-        }
-        async fn readlink<'b>(&mut self, node: NodeId, buf: &'b mut [u8]) -> FsResult<&'b [u8], Self::DeviceError> {
-            (**self).readlink(node, buf).await
-        }
-        async fn open(&mut self, node: NodeId, mode: OpenMode) -> FsResult<(), Self::DeviceError> {
-            (**self).open(node, mode).await
-        }
-        async fn close(&mut self, node: NodeId) -> FsResult<(), Self::DeviceError> {
-            (**self).close(node).await
-        }
-        async fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, Self::DeviceError> {
-            (**self).read(node, offset, buf).await
-        }
-        async fn setattr(&mut self, node: NodeId, changes: &SetAttr) -> FsResult<(), Self::DeviceError> {
-            (**self).setattr(node, changes).await
-        }
-        async fn write(&mut self, node: NodeId, offset: u64, buf: &[u8]) -> FsResult<usize, Self::DeviceError> {
-            (**self).write(node, offset, buf).await
-        }
-        async fn truncate(&mut self, node: NodeId, len: u64) -> FsResult<(), Self::DeviceError> {
-            (**self).truncate(node, len).await
-        }
-        async fn fsync(&mut self, node: NodeId) -> FsResult<(), Self::DeviceError> {
-            (**self).fsync(node).await
-        }
-        async fn create(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr) -> FsResult<NodeId, Self::DeviceError> {
-            (**self).create(dir, name, attrs).await
-        }
-        async fn mkdir(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr) -> FsResult<NodeId, Self::DeviceError> {
-            (**self).mkdir(dir, name, attrs).await
-        }
-        async fn unlink(&mut self, dir: NodeId, name: &Name) -> FsResult<(), Self::DeviceError> {
-            (**self).unlink(dir, name).await
-        }
-        async fn rmdir(&mut self, dir: NodeId, name: &Name) -> FsResult<(), Self::DeviceError> {
-            (**self).rmdir(dir, name).await
-        }
-        async fn rename(
-            &mut self,
-            from_dir: NodeId,
-            from: &Name,
-            to_dir: NodeId,
-            to: &Name,
-            mode: RenameMode,
-        ) -> FsResult<(), Self::DeviceError> {
-            (**self).rename(from_dir, from, to_dir, to, mode).await
-        }
-        async fn sync(&mut self) -> FsResult<(), Self::DeviceError> {
-            (**self).sync().await
-        }
-    };
-}
+impl<P: super::FileSystemPointer<Target: FileSystem>> FileSystem for P {
+    type DeviceError = <P::Target as FileSystem>::DeviceError;
 
-impl<F: FileSystem + ?Sized> FileSystem for &mut F {
-    type DeviceError = F::DeviceError;
-    forward_fs_methods!();
-}
-
-#[cfg(feature = "alloc")]
-impl<F: FileSystem + ?Sized> FileSystem for alloc::boxed::Box<F> {
-    type DeviceError = F::DeviceError;
-    forward_fs_methods!();
+    fn capabilities(&self) -> Capabilities {
+        (**self).capabilities()
+    }
+    fn root(&self) -> NodeId {
+        (**self).root()
+    }
+    async fn statfs(&mut self) -> FsResult<FsStats, Self::DeviceError> {
+        (**self).statfs().await
+    }
+    async fn label<'b>(&mut self, buf: &'b mut [u8]) -> FsResult<Option<&'b str>, Self::DeviceError> {
+        (**self).label(buf).await
+    }
+    async fn lookup(&mut self, dir: NodeId, name: &Name) -> FsResult<NodeId, Self::DeviceError> {
+        (**self).lookup(dir, name).await
+    }
+    fn forget(&mut self, node: NodeId, count: u64) {
+        (**self).forget(node, count)
+    }
+    async fn parent(&mut self, dir: NodeId) -> FsResult<NodeId, Self::DeviceError> {
+        (**self).parent(dir).await
+    }
+    async fn resolve(&mut self, path: &[u8], how: Resolve) -> FsResult<NodeId, Self::DeviceError> {
+        (**self).resolve(path, how).await
+    }
+    async fn stat(&mut self, node: NodeId) -> FsResult<Metadata, Self::DeviceError> {
+        (**self).stat(node).await
+    }
+    async fn readdir(&mut self, dir: NodeId, from: DirCursor) -> FsResult<Option<DirEntry>, Self::DeviceError> {
+        (**self).readdir(dir, from).await
+    }
+    async fn readlink<'b>(&mut self, node: NodeId, buf: &'b mut [u8]) -> FsResult<&'b [u8], Self::DeviceError> {
+        (**self).readlink(node, buf).await
+    }
+    async fn open(&mut self, node: NodeId, mode: OpenMode) -> FsResult<(), Self::DeviceError> {
+        (**self).open(node, mode).await
+    }
+    async fn close(&mut self, node: NodeId) -> FsResult<(), Self::DeviceError> {
+        (**self).close(node).await
+    }
+    async fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, Self::DeviceError> {
+        (**self).read(node, offset, buf).await
+    }
+    async fn setattr(&mut self, node: NodeId, changes: &SetAttr) -> FsResult<(), Self::DeviceError> {
+        (**self).setattr(node, changes).await
+    }
+    async fn write(&mut self, node: NodeId, offset: u64, buf: &[u8]) -> FsResult<usize, Self::DeviceError> {
+        (**self).write(node, offset, buf).await
+    }
+    async fn truncate(&mut self, node: NodeId, len: u64) -> FsResult<(), Self::DeviceError> {
+        (**self).truncate(node, len).await
+    }
+    async fn fsync(&mut self, node: NodeId) -> FsResult<(), Self::DeviceError> {
+        (**self).fsync(node).await
+    }
+    async fn create(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr) -> FsResult<NodeId, Self::DeviceError> {
+        (**self).create(dir, name, attrs).await
+    }
+    async fn mkdir(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr) -> FsResult<NodeId, Self::DeviceError> {
+        (**self).mkdir(dir, name, attrs).await
+    }
+    async fn unlink(&mut self, dir: NodeId, name: &Name) -> FsResult<(), Self::DeviceError> {
+        (**self).unlink(dir, name).await
+    }
+    async fn rmdir(&mut self, dir: NodeId, name: &Name) -> FsResult<(), Self::DeviceError> {
+        (**self).rmdir(dir, name).await
+    }
+    async fn rename(
+        &mut self,
+        from_dir: NodeId,
+        from: &Name,
+        to_dir: NodeId,
+        to: &Name,
+        mode: RenameMode,
+    ) -> FsResult<(), Self::DeviceError> {
+        (**self).rename(from_dir, from, to_dir, to, mode).await
+    }
+    async fn sync(&mut self) -> FsResult<(), Self::DeviceError> {
+        (**self).sync().await
+    }
 }
 
 }

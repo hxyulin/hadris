@@ -169,15 +169,6 @@ pub fn print_warnings(report: &Report, verbose: bool) {
     }
 }
 
-/// `/`-joined image path of `name` in the directory `dir`.
-pub fn join(dir: &str, name: &str) -> String {
-    if dir.ends_with('/') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
 /// The `ls -l` type character of `file_type`.
 pub fn type_char(file_type: FileType) -> char {
     match file_type {
@@ -194,22 +185,17 @@ pub fn type_char(file_type: FileType) -> char {
 
 /// Format a size in bytes to a human-readable string.
 pub fn format_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-    const TB: u64 = GB * 1024;
-
-    if bytes >= TB {
-        format!("{:.2} TB", bytes as f64 / TB as f64)
-    } else if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
+    for (unit, scale) in [
+        ("TB", 1 << 40),
+        ("GB", 1 << 30),
+        ("MB", 1 << 20),
+        ("KB", 1 << 10),
+    ] {
+        if bytes >= scale {
+            return format!("{:.2} {unit}", bytes as f64 / scale as f64);
+        }
     }
+    format!("{bytes} B")
 }
 
 /// A writable UDF revision: `1.02`, `1.50`, `2.00` or `2.01`.

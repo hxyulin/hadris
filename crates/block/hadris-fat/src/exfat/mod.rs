@@ -45,6 +45,8 @@
 
 #[cfg(any(feature = "sync", feature = "async"))]
 pub mod embedded;
+#[cfg(any(feature = "sync", feature = "async"))]
+mod entry;
 mod options;
 pub use hadris_fat_raw::exfat::{Detail, Geometry};
 pub use hadris_fs::Guid;
@@ -113,8 +115,10 @@ pub mod sync {
     use crate::sync::block_io;
     #[cfg(feature = "write")]
     use crate::sync::mkfs as fatmkfs;
+    #[cfg(feature = "alloc")]
+    use crate::sync::mutation;
     use hadris_fat_raw::exfat::io::sync as exio;
-    #[cfg(any(feature = "alloc", feature = "write"))]
+    use hadris_fat_raw::io::sync as rawio;
     use hadris_storage::sync as storage;
 
     #[cfg(feature = "alloc")]
@@ -123,6 +127,8 @@ pub mod sync {
     #[cfg(feature = "alloc")]
     #[path = "fs.rs"]
     mod fs;
+    #[path = "read.rs"]
+    pub(super) mod read;
     pub use exio::check;
     #[cfg(feature = "alloc")]
     pub use fs::ExFatFs;
@@ -157,8 +163,10 @@ pub mod async_ {
     use crate::async_::block_io;
     #[cfg(feature = "write")]
     use crate::async_::mkfs as fatmkfs;
+    #[cfg(feature = "alloc")]
+    use crate::async_::mutation;
     use hadris_fat_raw::exfat::io::async_ as exio;
-    #[cfg(any(feature = "alloc", feature = "write"))]
+    use hadris_fat_raw::io::async_ as rawio;
     use hadris_storage::async_ as storage;
 
     #[cfg(feature = "alloc")]
@@ -167,6 +175,8 @@ pub mod async_ {
     #[cfg(feature = "alloc")]
     #[path = "fs.rs"]
     mod fs;
+    #[path = "read.rs"]
+    pub(super) mod read;
     pub use exio::check;
     #[cfg(feature = "alloc")]
     pub use fs::ExFatFs;

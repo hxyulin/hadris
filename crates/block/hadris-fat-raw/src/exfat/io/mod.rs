@@ -355,6 +355,8 @@ pub mod sync {
     mod volume;
 
     pub use check::{check, check_allocations};
+    #[doc(hidden)]
+    pub use volume::locate;
 
     pub use volume::{
         allocate, allocate_run, begin_write, bit, bitmap_bytes, clear_dirty, clear_set, count_free,
@@ -381,6 +383,8 @@ pub mod async_ {
     mod volume;
 
     pub use check::{check, check_allocations};
+    #[doc(hidden)]
+    pub use volume::locate;
 
     pub use volume::{
         allocate, allocate_run, begin_write, bit, bitmap_bytes, clear_dirty, clear_set, count_free,

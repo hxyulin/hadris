@@ -38,6 +38,38 @@ fn image(temp: &Path) -> String {
 }
 
 #[test]
+fn tree_keeps_the_start_spelling_and_obeys_depth() {
+    let temp = tempfile::tempdir().unwrap();
+    let image = image(temp.path());
+
+    assert_eq!(
+        stdout_of(&["tree", &image, "/missing", "--depth", "0"]),
+        "/missing\n"
+    );
+    assert_eq!(
+        stdout_of(&["tree", &image, "/docs/", "--depth", "1"]),
+        "/docs/\n├── guide.txt\n└── deep/\n",
+    );
+    assert_eq!(
+        stdout_of(&["tree", &image, "/docs/"]),
+        "/docs/\n├── guide.txt\n└── deep/\n    └── data.bin\n",
+    );
+
+    let mut bytes = std::fs::read(&image).unwrap();
+    let name = b"\x08data.bin";
+    let fid = bytes
+        .windows(38 + name.len())
+        .position(|window| window.starts_with(&257u16.to_le_bytes()) && window.ends_with(name))
+        .unwrap();
+    bytes[fid + 4] ^= 1;
+    std::fs::write(&image, bytes).unwrap();
+    assert_eq!(
+        stdout_of(&["tree", &image, "/docs/"]),
+        "/docs/\n├── guide.txt\n└── deep/\n    └── <error: invalid file identifier descriptor>\n",
+    );
+}
+
+#[test]
 fn info_only_shows_unknown_recording_space_when_requested_for_an_image() {
     let temp = tempfile::tempdir().unwrap();
     let image = image(temp.path());
@@ -120,6 +152,9 @@ fn cat_list_alias_and_check() {
     let image = image(temp.path());
 
     assert_eq!(stdout_of(&["cat", &image, "/docs/guide.txt"]), "guide");
+    let data = run(&["cat", &image, "/docs/deep/data.bin"]);
+    assert!(data.status.success(), "{:?}", data.stderr);
+    assert_eq!(data.stdout, vec![3; 70_000]);
     let mut listed: Vec<String> = stdout_of(&["list", &image])
         .lines()
         .map(str::to_string)

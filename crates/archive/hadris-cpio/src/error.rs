@@ -130,41 +130,23 @@ pub enum Detail {
 }
 
 impl Detail {
-    const fn description(self) -> &'static str {
-        match self {
-            Self::Magic => "unknown cpio magic",
-            Self::Field => "invalid or oversized header field",
-            Self::Name => "invalid entry name",
-            Self::Padding => "alignment padding is not zero",
-            Self::Check => "070701 check field is not zero",
-            Self::Checksum => "070702 checksum mismatch",
-            Self::Trailer => "invalid or missing trailer",
-            Self::Truncated => "archive ends inside an entry",
-            Self::Entry => "entry cannot be written",
-            Self::Format => "format cannot be written",
-        }
-    }
-}
-
-impl fmt::Display for Detail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.description())
-    }
-}
-
-impl Detail {
-    const ALL: [Self; 10] = [
-        Self::Magic,
-        Self::Field,
-        Self::Name,
-        Self::Padding,
-        Self::Check,
-        Self::Checksum,
-        Self::Trailer,
-        Self::Truncated,
-        Self::Entry,
-        Self::Format,
+    const DETAILS: [Option<(Self, &'static str)>; 11] = [
+        Some((Self::Magic, "unknown cpio magic")),
+        Some((Self::Field, "invalid or oversized header field")),
+        Some((Self::Name, "invalid entry name")),
+        Some((Self::Padding, "alignment padding is not zero")),
+        Some((Self::Check, "070701 check field is not zero")),
+        Some((Self::Checksum, "070702 checksum mismatch")),
+        Some((Self::Trailer, "invalid or missing trailer")),
+        Some((Self::Truncated, "archive ends inside an entry")),
+        None, // Code 9 is reserved.
+        Some((Self::Entry, "entry cannot be written")),
+        Some((Self::Format, "format cannot be written")),
     ];
+
+    const fn description(self) -> &'static str {
+        Self::DETAILS[self as usize - 1].unwrap().1
+    }
 
     /// The detail a cpio operation recorded on `err`, if any.
     pub fn of<E>(err: &Error<E>) -> Option<Self> {
@@ -173,8 +155,12 @@ impl Detail {
 
     /// The detail `code` stands for, when it is one of this crate's codes.
     pub fn from_code(code: DetailCode) -> Option<Self> {
-        let code = code.code_in(DOMAIN)?;
-        Self::ALL.into_iter().find(|detail| *detail as u16 == code)
+        let index = usize::from(code.code_in(DOMAIN)?.checked_sub(1)?);
+        Self::DETAILS
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|(detail, _)| detail)
     }
 
     /// The code this detail is recorded with, in the `hadris-cpio` domain.
@@ -193,6 +179,12 @@ impl Detail {
 
     pub(crate) fn invalid<E>(self) -> Error<E> {
         self.error(ErrorKind::InvalidInput)
+    }
+}
+
+impl fmt::Display for Detail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.description())
     }
 }
 
@@ -224,11 +216,11 @@ mod tests {
 
     #[test]
     fn details_round_trip_through_their_codes() {
-        for detail in Detail::ALL {
+        for &(detail, _) in Detail::DETAILS.iter().flatten() {
             let err: Error<()> = Error::new(ErrorKind::Corrupt, "").with_detail(detail.code());
             assert_eq!(Detail::of(&err), Some(detail));
         }
-        let foreign = DetailCode::new("another-crate", Detail::ALL[0] as u16);
+        let foreign = DetailCode::new("another-crate", Detail::Magic as u16);
         assert_eq!(Detail::from_code(foreign), None);
     }
 
@@ -246,11 +238,14 @@ mod tests {
             (Detail::Entry, 10),
             (Detail::Format, 11),
         ];
-        assert_eq!(pinned.len(), Detail::ALL.len());
+        assert_eq!(pinned.len(), Detail::DETAILS.iter().flatten().count());
         for (detail, number) in pinned {
             let code = DetailCode::new("hadris-cpio", number);
             assert_eq!(detail.code(), code);
             assert_eq!(Detail::from_code(code), Some(detail));
+        }
+        for number in [0, 9, u16::MAX] {
+            assert_eq!(Detail::from_code(DetailCode::new(DOMAIN, number)), None);
         }
     }
 }

@@ -3,6 +3,7 @@ use hadris_iso::{IsoLevel, NameCase};
 use std::{path::PathBuf, str::FromStr};
 
 use crate::common::{Locate, Target};
+use crate::optical::{self, CatArgs, ExtractArgs, LsArgs, TreeArgs};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
@@ -11,6 +12,7 @@ pub struct Args {
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
+#[command(mut_subcommands(read_help))]
 pub enum Command {
     /// Display information about an ISO image
     Info(InfoArgs),
@@ -33,6 +35,19 @@ pub enum Command {
     Cat(CatArgs),
 }
 
+fn read_help(command: clap::Command) -> clap::Command {
+    let path = match command.get_name() {
+        "ls" => Some("Directory path within ISO (default: root)"),
+        "tree" => Some("Starting directory path within ISO"),
+        "cat" => Some("File path within ISO (e.g., /SUBDIR/FILE.TXT)"),
+        "extract" => Some(
+            "Path within ISO to extract (default: extract all); a path other than the root is written to `<output>/<name>`",
+        ),
+        _ => None,
+    };
+    optical::read_help(command, "Path to ISO image", path)
+}
+
 /// Display information about an ISO image
 #[derive(Debug, Clone, Parser)]
 pub struct InfoArgs {
@@ -41,58 +56,6 @@ pub struct InfoArgs {
     #[command(flatten)]
     pub locate: Locate,
     /// Show detailed volume descriptor information
-    #[arg(short, long)]
-    pub verbose: bool,
-}
-
-/// List directory contents
-#[derive(Debug, Clone, Parser)]
-pub struct LsArgs {
-    /// Path to ISO image
-    pub input: PathBuf,
-    #[command(flatten)]
-    pub locate: Locate,
-    /// Directory path within ISO (default: root)
-    #[arg(default_value = "/")]
-    pub path: String,
-    /// Use long listing format
-    #[arg(short, long)]
-    pub long: bool,
-    /// Show all entries including . and ..
-    #[arg(short, long)]
-    pub all: bool,
-}
-
-/// Display directory tree
-#[derive(Debug, Clone, Parser)]
-pub struct TreeArgs {
-    /// Path to ISO image
-    pub input: PathBuf,
-    #[command(flatten)]
-    pub locate: Locate,
-    /// Starting directory path within ISO
-    #[arg(default_value = "/")]
-    pub path: String,
-    /// Maximum depth to display
-    #[arg(short, long)]
-    pub depth: Option<usize>,
-}
-
-/// Extract files from an ISO image
-#[derive(Debug, Clone, Parser)]
-pub struct ExtractArgs {
-    /// Path to ISO image
-    pub input: PathBuf,
-    #[command(flatten)]
-    pub locate: Locate,
-    /// Output directory for extracted files
-    #[arg(short, long, default_value = ".")]
-    pub output: PathBuf,
-    /// Path within ISO to extract (default: extract all); a path other than
-    /// the root is written to `<output>/<name>`
-    #[arg(short, long)]
-    pub path: Option<String>,
-    /// Verbose output
     #[arg(short, long)]
     pub verbose: bool,
 }
@@ -220,17 +183,6 @@ pub struct MkisofsArgs {
     /// Replace an existing output file, or write over an existing device
     #[arg(long)]
     pub force: bool,
-}
-
-/// Print file contents to stdout
-#[derive(Debug, Clone, Parser)]
-pub struct CatArgs {
-    /// Path to ISO image
-    pub input: PathBuf,
-    #[command(flatten)]
-    pub locate: Locate,
-    /// File path within ISO (e.g., /SUBDIR/FILE.TXT)
-    pub path: String,
 }
 
 /// An ISO level, and whether names keep their case.

@@ -1,42 +1,31 @@
 use core::ops::ControlFlow;
 
-use hadris_fat_raw::io::{BlockBuf, ChainPos, DirStart, DirWalk, Fat as Volume};
+use hadris_fat_raw::io::{BlockBuf, ChainPos, DirStart, DirWalk, Fat as Volume, Held};
 use hadris_fat_raw::lfn::Assembler;
-use hadris_fat_raw::{self as raw, LongEntry, RootLocation, ShortEntry, Slot, date, short_name};
+use hadris_fat_raw::{self as raw, RootLocation, ShortEntry, Slot, date};
 use hadris_fs::{
     DateTime, DirCursor, ErrorKind, Extent, FsResult, FsStats, Metadata, MountError, OpenOptions,
     SeekFrom, SetAttr,
 };
 
-use super::dirs;
+use super::dirs::{Plan, Run, SlotUse};
 use super::rawio;
 use super::storage::BlockDevice;
+use super::{dirs, mutation};
 use crate::embedded::{
     BLOCK, Dir, Entry, FLAG_APPEND, FLAG_CLOSED, FLAG_DIRTY, FLAG_READ, FLAG_WRITE, File, FileSlot,
-    MAX_DEPTH, MAX_FILE_SIZE, MountToken, Node, Options, Owner, Pending, Run, short_units,
+    MAX_DEPTH, MAX_FILE_SIZE, MountToken, Node, Options, Owner, Pending, short_units,
 };
 use crate::names::{
-    CANDIDATES, NewName, apply_attributes, is_exact, matches, read_only_bit, set_read_only, stamp,
+    NewName, is_exact, matches, new_entry, read_only_bit, stamp_label, update_entry,
 };
 use crate::{FatKind, Geometry, RenamePhase, VolumeLabel};
-
-const ENTRY_SIZE: u64 = raw::ENTRY_SIZE as u64;
 
 /// An empty block buffer of the embedded block size.
 const EMPTY_BLOCK: BlockBuf<[u8; BLOCK]> = match BlockBuf::new(BLOCK) {
     Some(block) => block,
     None => panic!("BLOCK fits"),
 };
-
-/// A visible short entry found by a directory scan.
-struct Found {
-    slot: u32,
-    offset: u64,
-    entry: ShortEntry,
-    /// The slot of the last long-name fragment that started a name before
-    /// this entry, meaningful only when the name assembled.
-    long_start: u32,
-}
 
 /// An entry and the slots its name occupies.
 struct Located {
@@ -101,18 +90,6 @@ enum Query<'q> {
     Any,
     /// The subdirectory starting at this cluster.
     Dir(u32),
-}
-
-/// Where a new entry goes.
-struct Plan {
-    /// The first slot of the run.
-    start: u32,
-    slots: u32,
-    /// Clusters to append to the directory first, after `tail`.
-    grow: u32,
-    tail: u32,
-    short: [u8; 11],
-    nt_case: u8,
 }
 
 /// A name of one path component: not empty, and without `/` or NUL.
@@ -347,7 +324,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let mut walk = DirWalk::new(start);
         let mut long = Assembler::new();
         let mut short = [0u16; 24];
-        while let Some(found) = self.next_visible(&mut walk, &mut slot, &mut long).await? {
+        while let Some(found) = dirs::next_visible(&mut self.dev, &mut self.block, &self.fat, &mut walk, &mut slot, &mut long).await? {
             let name = match long.finish(found.entry.lfn_checksum()) {
                 Some(units) if !units.is_empty() => units,
                 _ => {
@@ -457,21 +434,11 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             return Ok(0);
         }
         let count = ((size - pos) as u64).min(buf.len() as u64) as usize;
-        let cluster_size = self.fat.geometry().cluster_size();
-        let shift = self.fat.geometry().cluster_shift();
         let mut hint = state.at;
         let mut done = 0;
         while done < count {
             let at = pos + done as u32;
-            let want = at >> shift;
-            hint = rawio::walk(&mut self.dev, &mut self.block, &self.fat, state.first, hint, want).await?;
-            if hint.index() < want {
-                return Err(ErrorKind::Corrupt.into());
-            }
-            let within = at & (cluster_size - 1);
-            let offset = self.fat.cluster_at(hint.cluster())? + within as u64;
-            let n = ((cluster_size - within) as usize).min(count - done);
-            let n = rawio::run(&mut self.dev, &mut self.block, &self.fat, &mut hint, n, count - done).await?;
+            let (offset, n) = mutation::fat_span(&mut self.dev, &mut self.block, &self.fat, state.first, &mut hint, at, count - done).await?;
             rawio::read_bytes(&mut self.dev, &mut self.block, offset, &mut buf[done..done + n]).await?;
             done += n;
         }
@@ -571,7 +538,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     pub async fn flush(&mut self, file: &File<'_>) -> FsResult<(), D::Error> {
         let index = self.slot(file)?;
         self.publish(index).await?;
-        self.flush_device().await
+        mutation::flush_device(&mut self.dev, &mut self.read_only).await
     }
 
     /// Closes the file: writes its size and modification time to its
@@ -679,25 +646,8 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             None => None,
         };
         self.publish_entry(found.offset).await?;
-        let mut entry = self.read_short(found.offset).await?;
-        let zone = self.options.utc_offset();
-        if let Some(attributes) = changes.attributes() {
-            apply_attributes(&mut entry, attributes);
-        }
-        if let Some(read_only) = read_only {
-            set_read_only(&mut entry, read_only);
-        }
-        if let Some(time) = changes.created() {
-            let (date, time, tenths) = date::encode(time, zone);
-            entry.set_created(date, time, tenths);
-        }
-        if let Some(time) = changes.modified() {
-            let (date, time, _) = date::encode(time, zone);
-            entry.set_modified(date, time);
-        }
-        if let Some(time) = changes.accessed() {
-            entry.set_accessed_date(date::encode(time, zone).0);
-        }
+        let mut entry = dirs::read_short(&mut self.dev, &mut self.block, found.offset).await?;
+        update_entry(&mut entry, changes, read_only, None, self.options.utc_offset());
         self.put(found.offset, &entry.encode()).await
     }
 
@@ -822,7 +772,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let new = NewName::new(to, self.options.code_page(), self.options.fold())?;
         let src = self.find(from_start, Query::Name(from)).await?.ok_or(ErrorKind::NotFound)?;
         self.publish_entry(src.offset).await?;
-        let mut moved = self.read_short(src.offset).await?;
+        let mut moved = dirs::read_short(&mut self.dev, &mut self.block, src.offset).await?;
         let kind = self.kind();
         let is_dir = moved.is_dir();
         if is_dir {
@@ -881,7 +831,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let new_end = if old_end != 0 {
             rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, plan.start + plan.slots).await?.unwrap_or(0)
         } else { 0 };
-        let (old_parent, new_parent) = (self.parent_cluster(from_start), self.parent_cluster(to_start));
+        let (old_parent, new_parent) = (dirs::parent_cluster(&self.fat, from_start), dirs::parent_cluster(&self.fat, to_start));
         self.invalidate_listings();
         self.run = Some(Run { dir: to_start, first: plan.start, short: plan.start + plan.slots - 1 });
         self.rename = Some(Rename {
@@ -913,16 +863,10 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// Returns [`ErrorKind::LimitExceeded`] when `buf` cannot hold the decoded label, or
     /// corrupt-directory/device read errors.
     pub async fn label<'b>(&mut self, buf: &'b mut [u8]) -> FsResult<Option<&'b str>, D::Error> {
-        let Some((_, entry)) = self.find_label().await? else {
+        let Some((_, entry)) = dirs::find_label(&mut self.dev, &mut self.block, &self.fat).await? else {
             return Ok(None);
         };
-        let label = entry.name();
-        let code_page = self.options.code_page();
-        let mut text = [0u8; short_name::DISPLAY_MAX];
-        let len = short_name::display_label(&label, |byte| code_page.decode(byte), &mut text);
-        let out = buf.get_mut(..len).ok_or(ErrorKind::LimitExceeded)?;
-        out.copy_from_slice(&text[..len]);
-        Ok(Some(core::str::from_utf8(out).map_err(|_| ErrorKind::Corrupt)?))
+        Ok(Some(crate::names::decode_label(&entry, self.options.code_page(), buf)?))
     }
 
     /// Sets the volume label, or removes it with `None`, as the hosted
@@ -938,16 +882,16 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// the root entry or boot copies. A failure can leave the label copies inconsistent.
     pub async fn set_label(&mut self, label: Option<VolumeLabel>) -> FsResult<(), D::Error> {
         self.prepare().await?;
-        match (self.find_label().await?, label) {
+        match (dirs::find_label(&mut self.dev, &mut self.block, &self.fat).await?, label) {
             (Some((offset, _)), None) => self.put(offset, &[raw::ENTRY_FREE]).await?,
             (Some((offset, mut entry)), Some(label)) => {
                 entry.set_name(*label.as_bytes());
-                self.stamp_label(&mut entry);
+                stamp_label(&mut entry, self.now(), self.options.utc_offset());
                 self.put(offset, &entry.encode()).await?;
             }
             (None, Some(label)) => {
                 let mut entry = ShortEntry::new(*label.as_bytes(), raw::ATTR_VOLUME_ID);
-                self.stamp_label(&mut entry);
+                stamp_label(&mut entry, self.now(), self.options.utc_offset());
                 let root = self.fat.root();
                 let new = NewName::new("LABEL", self.options.code_page(), self.options.fold())?;
                 let plan = self.plan(root, "LABEL", false, &new, Skip { label: true, ..Skip::default() }).await?;
@@ -992,7 +936,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// reading its directory entry.
     pub async fn stat(&mut self, file: &File<'_>) -> FsResult<Metadata, D::Error> {
         let state = self.files[self.slot(file)?];
-        let entry = self.read_short(state.entry).await?;
+        let entry = dirs::read_short(&mut self.dev, &mut self.block, state.entry).await?;
         Ok(crate::names::metadata(&entry, false, state.size as u64, self.options.utc_offset()))
     }
 
@@ -1011,40 +955,21 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// entries in `out` may already be filled.
     pub async fn extents(&mut self, file: &File<'_>, from: u64, out: &mut [Extent]) -> FsResult<usize, D::Error> {
         let state = self.files[self.slot(file)?];
-        let len = state.size as u64;
         if state.first == 0 || out.is_empty() {
             return Ok(0);
         }
-        let cluster_size = self.fat.geometry().cluster_size() as u64;
+        let len = u64::from(state.size);
+        let size = u64::from(self.fat.geometry().cluster_size());
         let mut cluster = self.fat.check_cluster(state.first)?;
-        let mut count = 0;
-        let mut run: Option<(u64, u64, u64)> = None;
-        let mut index = 0u64;
-        while index * cluster_size < len {
-            let at = self.fat.cluster_at(cluster)?;
-            run = match run {
-                Some((file, disk, bytes)) if disk + bytes == at => Some((file, disk, bytes + cluster_size)),
-                Some(done) => {
-                    if crate::push_run(out, &mut count, done, from, len, len) {
-                        return Ok(count);
-                    }
-                    Some((index * cluster_size, at, cluster_size))
-                }
-                None => Some((index * cluster_size, at, cluster_size)),
-            };
-            index += 1;
-            if index >= self.fat.geometry().max_cluster() as u64 {
-                return Err(ErrorKind::Corrupt.into());
+        let mut runs = crate::ExtentRuns::new(out, from, len, len);
+        for index in 0..len.div_ceil(size) {
+            if runs.add_cluster(index, self.fat.cluster_at(cluster)?, size, self.fat.geometry().max_cluster())? {
+                break;
             }
-            match rawio::next(&mut self.dev, &mut self.block, &self.fat, cluster).await? {
-                Some(next) => cluster = self.fat.check_cluster(next)?,
-                None => break,
-            }
+            let Some(next) = rawio::next(&mut self.dev, &mut self.block, &self.fat, cluster).await? else { break };
+            cluster = next;
         }
-        if let Some(done) = run {
-            crate::push_run(out, &mut count, done, from, len, len);
-        }
-        Ok(count)
+        Ok(runs.finish())
     }
 
     /// Total and free clusters. The free count comes from FSInfo or one
@@ -1094,43 +1019,14 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
                 self.files[index] = FileSlot::FREE;
             }
         }
-        let written = rawio::write_fs_info(&mut self.dev, &mut self.block, &mut self.fat).await;
-        self.note(written)?;
-        let cleared = rawio::clear_dirty(&mut self.dev, &mut self.block, &mut self.fat).await;
-        self.note(cleared)
-    }
-
-    /// The root directory's label entry and its offset.
-    async fn find_label(&mut self) -> FsResult<Option<(u64, ShortEntry)>, D::Error> {
-        let mut walk = DirWalk::new(self.fat.root());
-        let mut slot = 0;
-        while let Some(offset) = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, slot).await? {
-            match rawio::read_slot(&mut self.dev, &mut self.block, offset).await? {
-                Slot::End => break,
-                Slot::Short(entry) if entry.is_label() => return Ok(Some((offset, entry))),
-                _ => {}
-            }
-            slot += 1;
-        }
-        Ok(None)
-    }
-
-    fn stamp_label(&self, entry: &mut ShortEntry) {
-        let (date, time, tenths) = date::encode(self.now(), self.options.utc_offset());
-        entry.set_created(date, time, tenths);
-        entry.set_modified(date, time);
-        entry.set_accessed_date(date);
+        mutation::sync_fat(&mut self.dev, &mut self.block, &mut self.fat, &mut self.read_only, false).await
     }
 
     /// Writes `bytes` at `offset` in the boot sector, and first in the
     /// FAT32 backup boot sector when that is valid and within the reserved
     /// sectors.
     async fn put_boot(&mut self, offset: u64, bytes: &[u8]) -> FsResult<(), D::Error> {
-        if self.kind() == FatKind::Fat32
-            && self.fat.geometry().reserved_sectors() > raw::layout::BACKUP_BOOT_SECTOR
-            && rawio::read_backup_geometry(&mut self.dev, &mut self.block).await.is_ok()
-        {
-            let backup = raw::layout::BACKUP_BOOT_SECTOR as u64 * self.fat.geometry().sector_size() as u64;
+        if let Some(backup) = mutation::backup_boot(&mut self.dev, &mut self.block, self.fat.geometry()).await {
             self.put(backup + offset, bytes).await?;
         }
         self.put(offset, bytes).await
@@ -1221,14 +1117,6 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         Ok(Dir::new(first))
     }
 
-    /// The parent cluster a `..` entry records for a child of `dir`.
-    fn parent_cluster(&self, dir: DirStart) -> u32 {
-        match dir {
-            DirStart::Chain(cluster) if self.fat.geometry().root() != RootLocation::Cluster(cluster) => cluster,
-            _ => 0,
-        }
-    }
-
     async fn lookup(&mut self, start: DirStart, name: &str) -> FsResult<Located, D::Error> {
         check_entry_name(name)?;
         Ok(self.find(start, Query::Name(name)).await?.ok_or(ErrorKind::NotFound)?)
@@ -1298,7 +1186,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         if state.is_free() || !state.has(FLAG_DIRTY) || self.read_only {
             return Ok(());
         }
-        let mut entry = self.read_short(state.entry).await?;
+        let mut entry = dirs::read_short(&mut self.dev, &mut self.block, state.entry).await?;
         entry.set_size(state.size);
         entry.set_first_cluster(self.kind(), state.first);
         let (date, time, _) = date::encode(self.now(), self.options.utc_offset());
@@ -1328,24 +1216,17 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     async fn write_at(&mut self, index: usize, pos: u64, data: Option<&[u8]>, count: usize) -> FsResult<(), D::Error> {
         let state = self.files[index];
         let end = pos + count as u64;
-        let (first, hint) = self.cover(&state, end).await?;
+        let (first, mut hint) = self.cover(&state, end).await?;
         let old = state.size as u64;
-        let filled = if pos > old {
-            self.fill(first, hint, old, None, (pos - old) as usize).await
-        } else {
-            Ok(hint)
-        };
-        let written = match filled {
-            Ok(hint) => self.fill(first, hint, pos, data, count).await,
-            Err(err) => Err(err),
-        };
-        let hint = match written {
-            Ok(hint) => hint,
-            Err(err) => {
-                let _ = self.recover().await;
-                return Err(err);
+        for (at, len, data) in mutation::write_regions(old, pos, count as u64, data) {
+            match self.fill(first, hint, at, data, len as usize).await {
+                Ok(last) => hint = last,
+                Err(err) => {
+                    let _ = self.recover().await;
+                    return Err(err);
+                }
             }
-        };
+        }
         self.record(index, first, old.max(end) as u32, hint);
         self.pending = Pending::NONE;
         Ok(())
@@ -1369,17 +1250,8 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         if keep == 0 && state.first != 0 {
             self.pending = Pending::chain(state.first, Owner::Entry(state.entry));
         }
-        let mut cut = None;
-        if keep != 0 && state.first != 0 {
-            let reached = rawio::walk(&mut self.dev, &mut self.block, &self.fat, state.first, ChainPos::NONE, keep - 1).await?;
-            let last = reached.cluster();
-            if reached.index() == keep - 1
-                && let Some(next) = rawio::next(&mut self.dev, &mut self.block, &self.fat, last).await?
-            {
-                cut = Some((last, next));
-            }
-        }
-        let mut entry = self.read_short(state.entry).await?;
+        let cut = mutation::fat_chain_cut(&mut self.dev, &mut self.block, &self.fat, state.first, keep).await?;
+        let mut entry = dirs::read_short(&mut self.dev, &mut self.block, state.entry).await?;
         entry.set_size(len as u32);
         entry.set_first_cluster(self.kind(), first);
         let (date, time, _) = date::encode(self.now(), self.options.utc_offset());
@@ -1430,7 +1302,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         if state.first == 0 {
             self.pending = Pending::chain(0, Owner::First(state.entry));
             let head = self.allocate(need).await?;
-            let linked = match self.read_short(state.entry).await {
+            let linked = match dirs::read_short(&mut self.dev, &mut self.block, state.entry).await {
                 Ok(mut entry) => {
                     entry.set_first_cluster(self.kind(), head);
                     self.put(state.entry, &entry.encode()).await
@@ -1485,7 +1357,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::fat::embedded", level = "trace", skip_all, fields(count = count)))]
     async fn allocate_zeroed(&mut self, count: u32) -> FsResult<u32, D::Error> {
         let cluster_size = self.fat.geometry().cluster_size() as usize;
-        let (mut first, mut last) = (0, 0);
+        let mut last = 0;
         for _ in 0..count {
             let result = rawio::allocate(&mut self.dev, &mut self.block, &mut self.fat, Some(&mut self.pending.held)).await;
             let cluster = self.note(result)?;
@@ -1496,12 +1368,9 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
                 self.set_fat(last, cluster).await?;
                 self.pending.held.set_extra(0);
             }
-            if first == 0 {
-                first = cluster;
-            }
             last = cluster;
         }
-        Ok(first)
+        Ok(self.pending.held.head())
     }
 
     /// Frees the chain at `first`, which nothing links any more, and
@@ -1522,21 +1391,11 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             return Ok(hint);
         }
         self.begin_write().await?;
-        let cluster_size = self.fat.geometry().cluster_size();
-        let shift = self.fat.geometry().cluster_shift();
         let mut hint = hint;
         let mut done = 0;
         while done < len {
             let at = (pos + done as u64) as u32;
-            let want = at >> shift;
-            hint = rawio::walk(&mut self.dev, &mut self.block, &self.fat, first, hint, want).await?;
-            if hint.index() < want {
-                return Err(ErrorKind::Corrupt.into());
-            }
-            let within = at & (cluster_size - 1);
-            let offset = self.fat.cluster_at(hint.cluster())? + within as u64;
-            let n = ((cluster_size - within) as usize).min(len - done);
-            let n = rawio::run(&mut self.dev, &mut self.block, &self.fat, &mut hint, n, len - done).await?;
+            let (offset, n) = mutation::fat_span(&mut self.dev, &mut self.block, &self.fat, first, &mut hint, at, len - done).await?;
             let result = match data {
                 Some(data) => rawio::write_bytes(&mut self.dev, &mut self.block, offset, &data[done..done + n]).await,
                 None => rawio::write_zeros(&mut self.dev, &mut self.block, offset, n).await,
@@ -1561,22 +1420,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let plan = self.plan(dir, text, true, &new, Skip::default()).await?;
         let now = self.now();
         let kind = self.kind();
-        let attr = if is_dir { raw::ATTR_DIRECTORY } else { raw::ATTR_ARCHIVE };
-        let mut entry = ShortEntry::new(plan.short, attr);
-        entry.set_nt_case(plan.nt_case);
-        if let Some(attributes) = attrs.attributes() {
-            apply_attributes(&mut entry, attributes);
-        }
-        if attrs.permissions().is_some_and(|mode| mode.bits() & 0o222 == 0) {
-            set_read_only(&mut entry, true);
-        }
-        stamp(
-            &mut entry,
-            attrs.created().unwrap_or(now),
-            attrs.modified().unwrap_or(now),
-            attrs.accessed().unwrap_or(now),
-            self.options.utc_offset(),
-        );
+        let mut entry = new_entry(plan.short, plan.nt_case, is_dir, attrs, now, self.options.utc_offset());
         self.grow(&plan).await?;
         let last = plan.start + plan.slots - 1;
         let mut walk = DirWalk::new(dir);
@@ -1588,15 +1432,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             let made = match self.allocate_zeroed(1).await {
                 Ok(first) => {
                     entry.set_first_cluster(kind, first);
-                    let mut dot = entry;
-                    dot.set_name(*b".          ");
-                    dot.set_nt_case(0);
-                    let mut dot_dot = dot;
-                    dot_dot.set_name(*b"..         ");
-                    dot_dot.set_first_cluster(kind, self.parent_cluster(dir));
-                    let mut raw = [0u8; 2 * ENTRY_SIZE as usize];
-                    raw[..32].copy_from_slice(&dot.encode());
-                    raw[32..].copy_from_slice(&dot_dot.encode());
+                    let raw = dirs::dot_entries(entry, kind, dirs::parent_cluster(&self.fat, dir));
                     match self.fat.cluster_at(first) {
                         Ok(at) => self.put(at, &raw).await,
                         Err(kind) => Err(kind.into()),
@@ -1624,97 +1460,19 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         /// not count as taken.
         async fn plan(&mut self, dir: DirStart, text: &str, check_exists: bool, new: &NewName<'_>, skip: Skip) -> FsResult<Plan, D::Error> {
             let (code_page, fold) = (self.options.code_page(), self.options.fold());
-            let needed = new.slots();
-            let mut walk = DirWalk::new(dir);
-            let mut long = Assembler::new();
-            let mut slot = 0;
-            let mut end = false;
-            let mut taken = 0u8;
-            if new.candidates[CANDIDATES - 1][0] == 0 {
-                taken |= 1 << (CANDIDATES - 1);
-            }
-            let (mut run_start, mut run_len) = (0, 0);
-            let mut found = None;
-            while let Some(offset) = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, slot).await? {
-                let free = end
-                    || match rawio::read_slot(&mut self.dev, &mut self.block, offset).await? {
-                        Slot::End => {
-                            end = true;
-                            true
-                        }
-                        Slot::Free => {
-                            long.reset();
-                            true
-                        }
-                        Slot::Long(part) => {
-                            long.push(&part);
-                            false
-                        }
-                        Slot::Short(entry) => {
-                            let units = long.finish(entry.lfn_checksum()).filter(|units| !units.is_empty());
-                            if !skip.covers(offset) && !entry.is_label() {
-                                if check_exists && entry.is_visible() && matches(text, units, &entry, code_page, fold) {
-                                    return Err(ErrorKind::AlreadyExists.into());
-                                }
-                                for (bit, candidate) in new.candidates.iter().enumerate() {
-                                    if entry.name() == *candidate {
-                                        taken |= 1 << bit;
-                                    }
-                                }
-                            }
-                            false
-                        }
-                    };
-                if free {
-                    if run_len == 0 {
-                        run_start = slot;
+            let (plan, _, _) = dirs::plan(
+                &mut self.dev, &mut self.block, &self.fat, dir, text, new, code_page, fold,
+                |_, offset| if skip.covers(offset) { SlotUse::IgnoreName } else { SlotUse::CheckName },
+                &mut (),
+                |(), _, entry, units| {
+                    if check_exists && entry.is_visible() && matches(text, units, entry, code_page, fold) {
+                        return Err(ErrorKind::AlreadyExists);
                     }
-                    run_len += 1;
-                    if run_len == needed && found.is_none() {
-                        found = Some(run_start);
-                    }
-                } else {
-                    run_len = 0;
-                }
-                slot += 1;
-                if end && found.is_some() {
-                    break;
-                }
-            }
-            let (start, grow, tail) = match found {
-                Some(start) => (start, 0, 0),
-                None => {
-                    let start = if run_len == 0 { slot } else { run_start };
-                    if matches!(dir, DirStart::Fixed { .. })
-                        || start as u64 + needed as u64 > raw::MAX_DIR_ENTRIES as u64
-                    {
-                        return Err(ErrorKind::NoSpace.into());
-                    }
-                    let per_cluster = self.fat.geometry().cluster_size() / ENTRY_SIZE as u32;
-                    let slots_per_cluster_shift = self.fat.geometry().cluster_shift() - ENTRY_SIZE.trailing_zeros();
-                    let grow = (needed - run_len + per_cluster - 1) >> slots_per_cluster_shift;
-                    (start, grow, walk.pos().cluster())
-                }
-            };
-            let short = if new.lossless && taken & 1 == 0 {
-                new.candidates[0]
-            } else if new.short_only() {
-                return Err(ErrorKind::AlreadyExists.into());
-            } else if let Some(bit) = (1..new.candidates.len()).find(|bit| taken & (1 << bit) == 0) {
-                new.candidates[bit]
-            } else {
-                let (code_page, fold) = (self.options.code_page(), self.options.fold());
-                let skip = |_, offset| skip.covers(offset);
-                dirs::hashed_short(&mut self.dev, &mut self.block, &self.fat, dir, text, code_page, fold, &skip).await?
-            };
-            Ok(Plan {
-                start,
-                slots: needed,
-                grow,
-                tail,
-                short,
-                nt_case: if new.short_only() { new.case_bits.unwrap_or(0) } else { 0 },
-            })
+                    Ok(())
+                },
+                |(), _, _, _, _| {},
+            ).await?;
+            Ok(plan)
         }
     }
 
@@ -1745,7 +1503,6 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             .await?
             .ok_or(ErrorKind::Corrupt)?;
         self.run = Some(Run { dir, first: plan.start, short: last });
-        let checksum = entry.lfn_checksum();
         let mut walk = DirWalk::new(dir);
         let mut written = 0;
         self.begin_write().await?;
@@ -1757,17 +1514,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             &mut walk,
             plan.start,
             plan.slots,
-            |index| {
-                if index + 1 == plan.slots {
-                    if let Some(rename) = rename {
-                        rename.phase = RenamePhase::Publishing;
-                    }
-                    entry.encode()
-                } else {
-                    let (sequence, units) = new.encoded.entry(index as usize);
-                    LongEntry::new(sequence, checksum, &units).encode()
-                }
-            },
+            dirs::name_slots(new, entry, plan.slots, rename.as_mut().map(|rename| &mut rename.phase)),
             &mut written,
         )
         .await;
@@ -1778,7 +1525,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
 
     async fn ensure_empty_dir(&mut self, entry: &ShortEntry) -> FsResult<(), D::Error> {
         let first = self.fat.check_cluster(entry.first_cluster(self.kind()))?;
-        if self.find(DirStart::Chain(first), Query::Any).await?.is_some() {
+        if !dirs::is_empty(&mut self.dev, &mut self.block, &self.fat, DirStart::Chain(first)).await? {
             return Err(ErrorKind::DirectoryNotEmpty.into());
         }
         Ok(())
@@ -1827,33 +1574,15 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     }
 
     async fn set_dot_dot(&mut self, dir: u32, parent: u32) -> FsResult<(), D::Error> {
-        let at = self.fat.cluster_at(dir)? + ENTRY_SIZE;
-        let mut entry = self.read_short(at).await?;
-        if !entry.is_dot_dot() {
-            return Err(ErrorKind::Corrupt.into());
-        }
+        let (at, mut entry) = dirs::dot_dot_entry(&mut self.dev, &mut self.block, &self.fat, dir).await?;
         entry.set_first_cluster(self.kind(), parent);
         self.put(at, &entry.encode()).await
     }
 
     /// Whether `dir` is the directory starting at `ancestor` or below it.
     async fn is_within(&mut self, dir: DirStart, ancestor: u32) -> FsResult<bool, D::Error> {
-        let DirStart::Chain(mut cluster) = dir else {
-            return Ok(false);
-        };
-        for _ in 0..=MAX_DEPTH {
-            if cluster == ancestor {
-                return Ok(true);
-            }
-            if self.fat.geometry().root() == RootLocation::Cluster(cluster) {
-                return Ok(false);
-            }
-            match dirs::dot_dot(&mut self.dev, &mut self.block, &self.fat, cluster).await? {
-                Some(up) => cluster = up,
-                None => return Ok(false),
-            }
-        }
-        Err(ErrorKind::LimitExceeded.into())
+        dirs::is_within(&mut self.dev, &mut self.block, &self.fat, dir, ancestor,
+            MAX_DEPTH, ErrorKind::LimitExceeded).await
     }
 
     /// The first entry of `start` that `query` matches.
@@ -1862,7 +1591,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let mut walk = DirWalk::new(start);
         let mut slot = 0;
         let mut long = Assembler::new();
-        while let Some(found) = self.next_visible(&mut walk, &mut slot, &mut long).await? {
+        while let Some(found) = dirs::next_visible(&mut self.dev, &mut self.block, &self.fat, &mut walk, &mut slot, &mut long).await? {
             let units = long.finish(found.entry.lfn_checksum());
             let named = units.is_some();
             let units = units.filter(|units| !units.is_empty());
@@ -1887,52 +1616,16 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         Ok(None)
     }
 
-    /// Scans from `slot` to the next visible short entry, feeding long-name
-    /// fragments to `long`, and leaves `slot` after it.
-    async fn next_visible(&mut self, walk: &mut DirWalk, slot: &mut u32, long: &mut Assembler) -> FsResult<Option<Found>, D::Error> {
-        let mut long_start = *slot;
-        while let Some(offset) = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, walk, *slot).await? {
-            let at = *slot;
-            match rawio::read_slot(&mut self.dev, &mut self.block, offset).await? {
-                Slot::End => break,
-                Slot::Free => long.reset(),
-                Slot::Long(part) => {
-                    if part.sequence() & raw::LFN_LAST_ENTRY != 0 {
-                        long_start = at;
-                    }
-                    long.push(&part)
-                }
-                Slot::Short(entry) if entry.is_visible() => {
-                    *slot = at + 1;
-                    return Ok(Some(Found { slot: at, offset, entry, long_start }));
-                }
-                Slot::Short(_) => long.reset(),
-            }
-            *slot = at + 1;
-        }
-        Ok(None)
-    }
-
     /// The short entry at `offset`, unless the slot holds something else,
     /// the volume label or a `.` or `..` entry.
     async fn visible_at(&mut self, offset: u64) -> FsResult<Option<ShortEntry>, D::Error> {
-        Ok(match rawio::read_slot(&mut self.dev, &mut self.block, offset).await? {
-            Slot::Short(entry) if entry.is_visible() => Some(entry),
-            _ => None,
-        })
-    }
-
-    async fn read_short(&mut self, offset: u64) -> FsResult<ShortEntry, D::Error> {
-        match rawio::read_slot(&mut self.dev, &mut self.block, offset).await? {
-            Slot::Short(entry) => Ok(entry),
-            _ => Err(ErrorKind::Corrupt.into()),
-        }
+        dirs::visible_short(&mut self.dev, &mut self.block, offset).await
     }
 
     async fn put(&mut self, offset: u64, data: &[u8]) -> FsResult<(), D::Error> {
         if !data.is_empty() {
             self.begin_write().await?;
-            self.barrier().await?;
+            mutation::fat_barrier(&mut self.dev, &self.fat, &mut self.read_only).await?;
         }
         let result = rawio::write_bytes(&mut self.dev, &mut self.block, offset, data).await;
         self.note(result)
@@ -1943,22 +1636,6 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         self.note(result)
     }
 
-    async fn barrier(&mut self) -> FsResult<(), D::Error> {
-        if self.read_only {
-            return Ok(());
-        }
-        let result = rawio::barrier(&mut self.dev, self.fat.durability()).await;
-        self.note(result)
-    }
-
-    async fn flush_device(&mut self) -> FsResult<(), D::Error> {
-        if self.read_only {
-            return Ok(());
-        }
-        let result = self.dev.flush().await;
-        self.note(result)
-    }
-
     async fn begin_write(&mut self) -> FsResult<(), D::Error> {
         let result = rawio::begin_write(&mut self.dev, &mut self.block, &mut self.fat).await;
         self.note(result)
@@ -1966,12 +1643,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
 
     /// Marks the volume read-only when the device refused a write.
     fn note<R>(&mut self, result: FsResult<R, D::Error>) -> FsResult<R, D::Error> {
-        if let Err(err) = &result
-            && err.kind() == ErrorKind::ReadOnly
-        {
-            self.read_only = true;
-        }
-        result
+        crate::note_refusal(&mut self.read_only, result)
     }
 
     /// Checks that the volume is writable and finishes what an interrupted
@@ -2006,12 +1678,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         }
         self.finish_rename().await?;
         if let Some(run) = self.run {
-            let mut walk = DirWalk::new(run.dir);
-            let short = match rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, run.short).await? {
-                Some(at) => self.visible_at(at).await?.is_some(),
-                None => true,
-            };
-            if !short {
+            if dirs::unpublished_short(&mut self.dev, &mut self.block, &self.fat, run).await?.is_some() {
                 self.clear(run.dir, run.first, run.short).await?;
             }
             self.run = None;
@@ -2021,7 +1688,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             return Ok(());
         }
         let pending = self.pending;
-        let (head, extra) = (pending.held.head(), pending.held.extra());
+        let head = pending.held.head();
         let linked = head != 0 && self.links(pending.owner, head).await?;
         let keep = match pending.owner {
             Owner::Cluster(_) | Owner::Entry(_) => linked,
@@ -2038,7 +1705,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             }
             Owner::First(offset) => {
                 if linked {
-                    let mut entry = self.read_short(offset).await?;
+                    let mut entry = dirs::read_short(&mut self.dev, &mut self.block, offset).await?;
                     entry.set_first_cluster(self.kind(), 0);
                     self.put(offset, &entry.encode()).await?;
                 }
@@ -2048,12 +1715,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         };
         if !keep {
             self.pending.owner = Owner::None;
-            if extra != 0 {
-                self.reclaim(extra, head).await?;
-            }
-            if head != 0 {
-                self.reclaim(head, 0).await?;
-            }
+            self.reclaim(pending.held).await?;
         }
         self.pending = Pending::NONE;
         Ok(())
@@ -2066,15 +1728,9 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     async fn finish_rename(&mut self) -> FsResult<(), D::Error> {
         let Some(mut rename) = self.rename else { return Ok(()); };
         self.invalidate_listings();
-        rename.phase = match rename.phase {
-            RenamePhase::Inserting => RenamePhase::RollingBack,
-            RenamePhase::Publishing => {
-                if self.visible_at(rename.destination).await?.is_some_and(|entry| entry.encode() == rename.expected) {
-                    RenamePhase::Committed
-                } else { RenamePhase::RollingBack }
-            }
-            decided => decided,
-        };
+        rename.phase = dirs::recover_rename(
+            &mut self.dev, &mut self.block, rename.phase, rename.destination, &rename.expected,
+        ).await?;
         self.rename = Some(rename);
         if rename.phase == RenamePhase::RollingBack {
             if let Some(run) = self.run {
@@ -2114,7 +1770,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
             if self.fat.is_cluster(target.cluster) {
                 self.retire_dir(target.cluster).await?;
             }
-            self.reclaim(target.cluster, 0).await?;
+            self.reclaim(self.pending.held).await?;
             self.pending = Pending::NONE;
         }
         Ok(())
@@ -2154,30 +1810,11 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
 
     /// Frees the clusters of a chain from `head` for as long as they are
     /// allocated. `keep` stays pending once the chain ends.
-    async fn reclaim(&mut self, head: u32, keep: u32) -> FsResult<(), D::Error> {
-        let kind = self.kind();
-        let max = self.fat.geometry().max_cluster();
-        let mut cluster = head;
-        for _ in 0..max {
-            if !self.fat.is_cluster(cluster) {
-                break;
-            }
-            let stored = rawio::get(&mut self.dev, &mut self.block, &self.fat, cluster).await? & kind.mask();
-            if stored == 0 || kind.is_bad(stored) {
-                break;
-            }
-            let next = kind.next(stored, max).ok().flatten();
-            self.pending = Pending {
-                held: hadris_fat_raw::io::Held::new(next.unwrap_or(keep), cluster),
-                owner: Owner::None,
-            };
-            self.set_fat(cluster, 0).await?;
-            match next {
-                Some(next) => cluster = next,
-                None => break,
-            }
-        }
-        Ok(())
+    async fn reclaim(&mut self, held: Held) -> FsResult<(), D::Error> {
+        mutation::reclaim(
+            &mut self.dev, &mut self.block, mutation::Allocation::Fat(&mut self.fat),
+            &mut self.read_only, held, |held| self.pending = Pending { held, owner: Owner::None },
+        ).await
     }
 }
 

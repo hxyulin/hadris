@@ -1,7 +1,7 @@
 #[path = "common/fatfs.rs"]
 mod common;
 
-use hadris_fs::{Content, ErrorKind, Node, Tree};
+use hadris_fs::{Content, ErrorKind, Extent, Node, Tree};
 use hadris_storage::{BlockIndex, BlockSize, MemDevice};
 
 struct Counted {
@@ -315,6 +315,25 @@ fn invalid_tree_names_do_not_format_the_destination() {
             .kind(),
         ErrorKind::InvalidInput
     );
+    out.untouched();
+}
+
+#[test]
+fn unreadable_hard_link_is_reported_before_formatting() {
+    let mut tree = Tree::new();
+    let content = Content::stored([Extent::new(0, 1)]).unwrap();
+    tree.insert("a/original.bin", Node::file(content)).unwrap();
+    tree.insert("z", Node::dir()).unwrap();
+    tree.link("a/original.bin", "z/linked.bin").unwrap();
+
+    let mut out = Counted::new(2 << 20);
+    let fat = hadris_fat::sync::write(&mut out, &tree, &hadris_fat::FatOptions::new());
+    let exfat =
+        hadris_fat::exfat::sync::write(&mut out, &tree, &hadris_fat::exfat::ExFatOptions::new());
+    for err in [fat.unwrap_err(), exfat.unwrap_err()] {
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert_eq!(err.path(), Some(b"z/linked.bin".as_slice()));
+    }
     out.untouched();
 }
 

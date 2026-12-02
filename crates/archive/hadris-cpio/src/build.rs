@@ -107,7 +107,7 @@ pub(crate) fn error(detail: Detail, kind: ErrorKind, path: &[u8]) -> PathError {
 }
 
 /// The NUL-terminated size of `path` as an entry name.
-pub(crate) fn namesize(path: &[u8]) -> Result<usize, PathError> {
+fn namesize(path: &[u8]) -> Result<usize, PathError> {
     if path.is_empty() || path.contains(&0) || path == TRAILER_NAME {
         return Err(error(Detail::Name, ErrorKind::InvalidInput, path));
     }
@@ -268,6 +268,21 @@ impl Planner {
         self.report.push_extent(path, Extent::new(offset, len));
     }
 
+    pub fn single_entry(
+        &mut self,
+        path: &[u8],
+        fields: &mut Fields,
+        attrs: &SetAttr,
+    ) -> Result<(), PathError> {
+        fields.ino = self.ino();
+        let start = self.entry(path, fields, attrs)?;
+        self.take_ino();
+        if fields.mode & raw::S_IFMT == raw::S_IFREG {
+            self.extent(path, start, fields.len);
+        }
+        Ok(())
+    }
+
     pub fn finish(mut self) -> Report {
         for ((field, message), count) in LOSSES.iter().zip(self.lost) {
             if count > 0 {
@@ -323,72 +338,17 @@ impl Planner {
     }
 }
 
-/// Plans `tree` as `write` writes it: every entry, then the report.
+/// Plans `tree` in archive order and passes each planned entry to `emit`.
 pub(crate) fn plan_tree<'t>(
     tree: &'t Tree,
     options: &CpioOptions,
-) -> Result<(Vec<Planned<'t>>, Report), PathError> {
+    mut emit: impl FnMut(Planned<'t>),
+) -> Result<Report, PathError> {
     let mut planner = Planner::new(options);
-    let mut out = Vec::new();
-    let mut links: BTreeMap<usize, (u64, Vec<usize>)> = BTreeMap::new();
+    let repeat = planner.format == Format::Odc;
+    let mut links: BTreeMap<usize, (u64, Vec<Vec<u8>>)> = BTreeMap::new();
     let mut pending = alloc::vec![(Vec::new(), tree.root())];
     while let Some((path, entry)) = pending.pop() {
-        if !path.is_empty() {
-            let node = entry.node();
-            let (mut fields, data) = planner.node(node, &path)?;
-            if node.file_type() == FileType::File && entry.links() > 1 {
-                let group = match links.get_mut(&entry.id()) {
-                    Some(group) => group,
-                    None => {
-                        let ino = planner.take_ino();
-                        links.entry(entry.id()).or_insert((ino, Vec::new()))
-                    }
-                };
-                fields.ino = group.0;
-                fields.nlink = entry.links() as u64;
-                let repeat = planner.format == Format::Odc;
-                if !repeat {
-                    group.1.push(out.len());
-                }
-                let last = group.1.len() == entry.links();
-                let names = if last {
-                    core::mem::take(&mut group.1)
-                } else {
-                    Vec::new()
-                };
-                let data = match repeat || last {
-                    true => data,
-                    false => {
-                        fields.len = 0;
-                        Data::None
-                    }
-                };
-                let start = planner.entry(&path, &fields, node.attrs())?;
-                out.push(Planned {
-                    path: path.clone(),
-                    fields,
-                    data,
-                });
-                if repeat {
-                    planner.extent(&path, start, fields.len);
-                }
-                for index in names {
-                    let name = out[index].path.clone();
-                    planner.extent(&name, start, fields.len);
-                }
-            } else {
-                fields.ino = planner.take_ino();
-                let start = planner.entry(&path, &fields, node.attrs())?;
-                if node.file_type() == FileType::File {
-                    planner.extent(&path, start, fields.len);
-                }
-                out.push(Planned {
-                    path: path.clone(),
-                    fields,
-                    data,
-                });
-            }
-        }
         let children: Vec<_> = entry.children().collect();
         for (name, child) in children.into_iter().rev() {
             let mut child_path = path.clone();
@@ -398,9 +358,38 @@ pub(crate) fn plan_tree<'t>(
             child_path.extend_from_slice(name.as_bytes());
             pending.push((child_path, child));
         }
+        if path.is_empty() {
+            continue;
+        }
+        let node = entry.node();
+        let (mut fields, mut data) = planner.node(node, &path)?;
+        if node.file_type() == FileType::File && entry.links() > 1 {
+            let (ino, names) = links
+                .entry(entry.id())
+                .or_insert_with(|| (planner.take_ino(), Vec::new()));
+            fields.ino = *ino;
+            fields.nlink = entry.links() as u64;
+            let carries_data = repeat || names.len() + 1 == entry.links();
+            if !carries_data {
+                fields.len = 0;
+                data = Data::None;
+            }
+            let start = planner.entry(&path, &fields, node.attrs())?;
+            if carries_data {
+                for name in core::mem::take(names) {
+                    planner.extent(&name, start, fields.len);
+                }
+                planner.extent(&path, start, fields.len);
+            } else {
+                names.push(path.clone());
+            }
+        } else {
+            planner.single_entry(&path, &mut fields, node.attrs())?;
+        }
+        emit(Planned { path, fields, data });
     }
     planner.trailer()?;
-    Ok((out, planner.finish()))
+    Ok(planner.finish())
 }
 
 /// Plans writing `tree` as a cpio archive, without I/O, and returns the
@@ -423,5 +412,5 @@ pub(crate) fn plan_tree<'t>(
     tracing::instrument(target = "hadris::cpio", level = "trace", skip_all)
 )]
 pub fn plan(tree: &Tree, options: &CpioOptions) -> Result<Report, PathError> {
-    plan_tree(tree, options).map(|(_, report)| report)
+    plan_tree(tree, options, |_| {})
 }

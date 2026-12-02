@@ -1,7 +1,7 @@
 //! The input tree of every writer and of `copy_tree`.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, btree_map};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -303,11 +303,15 @@ impl Node {
         matches!(self.kind, Kind::Dir)
     }
 
-    fn check(&self) -> Result<(), ErrorKind> {
+    fn check(&self, path: &[u8]) -> Result<(), PathError> {
         match self.kind {
             Kind::Special(FileType::CharDevice | FileType::BlockDevice, Some(_))
             | Kind::Special(FileType::Fifo | FileType::Socket, None) => Ok(()),
-            Kind::Special(..) => Err(ErrorKind::InvalidInput),
+            Kind::Special(..) => Err(path_error(
+                ErrorKind::InvalidInput,
+                "a device needs a number and nothing else has one",
+                path,
+            )),
             _ => Ok(()),
         }
     }
@@ -405,20 +409,24 @@ fn path_error(kind: ErrorKind, message: &'static str, path: &[u8]) -> PathError 
 }
 
 /// The components of a tree path.
-fn components(path: &[u8]) -> Result<Vec<&[u8]>, PathError> {
-    let bad = || {
-        path_error(
-            ErrorKind::InvalidInput,
-            "tree paths have no . or .. components",
-            path,
-        )
+fn components(path: &[u8]) -> Result<impl DoubleEndedIterator<Item = &[u8]>, PathError> {
+    let suffix = if path == b"." {
+        b""
+    } else {
+        path.strip_prefix(b"./").unwrap_or(path)
     };
-    let mut parts = Vec::new();
-    for (index, part) in path.split(|&byte| byte == b'/').enumerate() {
+    let parts = suffix
+        .split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty());
+    for part in parts.clone() {
         match part {
-            b"" => {}
-            b"." if index == 0 => {}
-            b"." | b".." => return Err(bad()),
+            b"." | b".." => {
+                return Err(path_error(
+                    ErrorKind::InvalidInput,
+                    "tree paths have no . or .. components",
+                    path,
+                ));
+            }
             part if part.contains(&0) => {
                 return Err(path_error(
                     ErrorKind::InvalidInput,
@@ -426,7 +434,7 @@ fn components(path: &[u8]) -> Result<Vec<&[u8]>, PathError> {
                     path,
                 ));
             }
-            part => parts.push(part),
+            _ => {}
         }
     }
     Ok(parts)
@@ -459,14 +467,22 @@ impl Tree {
         }
     }
 
-    fn find(&self, parts: &[&[u8]]) -> Result<usize, ErrorKind> {
+    fn directory(&self, index: usize) -> Result<&Slot, ErrorKind> {
+        let slot = self.slot(index);
+        slot.node
+            .is_dir()
+            .then_some(slot)
+            .ok_or(ErrorKind::NotADirectory)
+    }
+
+    fn find<'a>(&self, parts: impl IntoIterator<Item = &'a [u8]>) -> Result<usize, ErrorKind> {
         let mut index = ROOT;
         for part in parts {
-            let slot = self.slot(index);
-            if !slot.node.is_dir() {
-                return Err(ErrorKind::NotADirectory);
-            }
-            index = *slot.children.get(*part).ok_or(ErrorKind::NotFound)?;
+            index = *self
+                .directory(index)?
+                .children
+                .get(part)
+                .ok_or(ErrorKind::NotFound)?;
         }
         Ok(index)
     }
@@ -489,44 +505,39 @@ impl Tree {
         }
     }
 
-    /// The directory that holds the last component of `parts`, with
-    /// missing directories created on the way. Checks that the name is
-    /// free first, so a failure creates nothing.
-    fn parent_for(&mut self, parts: &[&[u8]]) -> Result<usize, ErrorKind> {
-        let (name, dirs) = parts.split_last().ok_or(ErrorKind::InvalidInput)?;
+    /// Finds the vacant name, creating its missing parent directories.
+    fn vacant(&mut self, path: &[u8]) -> Result<(usize, Box<[u8]>), PathError> {
+        let cannot_insert = |kind| path_error(kind, "cannot insert into the tree", path);
+        let mut parts = components(path)?;
+        let name = parts
+            .next_back()
+            .ok_or_else(|| cannot_insert(ErrorKind::InvalidInput))?;
         let mut index = ROOT;
-        let mut missing = None;
-        for (depth, part) in dirs.iter().enumerate() {
-            let slot = self.slot(index);
-            if !slot.node.is_dir() {
-                return Err(ErrorKind::NotADirectory);
-            }
-            match slot.children.get(*part) {
-                Some(&child) => index = child,
-                None => {
-                    missing = Some(depth);
-                    break;
-                }
-            }
-        }
-        let slot = self.slot(index);
-        if !slot.node.is_dir() {
-            return Err(ErrorKind::NotADirectory);
-        }
-        let Some(depth) = missing else {
-            return match slot.children.contains_key(*name) {
-                true => Err(ErrorKind::AlreadyExists),
-                false => Ok(index),
-            };
-        };
-        for part in &dirs[depth..] {
-            let child = self.alloc(Node::dir());
-            self.slot_mut(index)
+        for part in parts {
+            index = match self
+                .directory(index)
+                .map_err(cannot_insert)?
                 .children
-                .insert(Box::from(*part), child);
-            index = child;
+                .get(part)
+            {
+                Some(&child) => child,
+                None => {
+                    // The rest of the validated path is new once a parent is missing.
+                    let child = self.alloc(Node::dir());
+                    self.slot_mut(index).children.insert(Box::from(part), child);
+                    child
+                }
+            };
         }
-        Ok(index)
+        if self
+            .directory(index)
+            .map_err(cannot_insert)?
+            .children
+            .contains_key(name)
+        {
+            return Err(cannot_insert(ErrorKind::AlreadyExists));
+        }
+        Ok((index, Box::from(name)))
     }
 
     /// Adds `node` at `path`, creating missing parent directories with no
@@ -540,19 +551,9 @@ impl Tree {
     /// special node. The tree remains unchanged on failure.
     pub fn insert(&mut self, path: impl AsRef<[u8]>, node: Node) -> Result<(), PathError> {
         let path = path.as_ref();
-        node.check().map_err(|kind| {
-            path_error(
-                kind,
-                "a device needs a number and nothing else has one",
-                path,
-            )
-        })?;
-        let parts = components(path)?;
-        let parent = self
-            .parent_for(&parts)
-            .map_err(|kind| path_error(kind, "cannot insert into the tree", path))?;
+        node.check(path)?;
+        let (parent, name) = self.vacant(path)?;
         let child = self.alloc(node);
-        let name = Box::from(parts[parts.len() - 1]);
         self.slot_mut(parent).children.insert(name, child);
         Ok(())
     }
@@ -575,7 +576,7 @@ impl Tree {
     ) -> Result<(), PathError> {
         let (existing, new) = (existing.as_ref(), new.as_ref());
         let target = self
-            .find(&components(existing)?)
+            .find(components(existing)?)
             .map_err(|kind| path_error(kind, "the link target does not exist", existing))?;
         if self.slot(target).node.is_dir() {
             return Err(path_error(
@@ -584,11 +585,7 @@ impl Tree {
                 existing,
             ));
         }
-        let parts = components(new)?;
-        let parent = self
-            .parent_for(&parts)
-            .map_err(|kind| path_error(kind, "cannot insert into the tree", new))?;
-        let name = Box::from(parts[parts.len() - 1]);
+        let (parent, name) = self.vacant(new)?;
         self.slot_mut(parent).children.insert(name, target);
         self.slot_mut(target).links += 1;
         Ok(())
@@ -604,25 +601,18 @@ impl Tree {
     /// [`ErrorKind::InvalidInput`] for the root or an invalid path.
     pub fn remove(&mut self, path: impl AsRef<[u8]>) -> Result<(), PathError> {
         let path = path.as_ref();
-        let parts = components(path)?;
-        let (name, dirs) = parts.split_last().ok_or_else(|| {
+        let mut parts = components(path)?;
+        let name = parts.next_back().ok_or_else(|| {
             path_error(ErrorKind::InvalidInput, "the root cannot be removed", path)
         })?;
-        let parent = self
-            .find(dirs)
-            .map_err(|kind| path_error(kind, "no such path in the tree", path))?;
-        let slot = self.slot_mut(parent);
-        if !slot.node.is_dir() {
-            return Err(path_error(
-                ErrorKind::NotADirectory,
-                "no such path in the tree",
-                path,
-            ));
-        }
-        let child = slot
+        let missing = |kind| path_error(kind, "no such path in the tree", path);
+        let parent = self.find(parts).map_err(missing)?;
+        self.directory(parent).map_err(missing)?;
+        let child = self
+            .slot_mut(parent)
             .children
-            .remove(*name)
-            .ok_or_else(|| path_error(ErrorKind::NotFound, "no such path in the tree", path))?;
+            .remove(name)
+            .ok_or_else(|| missing(ErrorKind::NotFound))?;
         self.unlink(child);
         Ok(())
     }
@@ -658,17 +648,22 @@ impl Tree {
     /// replacement for the root return [`ErrorKind::InvalidInput`].
     pub fn replace(&mut self, path: impl AsRef<[u8]>, node: Node) -> Result<(), PathError> {
         let path = path.as_ref();
-        node.check().map_err(|kind| {
-            path_error(
-                kind,
-                "a device needs a number and nothing else has one",
-                path,
-            )
-        })?;
-        let parts = components(path)?;
-        let index = self
-            .find(&parts)
-            .map_err(|kind| path_error(kind, "no such path in the tree", path))?;
+        node.check(path)?;
+        let mut parts = components(path)?;
+        let missing = |kind| path_error(kind, "no such path in the tree", path);
+        let (index, target) = match parts.next_back() {
+            Some(name) => {
+                let parent = self.find(parts).map_err(missing)?;
+                let index = *self
+                    .directory(parent)
+                    .map_err(missing)?
+                    .children
+                    .get(name)
+                    .ok_or_else(|| missing(ErrorKind::NotFound))?;
+                (index, Some((parent, name)))
+            }
+            None => (ROOT, None),
+        };
         let slot = self.slot(index);
         if slot.node.is_dir() && node.is_dir() {
             self.slot_mut(index).node = node;
@@ -681,24 +676,20 @@ impl Tree {
                 path,
             ));
         }
-        let Some((name, dirs)) = parts.split_last() else {
+        let Some((parent, name)) = target else {
             return Err(path_error(
                 ErrorKind::InvalidInput,
                 "the root is always a directory",
                 path,
             ));
         };
-        let parent = self
-            .find(dirs)
-            .map_err(|kind| path_error(kind, "no such path in the tree", path))?;
         let child = self.alloc(node);
-        if let Some(old) = self
-            .slot_mut(parent)
-            .children
-            .insert(Box::from(*name), child)
-        {
-            self.unlink(old);
-        }
+        let Some(target) = self.slot_mut(parent).children.get_mut(name) else {
+            self.unlink(child);
+            return Err(missing(ErrorKind::NotFound));
+        };
+        *target = child;
+        self.unlink(index);
         Ok(())
     }
 
@@ -709,7 +700,7 @@ impl Tree {
 
     /// The node at `path` with its place in the tree, for walking it.
     pub fn entry(&self, path: impl AsRef<[u8]>) -> Option<TreeEntry<'_>> {
-        let index = self.find(&components(path.as_ref()).ok()?).ok()?;
+        let index = self.find(components(path.as_ref()).ok()?).ok()?;
         Some(TreeEntry { tree: self, index })
     }
 
@@ -719,6 +710,52 @@ impl Tree {
             tree: self,
             index: ROOT,
         }
+    }
+
+    /// Visits non-directory entries with their absolute tree paths.
+    /// Within each directory, entries come in name order before its
+    /// subdirectories, which are visited in reverse name order.
+    #[doc(hidden)]
+    pub fn leaf_paths(&self) -> impl Iterator<Item = (Vec<u8>, TreeEntry<'_>)> {
+        let mut pending = Vec::new();
+        let mut children = ChildPaths::new(self.root(), Vec::new());
+        core::iter::from_fn(move || {
+            loop {
+                while let Some((_, child, path)) = children.next_child() {
+                    if child.node().is_dir() {
+                        pending.push((child, path));
+                    } else {
+                        return Some((path, child));
+                    }
+                }
+                let (dir, path) = pending.pop()?;
+                children = ChildPaths::new(dir, path);
+            }
+        })
+    }
+
+    /// Collects information about file content, keyed by tree entry ID.
+    /// A successful entry covers all its hard links. Returning `None`
+    /// skips the current path and allows later links to be considered.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from `measure`.
+    #[doc(hidden)]
+    pub fn collect_file_contents<T>(
+        &self,
+        mut measure: impl FnMut(&Content, &[u8]) -> Result<Option<T>, PathError>,
+    ) -> Result<BTreeMap<usize, T>, PathError> {
+        let mut out = BTreeMap::new();
+        for (path, child) in self.leaf_paths() {
+            if let Some(content) = child.node().content()
+                && let alloc::collections::btree_map::Entry::Vacant(slot) = out.entry(child.id())
+                && let Some(info) = measure(content, &path)?
+            {
+                slot.insert(info);
+            }
+        }
+        Ok(out)
     }
 
     /// A 64-bit hash of every path, file type, size, symlink target, device
@@ -756,13 +793,63 @@ impl Tree {
                 }
             }
             for (name, child) in entry.children() {
-                let mut child_path = path.clone();
-                child_path.push(b'/');
-                child_path.extend_from_slice(name.as_bytes());
-                pending.push((child, child_path));
+                pending.push((child, child_path(&path, name.as_bytes())));
             }
         }
         hash.0
+    }
+}
+
+pub(crate) fn child_path(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(parent.len() + name.len() + 1);
+    path.extend_from_slice(parent);
+    path.push(b'/');
+    path.extend_from_slice(name);
+    path
+}
+
+struct Children<'a> {
+    tree: &'a Tree,
+    names: btree_map::Iter<'a, Box<[u8]>, usize>,
+}
+
+impl<'a> Iterator for Children<'a> {
+    type Item = (&'a Name, TreeEntry<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (name, &index) = self.names.next()?;
+        let entry = TreeEntry {
+            tree: self.tree,
+            index,
+        };
+        Some((Name::new(name), entry))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.names.size_hint()
+    }
+
+    fn count(self) -> usize {
+        self.names.len()
+    }
+}
+
+pub(crate) struct ChildPaths<'a> {
+    pub(crate) path: Vec<u8>,
+    children: Children<'a>,
+}
+
+impl<'a> ChildPaths<'a> {
+    pub(crate) fn new(dir: TreeEntry<'a>, path: Vec<u8>) -> Self {
+        Self {
+            path,
+            children: dir.child_entries(),
+        }
+    }
+
+    pub(crate) fn next_child(&mut self) -> Option<(&'a Name, TreeEntry<'a>, Vec<u8>)> {
+        let (name, entry) = self.children.next()?;
+        Some((name, entry, child_path(&self.path, name.as_bytes())))
     }
 }
 
@@ -812,12 +899,15 @@ impl<'a> TreeEntry<'a> {
 
     /// The children of a directory, sorted by their name bytes. Empty for
     /// anything else.
-    pub fn children(&self) -> impl Iterator<Item = (&'a Name, TreeEntry<'a>)> + 'a {
-        let tree = self.tree;
-        tree.slot(self.index)
-            .children
-            .iter()
-            .map(move |(name, &index)| (Name::new(&**name), TreeEntry { tree, index }))
+    pub fn children(&self) -> impl Iterator<Item = (&'a Name, TreeEntry<'a>)> + 'a + use<'a> {
+        self.child_entries()
+    }
+
+    fn child_entries(&self) -> Children<'a> {
+        Children {
+            tree: self.tree,
+            names: self.tree.slot(self.index).children.iter(),
+        }
     }
 
     /// The child called `name`.
@@ -877,11 +967,9 @@ mod tests {
         tree.insert("/a.txt", Node::file(Content::empty())).unwrap();
         tree.insert("./z", Node::dir()).unwrap();
         tree.insert(b"\xff", Node::dir()).unwrap();
-        let names: Vec<_> = tree
-            .root()
-            .children()
-            .map(|(name, _)| name.as_bytes())
-            .collect();
+        let children = tree.root().children();
+        assert_eq!(children.size_hint(), (4, Some(4)));
+        let names: Vec<_> = children.map(|(name, _)| name.as_bytes()).collect();
         assert_eq!(names, [&b"a.txt"[..], b"b", b"z", b"\xff"]);
         assert_eq!(tree.get("b").unwrap().file_type(), FileType::Dir);
         assert_eq!(
@@ -889,6 +977,39 @@ mod tests {
             Some(&b"c"[..])
         );
         assert_eq!(tree.get("").unwrap().file_type(), FileType::Dir);
+        assert_eq!(tree.get(".").unwrap().file_type(), FileType::Dir);
+        assert!(tree.get("/.").is_none());
+    }
+
+    #[test]
+    fn leaf_paths_keep_hard_link_names_and_measurement_order() {
+        let mut tree = Tree::new();
+        tree.insert("first", file(b"0")).unwrap();
+        tree.insert("middle", Node::symlink("first")).unwrap();
+        tree.insert("a/source", file(b"1")).unwrap();
+        tree.link("a/source", "z/link").unwrap();
+        tree.insert(b"a/\xff", file(b"2")).unwrap();
+        let paths: Vec<_> = tree.leaf_paths().map(|(path, _)| path).collect();
+        assert_eq!(
+            paths,
+            [
+                &b"/first"[..],
+                b"/middle",
+                b"/z/link",
+                b"/a/source",
+                b"/a/\xff"
+            ]
+        );
+
+        let id = tree.entry("a/source").unwrap().id();
+        let first = tree
+            .collect_file_contents(|_, path| Ok(Some(path.to_vec())))
+            .unwrap();
+        assert_eq!(first[&id], b"/z/link");
+        let skipped = tree
+            .collect_file_contents(|_, path| Ok((path != b"/z/link").then(|| path.to_vec())))
+            .unwrap();
+        assert_eq!(skipped[&id], b"/a/source");
     }
 
     #[test]

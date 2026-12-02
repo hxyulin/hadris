@@ -2,6 +2,14 @@
 
 use core::convert::Infallible;
 use core::fmt;
+use core::ops::DerefMut;
+
+// Forward I/O only through the existing pointer types.
+pub(crate) trait IoPointer: DerefMut {}
+
+impl<T: ?Sized> IoPointer for &mut T {}
+#[cfg(feature = "alloc")]
+impl<T: ?Sized> IoPointer for alloc::boxed::Box<T> {}
 
 /// The error type of a stream or device.
 ///
@@ -15,13 +23,8 @@ pub trait ErrorType {
     type Error: core::error::Error + Send + Sync + 'static;
 }
 
-impl<T: ErrorType + ?Sized> ErrorType for &mut T {
-    type Error = T::Error;
-}
-
-#[cfg(feature = "alloc")]
-impl<T: ErrorType + ?Sized> ErrorType for alloc::boxed::Box<T> {
-    type Error = T::Error;
+impl<T: IoPointer<Target: ErrorType>> ErrorType for T {
+    type Error = <T::Target as ErrorType>::Error;
 }
 
 impl ErrorType for &[u8] {

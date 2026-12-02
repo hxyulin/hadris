@@ -16,6 +16,7 @@ use hadris_udf::{UdfId, UdfOptions};
 
 use super::args::BridgeArgs;
 use crate::common::{Ancestors, build_time, print_warnings, read_source};
+use crate::vfs::{read_open_file, with_node};
 
 /// Writes a bridge image of the host directory `args.source`: ISO 9660
 /// with the `iso create` options, and UDF over the same file data.
@@ -56,41 +57,23 @@ enum Node {
 /// Compares the ISO 9660 and UDF trees of the bridge image at `path`.
 pub fn compare(path: &Path) -> Result<()> {
     let mut iso = FileDevice::open(path)?;
-    IsoFs::mount(&mut iso, MountOptions::new())
+    let mut view = IsoFs::mount(&mut iso, MountOptions::new())
         .map_err(MountError::into_error)
         .context("ISO namespace is not readable")?;
     let mut udf = UdfFs::mount(FileDevice::open(path)?, MountOptions::new())
         .map_err(MountError::into_error)
         .context("UDF namespace is not readable")?;
 
-    let mut view = IsoFs::mount(&mut iso, MountOptions::new()).map_err(|err| err.into_parts().0)?;
     let namespace = view.namespace();
-    let names_match = namespace != Namespace::Primary;
-    let mut iso_nodes = BTreeMap::new();
-    let root = view.root();
-    collect(
-        &mut view,
-        root,
-        "",
-        &mut Ancestors::new(root),
-        &mut iso_nodes,
-    )?;
-    let mut udf_nodes = BTreeMap::new();
-    let root = udf.root();
-    collect(
-        &mut udf,
-        root,
-        "",
-        &mut Ancestors::new(root),
-        &mut udf_nodes,
-    )?;
+    let mut iso_nodes = collect(&mut view)?;
+    let udf_nodes = collect(&mut udf)?;
     if namespace == Namespace::RockRidge {
         for name in relocation_dirs(&mut iso, &iso_nodes, &udf_nodes)? {
             iso_nodes.remove(&name);
         }
     }
 
-    if !names_match {
+    let count = if namespace == Namespace::Primary {
         println!("  ISO tree has only ISO 9660 identifiers; comparing contents, not names");
         let mut iso_contents: Vec<_> = iso_nodes.into_values().collect();
         let mut udf_contents: Vec<_> = udf_nodes.into_values().collect();
@@ -99,27 +82,19 @@ pub fn compare(path: &Path) -> Result<()> {
         if iso_contents != udf_contents {
             bail!("ISO and UDF namespaces differ");
         }
-        println!(
-            "Verified: {} ({} shared entries)",
-            path.display(),
-            iso_contents.len()
-        );
-        return Ok(());
-    }
-
-    if iso_nodes != udf_nodes {
-        for key in iso_nodes.keys().chain(udf_nodes.keys()) {
-            if iso_nodes.get(key) != udf_nodes.get(key) {
-                eprintln!("  mismatch: {key}");
+        iso_contents.len()
+    } else {
+        if iso_nodes != udf_nodes {
+            for key in iso_nodes.keys().chain(udf_nodes.keys()) {
+                if iso_nodes.get(key) != udf_nodes.get(key) {
+                    eprintln!("  mismatch: {key}");
+                }
             }
+            bail!("ISO and UDF namespaces differ");
         }
-        bail!("ISO and UDF namespaces differ");
-    }
-    println!(
-        "Verified: {} ({} shared entries)",
-        path.display(),
         iso_nodes.len()
-    );
+    };
+    println!("Verified: {} ({count} shared entries)", path.display());
     Ok(())
 }
 
@@ -153,16 +128,25 @@ fn relocation_dirs(
     let mut found = Vec::new();
     for path in candidates {
         let dir = primary.resolve(format!("/{path}").as_bytes(), Resolve::Lexical)?;
-        let listed = primary.readdir(dir, DirCursor::START);
-        primary.forget(dir, 1);
-        if listed?.is_some() {
+        if with_node(&mut primary, dir, |fs, dir| {
+            fs.readdir(dir, DirCursor::START)
+        })?
+        .is_some()
+        {
             found.push(path.clone());
         }
     }
     Ok(found)
 }
 
-fn collect<F: FileSystem>(
+fn collect(fs: &mut impl FileSystem) -> Result<BTreeMap<String, Node>> {
+    let root = fs.root();
+    let mut nodes = BTreeMap::new();
+    collect_dir(fs, root, "", &mut Ancestors::new(root), &mut nodes)?;
+    Ok(nodes)
+}
+
+fn collect_dir<F: FileSystem>(
     fs: &mut F,
     dir: NodeId,
     prefix: &str,
@@ -174,11 +158,11 @@ fn collect<F: FileSystem>(
         cursor = entry.next_cursor();
         let path = join(prefix, &String::from_utf8_lossy(entry.name().as_bytes()));
         let node = fs.lookup(dir, entry.name())?;
-        let result = match entry.file_type() {
+        with_node(fs, node, |fs, node| match entry.file_type() {
             FileType::Dir => {
                 nodes.insert(path.clone(), Node::Directory);
                 ancestors.enter(node, &format!("/{path}")).and_then(|()| {
-                    let collected = collect(fs, node, &path, ancestors, nodes);
+                    let collected = collect_dir(fs, node, &path, ancestors, nodes);
                     ancestors.leave();
                     collected
                 })
@@ -187,9 +171,7 @@ fn collect<F: FileSystem>(
                 nodes.insert(path, Node::File(len, hash));
             }),
             _ => Ok(()),
-        };
-        fs.forget(node, 1);
-        result?;
+        })?;
     }
     Ok(())
 }
@@ -198,21 +180,12 @@ fn collect<F: FileSystem>(
 fn hash_file<F: FileSystem>(fs: &mut F, node: NodeId) -> Result<(u64, u64)> {
     fs.open(node, OpenMode::Read)?;
     let mut hasher = std::hash::DefaultHasher::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut len = 0u64;
-    let read = loop {
-        match fs.read(node, len, &mut buf) {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                hasher.write(&buf[..n]);
-                len += n as u64;
-            }
-            Err(err) => break Err(err),
+    let len = read_open_file(fs, node, &mut vec![0; 64 * 1024], |chunk| {
+        if let Some(bytes) = chunk {
+            hasher.write(bytes);
         }
-    };
-    let closed = fs.close(node);
-    read?;
-    closed?;
+        Ok(())
+    })?;
     Ok((len, hasher.finish()))
 }
 

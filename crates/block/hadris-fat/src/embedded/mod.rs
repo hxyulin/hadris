@@ -48,7 +48,7 @@
 
 use hadris_fat_raw::ShortEntry;
 use hadris_fat_raw::fold_ascii;
-use hadris_fat_raw::io::{ChainPos, DirStart, Held};
+use hadris_fat_raw::io::{ChainPos, DirStart};
 use hadris_fs::{
     Attributes, CodePage, Cp437, DateTime, DateTimeError, DirCursor, FileType, Metadata, NoClock,
 };
@@ -497,38 +497,17 @@ pub(crate) enum Owner {
     Cut { entry: u64, size: u32, tail: u32 },
 }
 
-/// Clusters an unfinished operation holds.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Pending {
-    pub(crate) held: Held,
-    pub(crate) owner: Owner,
-}
+pub(crate) type Pending = crate::Pending<Owner>;
 
 impl Pending {
-    pub(crate) const NONE: Self = Self {
-        held: Held::NONE,
+    const NONE: Self = Self {
+        held: hadris_fat_raw::io::Held::NONE,
         owner: Owner::None,
     };
 
-    pub(crate) const fn chain(head: u32, owner: Owner) -> Self {
-        Self {
-            held: Held::new(head, 0),
-            owner,
-        }
-    }
-
-    pub(crate) const fn is_none(&self) -> bool {
+    const fn is_none(&self) -> bool {
         self.held.head() == 0 && self.held.extra() == 0
     }
-}
-
-/// Slots `first..=short` of `dir` being written or cleared: when slot
-/// `short` holds no visible short entry, recovery clears the others.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Run {
-    pub(crate) dir: DirStart,
-    pub(crate) first: u32,
-    pub(crate) short: u32,
 }
 
 /// Deepest directory `remove_dir_all` descends to.
@@ -578,7 +557,7 @@ pub mod sync {
         ($($item:tt)*) => { #[inline(never)] $($item)* };
     }
 
-    use crate::sync::dirs;
+    use crate::sync::{dirs, mutation};
     use hadris_fat_raw::io::sync as rawio;
     use hadris_storage::sync as storage;
 
@@ -606,7 +585,7 @@ pub mod async_ {
         ($($item:tt)*) => { $($item)* };
     }
 
-    use crate::async_::dirs;
+    use crate::async_::{dirs, mutation};
     use hadris_fat_raw::io::async_ as rawio;
     use hadris_storage::async_ as storage;
 

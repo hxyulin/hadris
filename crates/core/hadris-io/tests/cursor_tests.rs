@@ -115,3 +115,37 @@ fn cursor_seek_past_end_then_read() {
     let n = Read::read(&mut cursor, &mut buf).unwrap();
     assert_eq!(n, 0);
 }
+
+#[test]
+fn pointers_forward_read_exact_overrides_on_trait_objects() {
+    use core::convert::Infallible;
+    use hadris_io::{ErrorType, ExactError};
+
+    struct ExactReader;
+    impl ErrorType for ExactReader {
+        type Error = Infallible;
+    }
+    impl Read for ExactReader {
+        fn read(&mut self, _: &mut [u8]) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+        fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ExactError<Self::Error>> {
+            buf.fill(42);
+            Ok(())
+        }
+    }
+
+    fn check(mut reader: impl Read<Error = Infallible>) {
+        let mut buf = [0; 4];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [42; 4]);
+    }
+
+    let borrowed: &mut dyn Read<Error = Infallible> = &mut ExactReader;
+    check(borrowed);
+    #[cfg(feature = "alloc")]
+    {
+        let boxed: Box<dyn Read<Error = Infallible>> = Box::new(ExactReader);
+        check(boxed);
+    }
+}

@@ -65,12 +65,12 @@ fn read_tree_stops_at_cycles_and_depth() {
         let vol = Volume::new(fs);
         let err = read_tree(&vol, "/").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Corrupt, "{dir} -> {target}");
-        assert!(err.path().is_some());
+        assert_eq!(err.path(), Some(&b"/etc/back"[..]));
         assert_eq!(vol.into_inner().ok().unwrap().open_nodes(), 1);
     }
     let mut fs = MemFs::new();
     let mut path = String::new();
-    for _ in 0..1100 {
+    for _ in 0..1023 {
         fs.add(
             if path.is_empty() { "/" } else { &path },
             "d",
@@ -79,12 +79,36 @@ fn read_tree_stops_at_cycles_and_depth() {
         );
         path.push_str("/d");
     }
+    fs.add(&path, "child", FileType::Dir, b"");
     let vol = Volume::new(fs);
-    assert_eq!(
-        read_tree(&vol, "/").unwrap_err().kind(),
-        ErrorKind::LimitExceeded
-    );
+    let child = format!("{path}/child");
+    let err = read_tree(&vol, "/").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(err.path(), Some(child.as_bytes()));
+
+    vol.remove_dir(&child).unwrap();
+    vol.lock().unwrap().alias(&path, "back", "/");
+    let err = read_tree(&vol, "/").unwrap_err();
+    let child = format!("{path}/back");
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(err.path(), Some(child.as_bytes()));
+    let err = vol.walk("/").unwrap().find_map(Result::err).unwrap();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
     assert_eq!(vol.into_inner().ok().unwrap().open_nodes(), 1);
+}
+
+#[test]
+fn read_tree_reports_the_directory_that_failed_after_ascending() {
+    for (after, directory) in [("/etc", ""), ("/etc/sub", "/etc")] {
+        let mut fs = fixture();
+        fs.add("/etc", "sub", FileType::Dir, b"");
+        fs.fail_listing_after(after);
+        let vol = Volume::new(fs);
+        let err = read_tree(&vol, "/").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.path(), Some(directory.as_bytes()));
+        assert_eq!(vol.into_inner().ok().unwrap().open_nodes(), 1);
+    }
 }
 
 #[test]

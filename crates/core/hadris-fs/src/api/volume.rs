@@ -1,7 +1,7 @@
 use super::super::lock::{Guard, Lock};
 use super::filesystem::FileSystem;
 use super::handle::{File, ReadDir, WalkDir};
-use super::paths::{cancelled, components, resolve_parent, split_parent, write_all_at};
+use super::paths::{check_directory, components, skip_lexical, split_parent, write_all_at};
 use crate::{
     DirCursor, DirEntry, ErrorKind, FsResult, Metadata, Name, NodeId, OpenMode, OpenOptions,
     PathError, RenameMode, Resolve, SetAttr,
@@ -421,11 +421,8 @@ impl<F: FileSystem> Volume<F> {
                 return;
             }
         }
-        let mut pending = self.shared.pending.lock();
-        if close {
-            pending.push_back(Pending::Close(node));
-        }
-        pending.push_back(Pending::Forget(node));
+        let mut held = self.hold(node);
+        held.open = close;
     }
 
     /// Guards the pin of `node` while a call on this volume awaits.
@@ -462,8 +459,7 @@ impl<F: FileSystem> Volume<F> {
                 return Err(ErrorKind::ReadOnly.into());
             }
             let node = if options.is_create() || options.is_create_new() {
-                let (dir, name) = resolve_parent(&mut *fs, path, how).await?;
-                let dir = self.hold(dir);
+                let (dir, name) = self.hold_parent(&mut *fs, path).await?;
                 let found = match fs.lookup(dir.node(), name).await {
                     Ok(node) if options.is_create_new() => {
                         fs.forget(node, 1);
@@ -610,18 +606,9 @@ impl<F: FileSystem> Volume<F> {
         watched!(self, {
             let path = path.as_ref();
             let mut fs = self.enter().await?;
-            let node = self.hold(fs.resolve(path, self.shared.resolve).await?);
-            match fs.stat(node.node()).await {
-                Ok(meta) if meta.file_type().is_dir() => {
-                    let node = node.keep();
-                    drop(fs);
-                    Ok(WalkDir::new(self.clone(), node, path))
-                }
-                other => {
-                    node.forget(&mut *fs);
-                    Err(other.err().unwrap_or_else(|| ErrorKind::NotADirectory.into()))
-                }
-            }
+            let node = self.resolve_directory(&mut *fs, path).await?;
+            drop(fs);
+            Ok(WalkDir::new(self.clone(), node, path))
         })
     }
 
@@ -664,19 +651,24 @@ impl<F: FileSystem> Volume<F> {
     pub async fn read_dir(&self, path: impl AsRef<[u8]>) -> FsResult<ReadDir<F>, F::DeviceError> {
         watched!(self, {
             let mut fs = self.enter().await?;
-            let node = self.hold(fs.resolve(path.as_ref(), self.shared.resolve).await?);
-            match fs.stat(node.node()).await {
-                Ok(meta) if meta.file_type().is_dir() => {
-                    let node = node.keep();
-                    drop(fs);
-                    Ok(ReadDir::new(self.clone(), node))
-                }
-                other => {
-                    node.forget(&mut *fs);
-                    Err(other.err().unwrap_or_else(|| ErrorKind::NotADirectory.into()))
-                }
-            }
+            let node = self.resolve_directory(&mut *fs, path.as_ref()).await?;
+            drop(fs);
+            Ok(ReadDir::new(self.clone(), node))
         })
+    }
+
+    async fn resolve_directory(&self, fs: &mut F, path: &[u8]) -> FsResult<NodeId, F::DeviceError> {
+        let node = self.hold(fs.resolve(path, self.shared.resolve).await?);
+        if let Err(error) = check_directory(fs, node.node()).await {
+            node.forget(fs);
+            return Err(error);
+        }
+        Ok(node.keep())
+    }
+
+    async fn hold_parent<'p>(&self, fs: &mut F, path: &'p [u8]) -> FsResult<(Held<'_>, &'p Name), F::DeviceError> {
+        let (parent, name) = split_parent(path)?;
+        Ok((self.hold(fs.resolve(parent, self.shared.resolve).await?), name))
     }
 
     /// The target of the symlink at `path`.
@@ -704,8 +696,7 @@ impl<F: FileSystem> Volume<F> {
     pub async fn create_dir(&self, path: impl AsRef<[u8]>) -> FsResult<(), F::DeviceError> {
         watched!(self, {
             let mut fs = self.enter().await?;
-            let (dir, name) = resolve_parent(&mut *fs, path.as_ref(), self.shared.resolve).await?;
-            let dir = self.hold(dir);
+            let (dir, name) = self.hold_parent(&mut *fs, path.as_ref()).await?;
             let made = fs.mkdir(dir.node(), name, &SetAttr::new()).await;
             dir.forget(&mut *fs);
             fs.forget(made?, 1);
@@ -735,11 +726,7 @@ impl<F: FileSystem> Volume<F> {
     pub async fn remove_file(&self, path: impl AsRef<[u8]>) -> FsResult<(), F::DeviceError> {
         watched!(self, {
             let mut fs = self.enter().await?;
-            let (dir, name) = resolve_parent(&mut *fs, path.as_ref(), self.shared.resolve).await?;
-            let dir = self.hold(dir);
-            let removed = fs.unlink(dir.node(), name).await;
-            dir.forget(&mut *fs);
-            removed
+            self.remove_entry(&mut *fs, path.as_ref(), false).await
         })
     }
 
@@ -752,12 +739,19 @@ impl<F: FileSystem> Volume<F> {
     pub async fn remove_dir(&self, path: impl AsRef<[u8]>) -> FsResult<(), F::DeviceError> {
         watched!(self, {
             let mut fs = self.enter().await?;
-            let (dir, name) = resolve_parent(&mut *fs, path.as_ref(), self.shared.resolve).await?;
-            let dir = self.hold(dir);
-            let removed = fs.rmdir(dir.node(), name).await;
-            dir.forget(&mut *fs);
-            removed
+            self.remove_entry(&mut *fs, path.as_ref(), true).await
         })
+    }
+
+    async fn remove_entry(&self, fs: &mut F, path: &[u8], directory: bool) -> FsResult<(), F::DeviceError> {
+        let (dir, name) = self.hold_parent(fs, path).await?;
+        let removed = if directory {
+            fs.rmdir(dir.node(), name).await
+        } else {
+            fs.unlink(dir.node(), name).await
+        };
+        dir.forget(fs);
+        removed
     }
 
     /// Removes the directory at `path` and everything in it. A symlink at
@@ -777,19 +771,14 @@ impl<F: FileSystem> Volume<F> {
             split_parent(path)?;
             let mut fs = self.enter().await?;
             let node = self.hold(fs.resolve(path, no_follow(how)).await?);
-            let emptied = match fs.stat(node.node()).await {
-                Ok(meta) if !meta.file_type().is_dir() => Err(ErrorKind::NotADirectory.into()),
-                Ok(_) if node.node() == fs.root() => Err(ErrorKind::InvalidInput.into()),
-                Ok(_) => empty_dir(&mut *fs, &self.shared.pending, node.node()).await,
+            let emptied = match check_directory(&mut *fs, node.node()).await {
+                Ok(()) if node.node() == fs.root() => Err(ErrorKind::InvalidInput.into()),
+                Ok(()) => empty_dir(&mut *fs, &self.shared.pending, node.node()).await,
                 Err(err) => Err(err),
             };
             node.forget(&mut *fs);
             emptied?;
-            let (dir, name) = resolve_parent(&mut *fs, path, how).await?;
-            let dir = self.hold(dir);
-            let removed = fs.rmdir(dir.node(), name).await;
-            dir.forget(&mut *fs);
-            removed
+            self.remove_entry(&mut *fs, path, true).await
         })
     }
 
@@ -802,13 +791,10 @@ impl<F: FileSystem> Volume<F> {
     /// An I/O failure may leave partial changes.
     pub async fn rename(&self, from: impl AsRef<[u8]>, to: impl AsRef<[u8]>) -> FsResult<(), F::DeviceError> {
         watched!(self, {
-            let how = self.shared.resolve;
             let mut fs = self.enter().await?;
-            let (from_dir, from_name) = resolve_parent(&mut *fs, from.as_ref(), how).await?;
-            let from_dir = self.hold(from_dir);
-            let moved = match resolve_parent(&mut *fs, to.as_ref(), how).await {
+            let (from_dir, from_name) = self.hold_parent(&mut *fs, from.as_ref()).await?;
+            let moved = match self.hold_parent(&mut *fs, to.as_ref()).await {
                 Ok((to_dir, to_name)) => {
-                    let to_dir = self.hold(to_dir);
                     let moved = fs
                         .rename(from_dir.node(), from_name, to_dir.node(), to_name, RenameMode::Replace)
                         .await;
@@ -920,11 +906,10 @@ async fn empty_dir<F: FileSystem + ?Sized>(
     pending: &spin::Mutex<VecDeque<Pending>>,
     top: NodeId,
 ) -> FsResult<(), F::DeviceError> {
-    let mut stack: Vec<(Held<'_>, Vec<u8>)> = Vec::new();
-    let mut cursors = alloc::vec![DirCursor::START];
+    let mut stack: Vec<(Held<'_>, DirCursor, Vec<u8>)> = Vec::new();
+    let mut top_cursor = DirCursor::START;
     let result = loop {
-        let dir = stack.last().map_or(top, |(node, _)| node.node());
-        let at = cursors.last_mut().expect("one cursor per listed directory");
+        let (dir, at) = stack.last_mut().map_or((top, &mut top_cursor), |(node, at, _)| (node.node(), at));
         let entry = match fs.readdir(dir, *at).await {
             Ok(entry) => entry,
             Err(err) => break Err(err),
@@ -935,38 +920,34 @@ async fn empty_dir<F: FileSystem + ?Sized>(
             *at = DirCursor::START;
             continue;
         }
-        match entry {
+        let removed = match entry {
             Some(entry) if entry.file_type().is_dir() => match fs.lookup(dir, entry.name()).await {
-                Ok(child) if child == top || stack.iter().any(|(node, _)| node.node() == child) => {
+                Ok(child) if child == top || stack.iter().any(|(node, ..)| node.node() == child) => {
                     fs.forget(child, 1);
                     break Err(ErrorKind::Corrupt.into());
                 }
                 Ok(child) => {
-                    stack.push((Held::new(pending, child), entry.name().as_bytes().to_vec()));
-                    cursors.push(DirCursor::START);
+                    stack.push((Held::new(pending, child), DirCursor::START, entry.name().as_bytes().to_vec()));
+                    continue;
                 }
                 Err(err) => break Err(err),
             },
-            Some(entry) => {
-                if let Err(err) = fs.unlink(dir, entry.name()).await {
-                    break Err(err);
-                }
-            }
+            Some(entry) => fs.unlink(dir, entry.name()).await,
             None => {
-                let Some((node, name)) = stack.pop() else {
+                let Some((node, _, name)) = stack.pop() else {
                     break Ok(());
                 };
-                cursors.pop();
-                let parent = stack.last().map_or(top, |(node, _)| node.node());
+                let parent = stack.last().map_or(top, |(node, ..)| node.node());
                 let removed = fs.rmdir(parent, Name::new(&name)).await;
                 node.forget(fs);
-                if let Err(err) = removed {
-                    break Err(err);
-                }
+                removed
             }
+        };
+        if let Err(err) = removed {
+            break Err(err);
         }
     };
-    for (node, _) in stack {
+    for (node, ..) in stack {
         node.forget(fs);
     }
     result
@@ -983,20 +964,14 @@ async fn create_dir_all<F: FileSystem + ?Sized>(
     let mut current = Held::new(pending, fs.root());
     let mut rest = components(path);
     let mut prefix = Vec::new();
-    let mut result = Ok(());
     while let Some(component) = rest.next() {
         prefix.push(b'/');
         prefix.extend_from_slice(component);
-        if component == b"." {
+        if component == b"." || (how == Resolve::Lexical && skip_lexical(component, rest.clone())) {
             continue;
         }
         let next = if component == b".." {
-            if how == Resolve::Lexical {
-                continue;
-            }
             fs.parent(current.node()).await
-        } else if how == Resolve::Lexical && cancelled(rest.clone()) {
-            continue;
         } else {
             let name = Name::new(component);
             match fs.lookup(current.node(), name).await {
@@ -1013,20 +988,13 @@ async fn create_dir_all<F: FileSystem + ?Sized>(
         };
         current.forget(fs);
         current = Held::new(pending, next?);
-        match fs.stat(current.node()).await {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => {
-                result = Err(ErrorKind::NotADirectory.into());
-                break;
-            }
-            Err(err) => {
-                result = Err(err);
-                break;
-            }
+        if let Err(err) = check_directory(fs, current.node()).await {
+            current.forget(fs);
+            return Err(err);
         }
     }
     current.forget(fs);
-    result
+    Ok(())
 }
 
 }

@@ -294,6 +294,67 @@ fn named_streams_are_listed_and_read() {
 }
 
 #[test]
+fn named_nonresident_stream_reads_initialized_bytes_and_zero_tail() {
+    let mut image = base_image();
+    let alternate = non_resident(
+        raw::ATTR_DATA,
+        &utf16("extra"),
+        0,
+        8,
+        3,
+        &[0x11, 0x01, BIN_LCN as u8, 0],
+    );
+    let attrs = [
+        named(5, "HELLO.TXT", false),
+        resident(raw::ATTR_DATA, &[], b"hello"),
+        alternate,
+    ];
+    put(&mut image, 16, &file_record(FILE, &attrs));
+
+    let mut fs = open(image);
+    let node = fs.lookup(fs.root(), name("HELLO.TXT")).unwrap();
+    let mut buf = [0xEE; 8];
+    let n = fs.read_stream_at(node, "EXTRA", 1, &mut buf).unwrap();
+    assert_eq!(n, 7);
+    assert_eq!(buf, [b'i', b'n', 0, 0, 0, 0, 0, 0xEE]);
+}
+
+#[test]
+fn attribute_list_uses_raw_names_to_read_named_streams() {
+    let mut image = base_image();
+    let malformed = [b'R', 0, 0, 0xd8];
+    let mut attributes = list_entry(raw::ATTR_FILE_NAME, &[], 0, 16, 1);
+    attributes.extend(list_entry(raw::ATTR_DATA, &[], 0, 16, 2));
+    attributes.extend(list_entry(raw::ATTR_DATA, &utf16("extra"), 0, 22, 1));
+    attributes.extend(list_entry(raw::ATTR_DATA, &malformed, 0, 22, 2));
+    let base = [
+        resident(raw::ATTR_ATTRIBUTE_LIST, &[], &attributes),
+        with_id(named(5, "HELLO.TXT", false), 1),
+        with_id(resident(raw::ATTR_DATA, &[], b"hello"), 2),
+    ];
+    let extension = [
+        with_id(resident(raw::ATTR_DATA, &utf16("extra"), b"extra"), 1),
+        with_id(resident(raw::ATTR_DATA, &malformed, b"kept"), 2),
+    ];
+    put(&mut image, 16, &file_record(FILE, &base));
+    put(&mut image, 22, &file_record(FILE, &extension));
+
+    let mut fs = open(image);
+    let node = fs.lookup(fs.root(), name("HELLO.TXT")).unwrap();
+    let mut streams = Vec::new();
+    fs.streams(node, |name, len| streams.push((name.to_owned(), len)))
+        .unwrap();
+    assert_eq!(
+        streams,
+        [("extra".to_owned(), 5), ("R\u{fffd}".to_owned(), 4)]
+    );
+    let mut buf = [0; 5];
+    let len = fs.read_stream_at(node, "r\u{fffd}", 0, &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"kept");
+    assert_eq!(fs.read_to_vec("/HELLO.TXT").unwrap(), b"hello");
+}
+
+#[test]
 fn stats_count_free_clusters() {
     let mut fs = open(base_image());
     let stats = fs.statfs().unwrap();
@@ -411,6 +472,26 @@ fn cursors_resume_across_index_blocks() {
     assert!(fs.readdir(sub, end).unwrap().is_none());
     assert!(fs.readdir(sub, end).unwrap().is_none());
     assert!(end.into_raw() <= DirCursor::MAX_RAW);
+}
+
+#[test]
+fn cursors_in_unused_index_blocks_resume_at_the_next_block_start() {
+    let mut fs = open(allocation_image(1024, &[0x02], None));
+    let dir = fs.lookup(fs.root(), name("SUBDIR")).unwrap();
+    let cursor = DirCursor::from_raw((1 << 16) | 0xfffe);
+    let entry = fs.readdir(dir, cursor).unwrap().unwrap();
+    assert_eq!(entry.name().as_bytes(), b"UNUSED.TXT");
+    assert_eq!(entry.next_cursor().into_raw() >> 16, 2);
+    assert_eq!(fs.lookup(dir, name("unused.txt")).unwrap(), entry.node());
+    assert_eq!(
+        fs.lookup(dir, name("A.TXT")).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs.readdir(dir, cursor).unwrap().unwrap().node(),
+        entry.node()
+    );
+    assert!(fs.readdir(dir, entry.next_cursor()).unwrap().is_none());
 }
 
 #[test]
@@ -795,6 +876,28 @@ fn attribute_list_gaps_fail() {
         fs.read(bin, 1024, &mut buf).unwrap_err().kind(),
         ErrorKind::Corrupt
     );
+}
+
+#[test]
+fn duplicate_attribute_list_offsets_fail_before_reading_payload() {
+    let (image, _) = listed_image(0);
+    let mut fs = open(image.clone());
+    let file = fs.lookup(fs.root(), name("BIN.DAT")).unwrap();
+    let mut buf = [0xa5; 8];
+    let error = fs.read(file, 0, &mut buf).unwrap_err();
+    assert_eq!(Detail::of(&error), Some(Detail::AttributeList));
+    assert_eq!(buf, [0xa5; 8]);
+
+    #[cfg(feature = "async")]
+    block_on(async {
+        let mut fs = hadris_ntfs::async_::NtfsFs::mount(device(image), MountOptions::new())
+            .await
+            .unwrap();
+        let file = fs.lookup(fs.root(), name("BIN.DAT")).await.unwrap();
+        let error = fs.read(file, 0, &mut buf).await.unwrap_err();
+        assert_eq!(Detail::of(&error), Some(Detail::AttributeList));
+        assert_eq!(buf, [0xa5; 8]);
+    });
 }
 
 #[test]

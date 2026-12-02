@@ -1,21 +1,14 @@
 use super::directory::{emit_records, layout_records, place_areas};
 use super::{
-    BACKUP_GPT_SECTORS, CATALOG, FileKind, MAX_EXTENT, PADDING_BLOCKS, PathTableLocation, Plan,
-    PlanResult, Planner, Region, SECTOR, block_of, too_large,
+    BACKUP_GPT_SECTORS, CATALOG, MAX_EXTENT, PADDING_BLOCKS, PathTableLocation, Plan, PlanResult,
+    Planner, Region, SECTOR, block_of, too_large,
 };
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, btree_map::Entry};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::options::{Hybrid, PartitionScheme};
 use hadris_iso_raw::{FileFlags, SECTOR_SIZE};
-
-struct PlacedFile {
-    block: u64,
-    node: usize,
-    path: Vec<u8>,
-    len: u64,
-}
 
 impl Planner<'_> {
     #[cfg_attr(
@@ -34,9 +27,9 @@ impl Planner<'_> {
         }
         let mut cursor = first * SECTOR;
 
-        let mut placed = self.prepare_file_extents(&files)?;
+        let pending = self.prepare_file_extents(&files)?;
         self.place_directories(&order, &mut cursor)?;
-        let file_regions = self.place_files(&files, &mut placed, &mut cursor)?;
+        self.place_files(&pending, &mut cursor)?;
 
         let mut directory_names = vec![vec![None; self.dirs.len()]; self.trees.len()];
         let mut regions = Vec::new();
@@ -90,16 +83,10 @@ impl Planner<'_> {
                 *info = index.and_then(|index| appended_infos.get(&index).copied());
             }
         }
-        for PlacedFile {
-            block,
-            node,
-            path,
-            len,
-        } in file_regions
-        {
+        for (file, node, len) in pending.into_iter().filter(|&(_, node, _)| node != CATALOG) {
             regions.push(Region::File {
-                block,
-                path,
+                block: u64::from(self.extents[&node][0].0),
+                path: self.files[file].path.clone(),
                 len,
                 info: infos.get(&node).copied(),
             });
@@ -224,43 +211,43 @@ impl Planner<'_> {
         })
     }
 
-    fn prepare_file_extents(&mut self, files: &[usize]) -> PlanResult<BTreeSet<usize>> {
-        let mut placed = BTreeSet::new();
+    fn prepare_file_extents(&mut self, files: &[usize]) -> PlanResult<Vec<(usize, usize, u64)>> {
+        let mut pending = Vec::new();
         for &file in files {
-            let f = &self.files[file];
-            let (key, len) = match f.kind {
-                FileKind::Data { node, len } => (node, len),
-                FileKind::Catalog { len } => (CATALOG, len),
-                _ => continue,
+            let Some((key, len)) = self.files[file].kind.extent_key_and_len() else {
+                continue;
             };
-            if len == 0 || self.extents.contains_key(&key) {
+            if len == 0 {
                 continue;
             }
-            let mut extents = Vec::new();
-            match self
+            let Entry::Vacant(entry) = self.extents.entry(key) else {
+                continue;
+            };
+            let extents = match self
                 .contents
                 .get(&key)
                 .and_then(|info| info.stored.as_ref())
             {
-                Some(stored) => {
-                    for extent in stored {
-                        extents.push((block_of(extent.offset())?, extent.len()));
-                    }
-                    placed.insert(key);
-                }
+                Some(stored) => stored
+                    .iter()
+                    .map(|extent| Ok((block_of(extent.offset())?, extent.len())))
+                    .collect::<PlanResult<_>>()?,
                 None => {
+                    pending.push((file, key, len));
+                    let mut extents = Vec::new();
                     let mut remaining = len;
                     while remaining > 0 {
                         let chunk = remaining.min(MAX_EXTENT);
                         extents.push((0, chunk));
                         remaining -= chunk;
                     }
+                    extents
                 }
-            }
-            self.extents.insert(key, extents);
+            };
+            entry.insert(extents);
         }
 
-        Ok(placed)
+        Ok(pending)
     }
 
     fn place_directories(&mut self, order: &[usize], cursor: &mut u64) -> PlanResult<()> {
@@ -281,45 +268,14 @@ impl Planner<'_> {
         Ok(())
     }
 
-    fn place_files(
-        &mut self,
-        files: &[usize],
-        placed: &mut BTreeSet<usize>,
-        cursor: &mut u64,
-    ) -> PlanResult<Vec<PlacedFile>> {
-        let mut file_regions = Vec::new();
-        for &file in files {
-            let f = &self.files[file];
-            let (key, len) = match f.kind {
-                FileKind::Data { node, len } => (node, len),
-                FileKind::Catalog { len } => (CATALOG, len),
-                _ => continue,
-            };
-            if len == 0 || !placed.insert(key) {
-                continue;
-            }
-            let mut extents = Vec::new();
-            let mut remaining = len;
-            let mut at = cursor.div_ceil(SECTOR) * SECTOR;
-            let first = at;
-            while remaining > 0 {
-                let chunk = remaining.min(MAX_EXTENT);
-                extents.push((block_of(at)?, chunk));
-                at += chunk;
-                remaining -= chunk;
-            }
-            *cursor = at;
-            self.extents.insert(key, extents);
-            if key != CATALOG {
-                file_regions.push(PlacedFile {
-                    block: first / SECTOR,
-                    node: key,
-                    path: f.path.clone(),
-                    len,
-                });
+    fn place_files(&mut self, pending: &[(usize, usize, u64)], cursor: &mut u64) -> PlanResult<()> {
+        for &(_, key, _) in pending {
+            *cursor = cursor.div_ceil(SECTOR) * SECTOR;
+            for (block, len) in self.extents.get_mut(&key).expect("prepared file extents") {
+                *block = block_of(*cursor)?;
+                *cursor += *len;
             }
         }
-
-        Ok(file_regions)
+        Ok(())
     }
 }

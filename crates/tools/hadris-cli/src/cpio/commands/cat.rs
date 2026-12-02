@@ -6,9 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use hadris_cpio::sync::CpioReader;
 use hadris_fs::FileType;
-use hadris_io::sync::Read;
 
-use super::{GroupKey, Input, for_each_entry, link_key, reader};
+use super::{GroupKey, Input, archive_file, entry_chunks, for_each_entry, link_key, reader};
 
 /// Where entry data is: offset and length in the archive file, or in the
 /// spool when the archive is standard input.
@@ -67,11 +66,9 @@ pub fn cat(archive: PathBuf, path: &str) -> Result<()> {
 /// A reader of the archive at `archive`, or of standard input for `-`,
 /// and, when it is a regular file, another handle to the file it reads.
 fn open(archive: &Path) -> Result<(CpioReader<Input>, Option<File>)> {
-    if archive.as_os_str() == "-" {
+    let Some(file) = archive_file(archive)? else {
         return Ok((reader(Box::new(io::stdin())), None));
-    }
-    let file = File::open(archive)
-        .with_context(|| format!("Failed to open archive: {}", archive.display()))?;
+    };
     let is_file = file
         .metadata()
         .with_context(|| format!("Failed to open archive: {}", archive.display()))?
@@ -107,15 +104,11 @@ fn append(
     let start = spool
         .seek(SeekFrom::End(0))
         .context("Failed to write a temporary file")?;
-    loop {
-        let read = entry.read(buf).context("Failed to read entry data")?;
-        if read == 0 {
-            break;
-        }
+    entry_chunks(entry, buf, "Failed to read entry data", |chunk| {
         spool
-            .write_all(&buf[..read])
-            .context("Failed to write a temporary file")?;
-    }
+            .write_all(chunk)
+            .context("Failed to write a temporary file")
+    })?;
     let end = spool
         .stream_position()
         .context("Failed to write a temporary file")?;

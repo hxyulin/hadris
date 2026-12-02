@@ -700,6 +700,32 @@ fn ext_ad(length: u32, recorded: u32, information: u32, kind: u32, block: u64) -
 }
 
 #[test]
+fn files_with_short_allocation_lists_report_corruption() {
+    let (base, icb, data, _) = volume();
+    let endings: [&[u8]; 2] = [&[], &[0; 8]];
+    for last in endings {
+        let mut bytes = base.clone();
+        let mut ads = ad(2048, 0, data).to_vec();
+        ads.extend_from_slice(last);
+        set_ads(&mut bytes, icb, 0, 4096, &ads);
+        let mut udf = open(bytes);
+        let node = udf.resolve_path("/f.bin").unwrap();
+        let mut extents = [hadris_fs::Extent::new(0, 0); 2];
+        for failure in [
+            udf.read_to_vec("/f.bin").unwrap_err(),
+            udf.extents(node, 0, &mut extents).unwrap_err(),
+        ] {
+            assert_eq!(failure.kind(), hadris_fs::ErrorKind::Corrupt);
+            assert_eq!(
+                failure.detail().and_then(hadris_udf::Detail::from_code),
+                Some(hadris_udf::Detail::AllocationDescriptor)
+            );
+        }
+        assert_eq!(extents[0], hadris_fs::Extent::new(data * 2048, 2048));
+    }
+}
+
+#[test]
 fn extended_allocations_use_information_lengths() {
     let (base, icb, data, free) = volume();
     for kind in 0..=2 {

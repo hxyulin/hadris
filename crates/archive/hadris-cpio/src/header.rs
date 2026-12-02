@@ -148,11 +148,7 @@ pub(crate) fn decode(format: Format, bytes: &[u8]) -> Option<Header> {
 
 /// Padding after the header and name of an entry.
 pub(crate) fn name_padding(format: Format, namesize: usize) -> usize {
-    match format {
-        Format::Odc => 0,
-        Format::Binary => namesize % 2,
-        _ => (4 - (NEWC_HEADER_LEN + namesize) % 4) % 4,
-    }
+    data_padding(format, header_len(format) as u64 + namesize as u64)
 }
 
 /// Padding after the data of an entry.

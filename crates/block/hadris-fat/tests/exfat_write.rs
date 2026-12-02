@@ -315,7 +315,12 @@ fn directories_grow_across_clusters() {
 fn contiguous_files_grow_into_chains() {
     let mut fs = common::small(8 << 20, 512);
     let root = fs.root();
-    for (text, len) in [("grow.bin", 3000), ("shrink.bin", 5000), ("gone.bin", 2000)] {
+    let grow_size = 3_000 + 128 * 512; // The chain spans more than one FAT block.
+    for (text, len) in [
+        ("grow.bin", grow_size),
+        ("shrink.bin", 5000),
+        ("gone.bin", 2000),
+    ] {
         let node = common::write(&mut fs, root, text, &common::payload(len, 1));
         fs.forget(node, 1);
     }
@@ -329,8 +334,8 @@ fn contiguous_files_grow_into_chains() {
     let mut fs = common::mount(&image);
     let before = free(&mut fs);
     let grow = fs.resolve_path("/grow.bin").unwrap();
-    common::append(&mut fs, grow, 3000, &common::payload(4000, 2));
-    let mut expected = common::payload(3000, 1);
+    common::append(&mut fs, grow, grow_size as u64, &common::payload(4000, 2));
+    let mut expected = common::payload(grow_size, 1);
     expected.extend(common::payload(4000, 2));
     assert_eq!(read_all(&mut fs, grow), expected);
     fs.forget(grow, 1);

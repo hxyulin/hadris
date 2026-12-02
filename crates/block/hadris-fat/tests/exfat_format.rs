@@ -26,12 +26,18 @@ fn formats_every_sector_size() {
             let root = fs.root();
             let node = common::write_any(&mut fs, root, "a.txt", b"sector");
             fs.forget(node, 1);
+            let serial = geometry.volume_serial() ^ u32::MAX;
+            fs.set_volume_serial(serial).unwrap();
             fs.sync().unwrap();
             let image = fs.into_inner().into_inner();
             assert_eq!(1usize << image[108], sector as usize);
             let mut fs =
                 ExFatFs::mount(common::device(image.clone(), block), MountOptions::new()).unwrap();
             assert_eq!(fs.read_to_vec("/A.TXT").unwrap(), b"sector");
+            assert_eq!(fs.info().volume_serial(), serial);
+            let backup =
+                ExFatFs::mount(fs.into_inner(), MountOptions::new().backup_boot()).unwrap();
+            assert_eq!(backup.info().volume_serial(), serial);
             fsck(&image, &format!("{sector}-byte sectors"));
         }
     }

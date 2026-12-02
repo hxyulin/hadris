@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, btree_map};
 
 use hadris_fs::{ErrorKind, Name, NodeId, OpenMode};
 
@@ -66,11 +66,19 @@ impl<V> Table<V> {
         self.nodes.get(&id).map(|entry| &entry.value)
     }
 
+    pub(crate) fn get_linked(&self, id: NodeId) -> Result<Option<&V>, ErrorKind> {
+        match self.nodes.get(&id) {
+            Some(entry) if entry.unlinked => Err(ErrorKind::NotFound),
+            entry => Ok(entry.map(|entry| &entry.value)),
+        }
+    }
+
     pub(crate) fn get_mut(&mut self, id: NodeId) -> Option<&mut V> {
         self.nodes.get_mut(&id).map(|entry| &mut entry.value)
     }
 
     /// The pin count of `id`, 0 when absent.
+    #[cfg(test)]
     pub(crate) fn pins(&self, id: NodeId) -> u32 {
         self.nodes.get(&id).map_or(0, |entry| entry.pins)
     }
@@ -79,8 +87,7 @@ impl<V> Table<V> {
     pub(crate) fn find(&self, mut pred: impl FnMut(NodeId, &V) -> bool) -> Option<NodeId> {
         self.nodes
             .iter()
-            .find(|(id, entry)| pred(**id, &entry.value))
-            .map(|(id, _)| *id)
+            .find_map(|(&id, entry)| pred(id, &entry.value).then_some(id))
     }
 
     /// The first entry with an id in `from..=to` for which `pred` holds.
@@ -95,8 +102,7 @@ impl<V> Table<V> {
         }
         self.nodes
             .range(from..=to)
-            .find(|(id, entry)| pred(**id, &entry.value))
-            .map(|(id, _)| *id)
+            .find_map(|(&id, entry)| pred(id, &entry.value).then_some(id))
     }
 
     pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(NodeId, &mut V)) {
@@ -116,17 +122,19 @@ impl<V> Table<V> {
             dir,
             value,
         };
-        if let Some(old) = self.nodes.get_mut(&id) {
-            *old = Entry {
-                pins: old.pins,
-                ..entry
-            };
-            return Ok(());
+        let full = self.limit.is_some_and(|limit| self.nodes.len() >= limit);
+        match self.nodes.entry(id) {
+            btree_map::Entry::Occupied(mut old) => {
+                old.insert(Entry {
+                    pins: old.get().pins,
+                    ..entry
+                });
+            }
+            btree_map::Entry::Vacant(_) if full => return Err(ErrorKind::LimitExceeded),
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+            }
         }
-        if self.limit.is_some_and(|limit| self.nodes.len() >= limit) {
-            return Err(ErrorKind::LimitExceeded);
-        }
-        self.nodes.insert(id, entry);
         Ok(())
     }
 
@@ -137,74 +145,51 @@ impl<V> Table<V> {
         Some(entry.pins)
     }
 
-    /// Drops a pin and returns the remaining count, or `None` when absent.
-    /// The entry goes at zero.
-    pub(crate) fn unpin(&mut self, id: NodeId) -> Option<u32> {
-        let entry = self.nodes.get_mut(&id)?;
-        entry.pins = entry.pins.saturating_sub(1);
-        let pins = entry.pins;
-        if pins == 0 {
-            self.nodes.remove(&id);
-        }
-        Some(pins)
+    fn release_pins(&mut self, id: NodeId, release: impl FnOnce(&mut Entry<V>)) -> Option<V> {
+        let btree_map::Entry::Occupied(mut slot) = self.nodes.entry(id) else {
+            return None;
+        };
+        release(slot.get_mut());
+        (slot.get().pins == 0).then(|| slot.remove().value)
     }
 
     pub(crate) fn remove(&mut self, id: NodeId) -> Option<V> {
         self.nodes.remove(&id).map(|entry| entry.value)
     }
 
-    pub(crate) fn is_dirty(&self, id: NodeId) -> bool {
-        self.nodes.get(&id).is_some_and(|entry| entry.dirty)
-    }
-
-    pub(crate) fn is_unlinked(&self, id: NodeId) -> bool {
-        self.nodes.get(&id).is_some_and(|entry| entry.unlinked)
+    pub(crate) fn get_dirty(&self, id: NodeId) -> Option<&V> {
+        self.nodes
+            .get(&id)
+            .filter(|entry| entry.dirty)
+            .map(|entry| &entry.value)
     }
 
     pub(crate) fn first_dirty(&self) -> Option<NodeId> {
         self.nodes
             .iter()
-            .find(|(_, entry)| entry.dirty)
-            .map(|(id, _)| *id)
-    }
-
-    /// Pins held by callers, not counting the driver's own pin on a dirty
-    /// node.
-    pub(crate) fn user_pins(&self, id: NodeId) -> u32 {
-        let dirty = self.is_dirty(id);
-        self.pins(id).saturating_sub(dirty as u32)
+            .find_map(|(&id, entry)| entry.dirty.then_some(id))
     }
 
     pub(crate) fn is_open(&self, id: NodeId) -> bool {
         self.nodes.get(&id).is_some_and(|entry| entry.opens > 0)
     }
 
-    /// Marks a node dirty, taking the driver's pin on it the first time.
-    pub(crate) fn mark_dirty(&mut self, id: NodeId) {
-        let fresh = match self.nodes.get_mut(&id) {
-            Some(node) if !node.dirty => {
-                node.dirty = true;
-                true
+    /// Updates a node and takes the driver's pin if it was clean.
+    pub(crate) fn update_dirty(&mut self, id: NodeId, update: impl FnOnce(&mut V)) {
+        if let Some(entry) = self.nodes.get_mut(&id) {
+            update(&mut entry.value);
+            if !core::mem::replace(&mut entry.dirty, true) {
+                entry.pins = entry.pins.saturating_add(1);
             }
-            _ => false,
-        };
-        if fresh {
-            self.pin(id);
         }
     }
 
-    /// Marks a node written, dropping the driver's pin on a dirty one.
-    pub(crate) fn clean(&mut self, id: NodeId) {
-        let was_dirty = match self.nodes.get_mut(&id) {
-            Some(node) if node.dirty => {
-                node.dirty = false;
-                true
-            }
-            _ => false,
-        };
-        if was_dirty {
-            self.unpin(id);
-        }
+    /// Drops the driver's dirty pin and returns the state if it was the last pin.
+    pub(crate) fn clean(&mut self, id: NodeId) -> Option<V> {
+        self.release_pins(id, |entry| {
+            let was_dirty = core::mem::take(&mut entry.dirty);
+            entry.pins = entry.pins.saturating_sub(u32::from(was_dirty));
+        })
     }
 
     /// Marks a removed node unlinked and returns its format state for cleanup
@@ -247,17 +232,15 @@ impl<V> Table<V> {
         }
     }
 
-    /// Drops `count` caller pins of a node; the root is ignored. A removed
-    /// node leaves the table with its last pin.
-    pub(crate) fn forget(&mut self, id: NodeId, count: u64) {
+    /// Drops up to `count` caller pins and returns the state on the last pin.
+    pub(crate) fn forget(&mut self, id: NodeId, count: u64) -> Option<V> {
         if id == ROOT {
-            return;
+            return None;
         }
-        for _ in 0..count.min(u64::from(self.user_pins(id))) {
-            if self.unpin(id) == Some(0) {
-                break;
-            }
-        }
+        self.release_pins(id, |entry| {
+            let caller_pins = entry.pins.saturating_sub(u32::from(entry.dirty));
+            entry.pins -= count.min(u64::from(caller_pins)) as u32;
+        })
     }
 }
 
@@ -278,16 +261,30 @@ mod tests {
     fn dirty_nodes_hold_one_driver_pin() {
         let mut table = Table::new(None);
         table.insert(id(2), State::default(), false).unwrap();
-        table.mark_dirty(id(2));
-        table.mark_dirty(id(2));
+        table.update_dirty(id(2), |_| {});
+        table.update_dirty(id(2), |_| {});
         assert_eq!(table.pins(id(2)), 2);
-        assert_eq!(table.user_pins(id(2)), 1);
-        table.forget(id(2), 5);
+        assert_eq!(table.forget(id(2), 5), None);
         assert_eq!(table.pins(id(2)), 1);
-        assert!(table.is_dirty(id(2)));
-        table.clean(id(2));
-        table.clean(id(2));
+        assert!(table.get_dirty(id(2)).is_some());
+        assert_eq!(table.clean(id(2)), Some(State::default()));
+        assert_eq!(table.clean(id(2)), None);
         assert_eq!(table.get(id(2)), None);
+    }
+
+    #[test]
+    fn bulk_forget_preserves_the_driver_pin_at_saturation() {
+        let node = id(2);
+        let mut table = Table::new(None);
+        table.insert(node, State { entry: 64 }, false).unwrap();
+        table.nodes.get_mut(&node).unwrap().pins = u32::MAX;
+        table.update_dirty(node, |state| state.entry = 96);
+        assert_eq!(table.pins(node), u32::MAX);
+        assert_eq!(table.forget(node, u64::from(u32::MAX - 2)), None);
+        assert_eq!(table.pins(node), 2);
+        assert_eq!(table.forget(node, u64::MAX), None);
+        assert_eq!(table.clean(node), Some(State { entry: 96 }));
+        assert!(table.is_empty());
     }
 
     #[test]
@@ -295,13 +292,12 @@ mod tests {
         let mut table = Table::new(None);
         table.insert(id(2), State { entry: 64 }, false).unwrap();
         table.open(id(2), OpenMode::Write, false).unwrap();
-        table.mark_dirty(id(2));
+        table.update_dirty(id(2), |_| {});
         table.get_mut(id(2)).unwrap().entry = 96;
         table.for_each_mut(|_, node| node.entry += 32);
-        assert!(table.is_dirty(id(2)));
+        assert!(table.get_dirty(id(2)).is_some());
         assert!(table.is_open(id(2)));
         assert_eq!(table.first_dirty(), Some(id(2)));
-        assert_eq!(table.user_pins(id(2)), 1);
         table.forget(id(2), u64::MAX);
         assert_eq!(table.get(id(2)).map(|node| node.entry), Some(128));
         table.close(id(2));
@@ -348,10 +344,11 @@ mod tests {
         table.insert(id(2), State { entry: 64 }, false).unwrap();
         table.insert(id(3), State::default(), false).unwrap();
         table.pin(id(2));
-        table.mark_dirty(id(2));
+        table.update_dirty(id(2), |_| {});
         assert!(table.mark_unlinked(id(2)).is_some());
         let node = *table.get(id(2)).unwrap();
-        assert!(table.is_unlinked(id(2)) && !table.is_dirty(id(2)));
+        assert_eq!(table.get_linked(id(2)), Err(ErrorKind::NotFound));
+        assert_eq!(table.get_dirty(id(2)), None);
         assert_eq!(node.entry, 64);
         assert_eq!(
             table.open(id(2), OpenMode::Read, false),
@@ -393,15 +390,16 @@ mod tests {
     fn pins_and_removal() {
         let mut table = Table::new(None);
         assert!(table.is_empty());
-        assert_eq!(table.insert(id(1), 10, false), Ok(()));
-        assert_eq!(table.pins(id(1)), 1);
-        assert_eq!(table.pin(id(1)), Some(2));
+        assert_eq!(table.insert(id(4), 10, false), Ok(()));
+        assert_eq!(table.pins(id(4)), 1);
+        assert_eq!(table.pin(id(4)), Some(2));
         assert_eq!(table.pin(id(9)), None);
-        assert_eq!(table.unpin(id(1)), Some(1));
-        assert_eq!(table.get(id(1)), Some(&10));
-        assert_eq!(table.unpin(id(1)), Some(0));
-        assert_eq!(table.get(id(1)), None);
-        assert_eq!(table.unpin(id(1)), None);
+        assert_eq!(table.forget(id(4), 1), None);
+        assert_eq!(table.pins(id(4)), 1);
+        assert_eq!(table.get_linked(id(4)), Ok(Some(&10)));
+        assert_eq!(table.forget(id(4), 1), Some(10));
+        assert_eq!(table.get_linked(id(4)), Ok(None));
+        assert_eq!(table.forget(id(4), 1), None);
         table.insert(id(2), 20, false).unwrap();
         table.insert(id(3), 30, false).unwrap();
         table.pin(id(3));

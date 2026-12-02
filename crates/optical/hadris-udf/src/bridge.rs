@@ -1,11 +1,9 @@
 //! The ISO 9660 and UDF bridge image, planned without I/O.
 
 use alloc::collections::BTreeMap;
-use alloc::vec;
-use alloc::vec::Vec;
 use core::convert::Infallible;
 
-use hadris_fs::{FileType, PathError, Report, Tree};
+use hadris_fs::{PathError, Report, Tree};
 use hadris_iso::{IsoOptions, PreparedIso};
 
 use crate::error::Detail;
@@ -30,43 +28,16 @@ fn iso_descriptors(opts: &IsoOptions) -> u32 {
 }
 
 fn stored_contents(tree: &Tree, iso: &Report) -> Result<BTreeMap<usize, ContentInfo>, PathError> {
-    let mut out = BTreeMap::new();
-    let mut pending = vec![(tree.root(), Vec::new())];
-    while let Some((dir, prefix)) = pending.pop() {
-        for (name, child) in dir.children() {
-            let mut path = prefix.clone();
-            path.push(b'/');
-            path.extend_from_slice(name.as_bytes());
-            let node = child.node();
-            if node.file_type() == FileType::Dir {
-                pending.push((child, path));
-                continue;
-            }
-            let Some(content) = node.content() else {
-                continue;
-            };
-            if out.contains_key(&child.id()) {
-                continue;
-            }
-            let info = match iso.extents(&path) {
-                Some(extents) => ContentInfo {
-                    len: content.len(),
-                    stored: Some(extents.to_vec()),
-                },
-                None if content.is_empty() => ContentInfo {
-                    len: 0,
-                    stored: None,
-                },
-                None => {
-                    return Err(
-                        PathError::from(Detail::Content.corrupt::<Infallible>()).with_path(path)
-                    );
-                }
-            };
-            out.insert(child.id(), info);
+    tree.collect_file_contents(|content, path| {
+        let extents = iso.extents(path);
+        if extents.is_none() && !content.is_empty() {
+            return Err(PathError::from(Detail::Content.corrupt::<Infallible>()).with_path(path));
         }
-    }
-    Ok(out)
+        Ok(Some(ContentInfo {
+            len: content.len(),
+            stored: extents.map(<[_]>::to_vec),
+        }))
+    })
 }
 
 /// Plans a bridge image: the UDF metadata first, the ISO 9660 image after
@@ -82,7 +53,7 @@ pub(crate) fn plan_both<'tree>(
     let first = plan::lay_out(
         tree,
         &bridge,
-        &plan::measure(tree, true, false)?,
+        &plan::measure(tree, true)?,
         false,
         Some(descriptors),
         Layout::Report,
@@ -118,21 +89,10 @@ impl BridgePlan<'_> {
     /// writer then those of the UDF writer, and the file extents both
     /// trees share.
     pub(crate) fn report(&self) -> Report {
-        let mut report = Report::new();
-        report.set_size(self.udf.report.size().max(self.iso.report().size()));
-        for warning in self
-            .iso
-            .report()
-            .warnings()
-            .iter()
-            .chain(self.udf.report.warnings())
-        {
+        let mut report = self.iso.report().clone();
+        report.set_size(report.size().max(self.udf.report.size()));
+        for warning in self.udf.report.warnings() {
             report.push_warning(warning.clone());
-        }
-        for (path, extents) in self.iso.report().files() {
-            for extent in extents {
-                report.push_extent(path.as_bytes(), *extent);
-            }
         }
         report
     }
