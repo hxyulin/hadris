@@ -51,3 +51,27 @@ fn file_device_implements_the_async_contract() {
     });
     std::fs::remove_file(&path).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore = "Miri omits O_APPEND from F_GETFL")]
+#[test]
+fn file_device_rejects_append_mode_after_replacing_the_file() {
+    use std::fs;
+    use std::fs::File;
+
+    let path = std::env::temp_dir().join(format!(
+        "hadris-storage-host-async-append-{}",
+        std::process::id()
+    ));
+    let original = [0u8; 512];
+    fs::write(&path, original).unwrap();
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    let mut dev = FileDevice::new(file).unwrap();
+    *dev.get_mut() = File::options().read(true).append(true).open(&path).unwrap();
+
+    let err = block_on(dev.write_blocks(BlockIndex::new(0), &[1; 512])).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(BlockDevice::block_count(&dev), 1);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    fs::remove_file(path).unwrap();
+}

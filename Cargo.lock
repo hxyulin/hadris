@@ -674,6 +674,7 @@ dependencies = [
  "hadris-macros",
  "libc",
  "static_assertions",
+ "windows-sys",
 ]
 
 [[package]]

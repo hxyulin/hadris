@@ -32,6 +32,9 @@ const BLOCK: BlockSize = crate::device::BLOCK_512;
 /// device, whose metadata reports 0 bytes, is measured too; a device whose
 /// size cannot be determined is refused, since `block_count` cannot fail.
 ///
+/// On Linux and Android, the file must have append mode disabled. Keep it
+/// disabled during device operations, including on cloned file handles.
+///
 /// A writable regular file grows when written past its end, so
 /// `max_block_count` is unbounded for it; a disk device does not grow.
 /// Device errors are the `std::io::Error` itself, so `raw_os_error()`
@@ -83,10 +86,11 @@ impl FileDevice {
     ///
     /// # Errors
     ///
-    /// Returns measurement errors or [`io::ErrorKind::Unsupported`] when the
-    /// device geometry cannot be determined. The file is dropped on failure.
+    /// Returns [`io::ErrorKind::InvalidInput`] for append mode on Linux and
+    /// Android, [`io::ErrorKind::Unsupported`] when the device geometry cannot
+    /// be determined, or a host I/O error. The file is dropped on failure.
     pub fn new(file: File) -> io::Result<Self> {
-        let writable = accepts_writes(&file);
+        let writable = accepts_writes(&file)?;
         Self::measure(file, writable, None)
     }
 
@@ -110,11 +114,11 @@ impl FileDevice {
     ///
     /// # Errors
     ///
-    /// Returns errors from measuring the file, including
-    /// [`io::ErrorKind::Unsupported`] when its size cannot be determined.
-    /// The file is dropped on failure.
+    /// Returns [`io::ErrorKind::InvalidInput`] for append mode on Linux and
+    /// Android, [`io::ErrorKind::Unsupported`] when the size cannot be
+    /// determined, or a host I/O error. The file is dropped on failure.
     pub fn with_block_size(file: File, block_size: BlockSize) -> io::Result<Self> {
-        let writable = accepts_writes(&file);
+        let writable = accepts_writes(&file)?;
         Self::measure(file, writable, Some(block_size))
     }
 
@@ -243,23 +247,42 @@ fn write_all_at(file: &mut File, buf: &[u8], offset: u64) -> io::Result<()> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const APPEND_MODE_ERROR: &str = "file must be opened without append mode for positional writes";
+
+#[cfg(unix)]
+fn file_status_flags(file: &File) -> io::Result<libc::c_int> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: the descriptor stays open for the life of `file`, and
+    // F_GETFL takes no argument.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags)
+}
+
 /// Whether `file` was opened for writing. On Unix this is the access mode
 /// of its descriptor: POSIX lets a write of no bytes succeed without
 /// checking access, as Miri's does. Elsewhere a write of no bytes, which
 /// Windows refuses on a handle without write access, is the probe.
-fn accepts_writes(file: &File) -> bool {
+fn accepts_writes(file: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-
-        // SAFETY: the descriptor stays open for the life of `file`, and
-        // F_GETFL takes no argument.
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        flags >= 0 && flags & libc::O_ACCMODE != libc::O_RDONLY
+        let flags = file_status_flags(file)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if flags & libc::O_APPEND != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                APPEND_MODE_ERROR,
+            ));
+        }
+        Ok(flags & libc::O_ACCMODE != libc::O_RDONLY)
     }
     #[cfg(not(unix))]
     {
-        io::Write::write(&mut &*file, &[]).is_ok()
+        Ok(io::Write::write(&mut &*file, &[]).is_ok())
     }
 }
 
@@ -319,6 +342,18 @@ impl FileDevice {
         }
         check_blocks(self.block_size, self.max_blocks(), first, buf.len())?;
         let offset = byte_offset(self.block_size, first)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let location = Location::Block(first.get());
+            let flags = file_status_flags(&self.file).map_err(|err| {
+                Error::device(err, "checking the file status flags failed").with_location(location)
+            })?;
+            if flags & libc::O_APPEND != 0 {
+                return Err(
+                    Error::new(ErrorKind::InvalidInput, APPEND_MODE_ERROR).with_location(location)
+                );
+            }
+        }
         write_all_at(&mut self.file, buf, offset).map_err(|err| {
             write_error(err, "writing the file failed").with_location(Location::Block(first.get()))
         })?;
@@ -531,31 +566,11 @@ fn disk_len(file: &File, meta: Option<&Metadata>) -> Option<u64> {
 
 #[cfg(windows)]
 fn disk_len(file: &File, _meta: Option<&Metadata>) -> Option<u64> {
-    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Ioctl::{GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO};
 
-    const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
-
-    let mut len: i64 = 0;
-    let mut returned: u32 = 0;
-    // SAFETY: the handle is open for the life of `file`, and the request
-    // writes one `GET_LENGTH_INFO`, a single 64-bit integer, into `len`.
-    let ok = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            IOCTL_DISK_GET_LENGTH_INFO,
-            core::ptr::null(),
-            0,
-            (&mut len as *mut i64).cast(),
-            8,
-            &mut returned,
-            core::ptr::null_mut(),
-        ) != 0
-    };
-    if ok && returned == 8 {
-        u64::try_from(len).ok()
-    } else {
-        None
-    }
+    // SAFETY: This request takes no input and writes a GET_LENGTH_INFORMATION.
+    let info: GET_LENGTH_INFORMATION = unsafe { disk_ioctl(file, IOCTL_DISK_GET_LENGTH_INFO) }?;
+    u64::try_from(info.Length).ok()
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "freebsd", windows)))]
@@ -564,18 +579,77 @@ fn disk_len(_file: &File, _meta: Option<&Metadata>) -> Option<u64> {
 }
 
 #[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn DeviceIoControl(
-        device: *mut core::ffi::c_void,
-        code: u32,
-        input: *const core::ffi::c_void,
-        input_len: u32,
-        output: *mut core::ffi::c_void,
-        output_len: u32,
-        returned: *mut u32,
-        overlapped: *mut core::ffi::c_void,
-    ) -> i32;
+/// # Safety
+///
+/// The request must take no input and return one valid, initialized `T` on
+/// success with a full-sized output buffer.
+unsafe fn disk_ioctl<T>(file: &File, code: u32) -> Option<T> {
+    use core::mem::MaybeUninit;
+    use core::ptr::null;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, FALSE, TRUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::IO::{
+        DeviceIoControl, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    // SAFETY: Null attributes and name request a private, unnamed event.
+    let event = unsafe { CreateEventW(null(), TRUE, FALSE, null()) };
+    if event.is_null() {
+        return None;
+    }
+    // SAFETY: CreateEventW returned a new handle that we own.
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    let mut overlapped = OVERLAPPED {
+        Internal: 0,
+        InternalHigh: 0,
+        Anonymous: OVERLAPPED_0 {
+            Anonymous: OVERLAPPED_0_0 {
+                Offset: 0,
+                OffsetHigh: 0,
+            },
+        },
+        // Suppress packets carrying this stack pointer to any completion port.
+        hEvent: event.as_raw_handle().map_addr(|addr| addr | 1),
+    };
+    let request = &raw mut overlapped;
+    let mut output = MaybeUninit::<T>::uninit();
+    let size = u32::try_from(core::mem::size_of::<T>()).ok()?;
+    let mut returned = 0;
+    let handle = file.as_raw_handle();
+    // SAFETY: The file and buffers stay live through completion. The caller
+    // guarantees that the request uses this output layout and takes no input.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            null(),
+            0,
+            output.as_mut_ptr().cast(),
+            size,
+            &raw mut returned,
+            request,
+        )
+    };
+    if ok == 0 {
+        if io::Error::last_os_error().raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return None;
+        }
+        // SAFETY: The event remains open and is signaled only when this I/O completes.
+        if unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+            // Releasing the buffers without confirmed completion would be unsound.
+            std::process::abort();
+        }
+        // SAFETY: The event confirmed completion of this request and its buffers are live.
+        if unsafe { GetOverlappedResult(handle, request, &raw mut returned, FALSE) } == 0 {
+            return None;
+        }
+    }
+    if returned != size {
+        return None;
+    }
+    // SAFETY: The request completed successfully and wrote the full output.
+    Some(unsafe { output.assume_init() })
 }
 
 #[cfg(unix)]
@@ -682,41 +756,11 @@ fn disk_physical_block_size(_file: &File, _meta: Option<&Metadata>) -> Option<Bl
 
 #[cfg(windows)]
 fn disk_block_size(file: &File, _meta: Option<&Metadata>) -> Option<BlockSize> {
-    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Ioctl::{DISK_GEOMETRY, IOCTL_DISK_GET_DRIVE_GEOMETRY};
 
-    #[repr(C)]
-    #[derive(Default)]
-    struct DiskGeometry {
-        cylinders: i64,
-        media_type: u32,
-        tracks_per_cylinder: u32,
-        sectors_per_track: u32,
-        bytes_per_sector: u32,
-    }
-
-    const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
-    let mut geometry = DiskGeometry::default();
-    let mut returned = 0;
-    let len = core::mem::size_of::<DiskGeometry>() as u32;
-    // SAFETY: the handle stays open, and the request writes a DISK_GEOMETRY
-    // into an aligned buffer with the matching C layout and length.
-    let ok = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            IOCTL_DISK_GET_DRIVE_GEOMETRY,
-            core::ptr::null(),
-            0,
-            (&mut geometry as *mut DiskGeometry).cast(),
-            len,
-            &mut returned,
-            core::ptr::null_mut(),
-        ) != 0
-    };
-    if ok && returned >= len {
-        BlockSize::new(geometry.bytes_per_sector)
-    } else {
-        None
-    }
+    // SAFETY: This request takes no input and writes a DISK_GEOMETRY.
+    let geometry: DISK_GEOMETRY = unsafe { disk_ioctl(file, IOCTL_DISK_GET_DRIVE_GEOMETRY) }?;
+    BlockSize::new(geometry.BytesPerSector)
 }
 
 #[cfg(not(any(unix, windows)))]
