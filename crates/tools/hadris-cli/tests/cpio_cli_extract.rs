@@ -139,7 +139,20 @@ fn a_link_does_not_chmod_through_a_replaced_name() {
     assert!(output.status.success(), "{output:?}");
     let out = dir.path().join("out");
     assert!(out.join("f").symlink_metadata().unwrap().is_symlink());
+    assert_eq!(std::fs::read_link(out.join("f")).unwrap(), victim);
     assert!(out.join("g").symlink_metadata().unwrap().is_file());
+}
+
+#[test]
+fn extraction_refuses_an_existing_symlink_directory_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(out.join("actual/child")).unwrap();
+    std::os::unix::fs::symlink("actual", out.join("alias")).unwrap();
+    let archive = newc(&[entry("alias/child/file", 0o100644, b"data")]);
+    let output = extract(dir.path(), &archive, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!out.join("actual/child/file").exists());
 }
 
 #[test]

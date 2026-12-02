@@ -27,6 +27,8 @@ homepage = "https://hxyulin.github.io/hadris/"
 [workspace.dependencies]
 bytemuck = { version = "1.25.2", default-features = false }
 bitflags = "2.13.2"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 static_assertions = "1.1.0"
 embedded-io = { version = "0.7", default-features = false }
 embedded-io-async = { version = "0.7", default-features = false }
@@ -35,6 +37,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["attribute
 clap = { version = "4.6", features = ["derive"] }
 anyhow = "1.0"
 libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["fs"] }
 windows-sys = "0.101"
 crc = "3.4"
 uuid = { version = "1.29.3", default-features = false }

@@ -8,6 +8,10 @@ use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cap_fs_ext::DirExt;
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
+
 #[cfg(unix)]
 use crate::DeviceNumber;
 use crate::sync::ContentReader;
@@ -240,14 +244,30 @@ enum Kind {
 
 #[cfg(unix)]
 fn device_number(rdev: u64) -> DeviceNumber {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let (major, minor) = (
-        ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff),
-        (rdev & 0xff) | ((rdev >> 12) & !0xff),
-    );
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let (major, minor) = ((rdev >> 24) & 0xff, rdev & 0xff_ffff);
-    DeviceNumber::new(major as u32, minor as u32)
+    #[cfg(not(any(
+        target_os = "espidf",
+        target_os = "haiku",
+        target_os = "horizon",
+        target_os = "vita",
+        target_os = "wasi"
+    )))]
+    {
+        use rustix::fs::{Dev, major, minor};
+
+        #[allow(clippy::unnecessary_cast, reason = "dev_t varies by platform")]
+        let device = rdev as Dev;
+        DeviceNumber::new(major(device), minor(device))
+    }
+    #[cfg(any(
+        target_os = "espidf",
+        target_os = "haiku",
+        target_os = "horizon",
+        target_os = "vita",
+        target_os = "wasi"
+    ))]
+    {
+        DeviceNumber::new(((rdev >> 24) & 0xff) as u32, (rdev & 0xff_ffff) as u32)
+    }
 }
 
 impl Reader<'_> {
@@ -577,19 +597,22 @@ fn host_name(bytes: &[u8]) -> Option<&OsStr> {
     }
 }
 
-/// Creates the directory `path`, or accepts an existing directory that is
-/// not a symlink.
-fn create_host_dir(path: &Path) -> io::Result<()> {
-    match fs::create_dir(path) {
+fn open_host_dir(root: &Dir, path: &Path) -> io::Result<Dir> {
+    path.components().try_fold(root.try_clone()?, |dir, part| {
+        dir.open_dir_nofollow(part.as_os_str())
+    })
+}
+
+fn create_host_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    match parent.create_dir(name) {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::symlink_metadata(path)?.file_type().is_dir() {
-                Ok(())
-            } else {
-                Err(err)
+            if !parent.symlink_metadata(name)?.is_dir() {
+                return Err(err);
             }
         }
-        other => other,
+        result => result?,
     }
+    parent.open_dir_nofollow(name)
 }
 
 /// The times and permissions to give a written node, and what the host
@@ -645,7 +668,9 @@ impl Finish {
     }
 }
 
-struct Writer {
+struct Writer<'a> {
+    root: Dir,
+    output: &'a Path,
     report: Report,
     dropped: [u64; 3],
     links: BTreeMap<usize, PathBuf>,
@@ -653,19 +678,34 @@ struct Writer {
     buf: Vec<u8>,
 }
 
-impl Writer {
-    fn file(&mut self, entry: TreeEntry<'_>, host: &Path) -> Result<(), PathError> {
+impl Writer<'_> {
+    fn location<'a>(&self, relative: &'a Path) -> io::Result<(Dir, &'a OsStr)> {
+        let name = relative.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = open_host_dir(&self.root, relative.parent().unwrap_or(Path::new("")))?;
+        Ok((parent, name))
+    }
+
+    fn file(
+        &mut self,
+        entry: TreeEntry<'_>,
+        parent: &Dir,
+        name: &OsStr,
+        relative: &Path,
+    ) -> Result<(), PathError> {
+        let host = self.output.join(relative);
         let node = entry.node();
         if let Some(first) = self.links.get(&entry.id()) {
-            return fs::hard_link(first, host)
-                .map_err(|err| host_error(err, "cannot create hard link", host));
+            let link = || {
+                let (source, first_name) = self.location(first)?;
+                source.hard_link(first_name, parent, name)
+            };
+            return link().map_err(|err| host_error(err, "cannot create hard link", &host));
         }
         let finish = Finish::of(node.attrs(), &mut self.dropped);
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(host)
-            .map_err(|err| host_error(err, "cannot create host file", host))?;
+        let mut file = parent
+            .open_with(name, OpenOptions::new().write(true).create_new(true))
+            .map_err(|err| host_error(err, "cannot create host file", &host))?
+            .into_std();
         if let Some(content) = node.content() {
             let mut reader = ContentReader::open(content)?;
             let mut offset = 0;
@@ -678,46 +718,56 @@ impl Writer {
                     ));
                 }
                 file.write_all(&self.buf[..n])
-                    .map_err(|err| host_error(err, "cannot write host file", host))?;
+                    .map_err(|err| host_error(err, "cannot write host file", &host))?;
                 offset += n as u64;
             }
         }
         finish
             .apply(&file)
-            .map_err(|err| host_error(err, "cannot set host file times", host))?;
+            .map_err(|err| host_error(err, "cannot set host file times", &host))?;
         if entry.links() > 1 {
-            self.links.insert(entry.id(), host.to_path_buf());
+            self.links.insert(entry.id(), relative.to_path_buf());
         }
         Ok(())
     }
 
     /// Sets a directory's times and permissions once its children are in.
-    fn finish_dir(&mut self, attrs: &SetAttr, host: &Path) -> Result<(), PathError> {
+    fn finish_dir(&mut self, attrs: &SetAttr, relative: &Path) -> Result<(), PathError> {
         let finish = Finish::of(attrs, &mut self.dropped);
         #[cfg(unix)]
         {
-            let dir = fs::File::open(host)
-                .map_err(|err| host_error(err, "cannot open host directory", host))?;
+            let host = self.output.join(relative);
+            let dir = open_host_dir(&self.root, relative)
+                .and_then(|dir| dir.open("."))
+                .map_err(|err| host_error(err, "cannot open host directory", &host))?;
             finish
-                .apply(&dir)
-                .map_err(|err| host_error(err, "cannot set host directory times", host))?;
+                .apply(&dir.into_std())
+                .map_err(|err| host_error(err, "cannot set host directory times", &host))?;
         }
         #[cfg(not(unix))]
-        let _ = (finish, host);
+        let _ = (finish, relative);
         Ok(())
     }
 
     fn symlinks(&mut self) -> Result<(), PathError> {
-        for (host, target, path) in core::mem::take(&mut self.symlinks) {
+        for (relative, target, path) in core::mem::take(&mut self.symlinks) {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(
-                <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&target),
-                &host,
-            )
-            .map_err(|err| host_error(err, "cannot create symlink", &host).with_path(&path))?;
+            {
+                let link = || {
+                    let (dir, name) = self.location(&relative)?;
+                    dir.symlink_contents(
+                        <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&target),
+                        name,
+                    )
+                };
+                link().map_err(|err| {
+                    host_error(err, "cannot create symlink", &self.output.join(relative))
+                        .with_path(&path)
+                })?;
+            }
             #[cfg(not(unix))]
             {
-                let _ = (host, target);
+                let _ = (relative, target);
                 self.report.push_warning(
                     Warning::new(WarningKind::Skipped, "symlinks are created on Unix only")
                         .with_path(&path),
@@ -735,9 +785,10 @@ impl Writer {
 /// [`crate::sync`] (content read lazily) or from a cpio stream; extracting
 /// one file is a `read_tree` of that path.
 ///
-/// It never writes outside `dir`: tree paths hold no `..`, a name with a
-/// `\`, a NUL or a drive prefix fails with [`ErrorKind::InvalidInput`], as
-/// do, on Windows, device names such as `CON` and names Windows would alter.
+/// Writes are relative to the opened output directory. Tree paths hold no
+/// `..`. Names with a `\`, a NUL or a drive prefix fail with
+/// [`ErrorKind::InvalidInput`], as do Windows device names such as `CON`
+/// and names Windows would alter.
 /// No existing symlink under `dir` is followed: an existing symlink or file
 /// in the way fails with [`ErrorKind::AlreadyExists`], files are created
 /// with `create_new`, and existing directories are merged. Symlinks from
@@ -747,9 +798,7 @@ impl Writer {
 /// directories' after their children, and hard links become host hard
 /// links. Owners, creation times and DOS attributes are not restored, and
 /// device nodes, FIFOs and sockets are skipped; the report lists both.
-/// Errors carry the tree path and the host path. Another process that
-/// swaps a directory below `dir` for a symlink while it runs can still
-/// redirect a write, as with `tar`.
+/// Errors carry the tree path and the host path.
 ///
 /// # Errors
 ///
@@ -758,8 +807,17 @@ impl Writer {
 /// remain on failure; extraction does not roll back.
 pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathError> {
     let dir = dir.as_ref();
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     fs::create_dir_all(dir).map_err(|err| host_error(err, "cannot create host directory", dir))?;
+    let root = Dir::open_ambient_dir(dir, ambient_authority())
+        .map_err(|err| host_error(err, "cannot open host directory", dir))?;
     let mut writer = Writer {
+        root,
+        output: dir,
         report: Report::new(),
         dropped: [0; 3],
         links: BTreeMap::new(),
@@ -768,12 +826,14 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
     };
     let mut directories = Vec::new();
     let root = ChildPaths::new(tree.root(), Vec::new());
-    let mut stack = alloc::vec![(root, dir.to_path_buf(), None)];
-    while let Some((children, host_dir, _)) = stack.last_mut() {
+    let mut stack = alloc::vec![(root, PathBuf::new(), None)];
+    let mut opened_dir = None;
+    while let Some((children, relative_dir, _)) = stack.last_mut() {
         let Some((name, entry, path)) = children.next_child() else {
-            if let Some((children, host, Some(attrs))) = stack.pop() {
-                directories.push((attrs, host, children.path));
+            if let Some((children, relative, Some(attrs))) = stack.pop() {
+                directories.push((attrs, relative, children.path));
             }
+            opened_dir = None;
             continue;
         };
         let Some(host_part) = host_name(name.as_bytes()) else {
@@ -782,8 +842,18 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
                     .with_path(&path),
             );
         };
-        let host = host_dir.join(host_part);
+        let relative = relative_dir.join(host_part);
+        let host = dir.join(&relative);
         let node = entry.node();
+        let parent = match &opened_dir {
+            Some(parent) => parent,
+            None => {
+                opened_dir.insert(open_host_dir(&writer.root, relative_dir).map_err(|err| {
+                    host_error(err, "cannot open host directory", &dir.join(relative_dir))
+                        .with_path(&path)
+                })?)
+            }
+        };
         match node.file_type() {
             FileType::Dir => {
                 if stack.len() > MAX_DEPTH {
@@ -792,16 +862,17 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
                             .with_path(&path),
                     );
                 }
-                create_host_dir(&host).map_err(|err| {
+                let child = create_host_dir(parent, host_part).map_err(|err| {
                     host_error(err, "cannot create host directory", &host).with_path(&path)
                 })?;
-                stack.push((ChildPaths::new(entry, path), host, Some(*node.attrs())));
+                stack.push((ChildPaths::new(entry, path), relative, Some(*node.attrs())));
+                opened_dir = Some(child);
             }
             FileType::File => writer
-                .file(entry, &host)
+                .file(entry, parent, host_part, &relative)
                 .map_err(|err| err.with_path(&path))?,
             FileType::Symlink => {
-                if fs::symlink_metadata(&host).is_ok() {
+                if parent.symlink_metadata(host_part).is_ok() {
                     return Err(PathError::new(
                         ErrorKind::AlreadyExists,
                         "a host file is in the way",
@@ -810,7 +881,7 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
                     .with_host_path(&host));
                 }
                 let target = node.target().unwrap_or_default().to_vec();
-                writer.symlinks.push((host, target, path));
+                writer.symlinks.push((relative, target, path));
             }
             _ => writer.report.push_warning(
                 Warning::new(
@@ -822,9 +893,9 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
         }
     }
     writer.symlinks()?;
-    for (attrs, host, path) in directories {
+    for (attrs, relative, path) in directories {
         writer
-            .finish_dir(&attrs, &host)
+            .finish_dir(&attrs, &relative)
             .map_err(|err| err.with_path(&path))?;
     }
     for (field, count) in [Field::Created, Field::Owner, Field::Attributes]
@@ -844,6 +915,60 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn device_number_uses_the_freebsd_layout() {
+        assert_eq!(device_number(0x0102), DeviceNumber::new(1, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_writes_keep_using_the_open_output_directory() {
+        use crate::tree::SyncSource;
+        use alloc::sync::Arc;
+
+        struct MoveOutput {
+            original: PathBuf,
+            renamed: PathBuf,
+        }
+
+        impl SyncSource for MoveOutput {
+            fn source_node(&self, _: *const ()) -> Option<crate::NodeId> {
+                None
+            }
+
+            fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, PathError> {
+                fs::rename(&self.original, &self.renamed).unwrap();
+                fs::create_dir(&self.original).unwrap();
+                buf[0] = b'a';
+                Ok(1)
+            }
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let original = scratch.path().join("out");
+        let renamed = scratch.path().join("moved");
+        let mut tree = Tree::new();
+        let source = MoveOutput {
+            original: original.clone(),
+            renamed: renamed.clone(),
+        };
+        tree.insert("a", Node::file(Content::sync_source(Arc::new(source), 1)))
+            .unwrap();
+        tree.link("a", "dir/copy").unwrap();
+        tree.insert("dir/link", Node::symlink("/stored-target"))
+            .unwrap();
+
+        write_tree(&original, &tree).unwrap();
+
+        assert_eq!(fs::read(renamed.join("dir/copy")).unwrap(), b"a");
+        assert_eq!(
+            fs::read_link(renamed.join("dir/link")).unwrap(),
+            Path::new("/stored-target")
+        );
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+    }
 
     #[test]
     fn host_names_are_single_components() {

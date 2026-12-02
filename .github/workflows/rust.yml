@@ -434,6 +434,7 @@ jobs:
             export RUSTUP_TOOLCHAIN=1.97.1 HADRIS_REQUIRE_TEST_DISK=1
             export HADRIS_TEST_DISK="$dev" HADRIS_TEST_DISK_LEN=4194304 HADRIS_TEST_DISK_BLOCK_SIZE=4096
             cargo test -p hadris-storage --lib device_tests
+            cargo test -p hadris-fs --lib device_number_uses_the_freebsd_layout
             cargo test -p hadris-fs --features std,sync --test tree content_path
 
   test-device-windows:

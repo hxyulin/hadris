@@ -48,6 +48,7 @@
 //! it only in dev-dependencies.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(async_fn_in_trait)]
