@@ -24,6 +24,12 @@ pub(crate) struct Plan {
     pub nt_case: u8,
 }
 
+impl Plan {
+    pub(crate) fn short_slot(&self) -> u32 {
+        self.start + self.slots - 1
+    }
+}
+
 pub(crate) enum SlotUse {
     CheckName,
     IgnoreName,
@@ -54,26 +60,6 @@ impl Run {
     }
 }
 
-pub(crate) fn name_slots<'a>(
-    new: &'a NewName<'_>,
-    entry: &'a ShortEntry,
-    slots: u32,
-    mut phase: Option<&'a mut RenamePhase>,
-) -> impl FnMut(u32) -> [u8; ENTRY_SIZE] + 'a {
-    let checksum = entry.lfn_checksum();
-    move |index| {
-        if index + 1 == slots {
-            if let Some(phase) = phase.as_deref_mut() {
-                *phase = RenamePhase::Publishing;
-            }
-            entry.encode()
-        } else {
-            let (sequence, units) = new.encoded.entry(index as usize);
-            LongEntry::new(sequence, checksum, &units).encode()
-        }
-    }
-}
-
 pub(crate) fn parent_cluster(fat: &Fat, dir: DirStart) -> u32 {
     match dir {
         DirStart::Chain(cluster) if fat.geometry().root() != RootLocation::Cluster(cluster) => {
@@ -96,6 +82,25 @@ pub(crate) fn dot_entries(mut dot: ShortEntry, kind: FatKind, parent: u32) -> [u
 }
 
 io_transform! {
+
+pub(crate) async fn write_name<D: BlockDevice>(
+    dev: &mut D, block: &mut BlockBuf, fat: &Fat, walk: &mut DirWalk, plan: &Plan,
+    (new, entry): (&NewName<'_>, &ShortEntry), (written, mut phase): (&mut u32, Option<&mut RenamePhase>),
+) -> FsResult<(), D::Error> {
+    let slots = plan.slots;
+    let checksum = entry.lfn_checksum();
+    rawio::write_slots(dev, block, fat, walk, plan.start, slots, move |index| {
+        if index + 1 == slots {
+            if let Some(phase) = phase.as_deref_mut() {
+                *phase = RenamePhase::Publishing;
+            }
+            entry.encode()
+        } else {
+            let (sequence, units) = new.encoded.entry(index as usize);
+            LongEntry::new(sequence, checksum, &units).encode()
+        }
+    }, written).await
+}
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]

@@ -757,7 +757,7 @@ impl<D: BlockDevice> ApfsFs<D> {
 
 impl<D: BlockDevice> ApfsFs<D> {
 
-    /// Performs the [`FileSystem::capabilities`] operation.
+    /// Reports the selected volume's case rules, name limits, and metadata support.
     pub fn capabilities(&self) -> Capabilities {
         let case = if self.volume.is_case_insensitive() { CaseRule::InsensitivePreserving } else { CaseRule::Sensitive };
         let max_name = match self.volume.directory_key_layout() {
@@ -772,7 +772,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         capabilities
     }
 
-    /// Performs the [`FileSystem::root`] operation.
+    /// Returns the root inode of the selected volume.
     pub fn root(&self) -> NodeId {
         const ROOT: NodeId = match NodeId::new(filesystem::INODE_ROOT_DIRECTORY) {
             Some(root) => root,
@@ -782,7 +782,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all))]
-    /// Performs the [`FileSystem::statfs`] operation.
+    /// Reports block counts from the container and file counts from the selected volume.
     ///
     /// # Errors
     ///
@@ -803,7 +803,7 @@ impl<D: BlockDevice> ApfsFs<D> {
             .with_file_count(files))
     }
 
-    /// Performs the [`FileSystem::label`] operation.
+    /// Copies the volume name into `buf`, returning `None` for an empty name.
     ///
     /// # Errors
     ///
@@ -818,13 +818,13 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(dir = ?dir)))]
-    /// Performs the [`FileSystem::lookup`] operation.
+    /// Finds a child of `dir` and pins its inode. Exact spelling takes precedence
+    /// over equivalent spellings under the volume's name comparison rules.
     ///
     /// # Errors
     ///
-    /// Returns the name, parent, and lookup errors described by
-    /// [`FileSystem::lookup`]. Invalid inode identifiers, exhausted node capacity,
-    /// and filesystem or device read failures also return errors.
+    /// See [`FileSystem::lookup`] for common errors. Invalid inode identifiers and
+    /// exhaustion of the mount's node limit also return errors.
     pub async fn lookup(&mut self, dir: NodeId, name: &Name) -> FsResult<NodeId, D::Error> {
         name.check()?;
         self.directory(dir).await?;
@@ -864,15 +864,15 @@ impl<D: BlockDevice> ApfsFs<D> {
         Ok(node)
     }
 
-    /// Performs the [`FileSystem::forget`] operation. Once the node has no
-    /// pins or open handles, its records stop counting against
-    /// [`MountOptions::with_node_limit`].
+    /// Releases lookup pins. A node with no pins or open handles stops counting
+    /// against [`MountOptions::with_node_limit`].
     pub fn forget(&mut self, node: NodeId, count: u64) {
         self.nodes.forget(node.get(), count);
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(dir = ?dir)))]
-    /// Performs the [`FileSystem::parent`] operation.
+    /// Pins the parent named by the directory inode. For the root, returns it
+    /// without taking a pin.
     ///
     /// # Errors
     ///
@@ -889,7 +889,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node)))]
-    /// Performs the [`FileSystem::stat`] operation.
+    /// Reads inode metadata, including the data size or symlink length as applicable.
     ///
     /// # Errors
     ///
@@ -937,7 +937,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(dir = ?dir)))]
-    /// Performs the [`FileSystem::readdir`] operation.
+    /// Lists the next child in key order, with partial metadata for damaged inodes.
     ///
     /// # Errors
     ///
@@ -974,7 +974,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node, bytes = buf.len())))]
-    /// Performs the [`FileSystem::readlink`] operation.
+    /// Copies the symlink target bytes from the inode's extended attribute.
     ///
     /// # Errors
     ///
@@ -992,7 +992,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node)))]
-    /// Performs the [`FileSystem::open`] operation.
+    /// Opens a regular file for reading and holds its inode until `close`.
     ///
     /// # Errors
     ///
@@ -1015,19 +1015,18 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node)))]
-    /// Performs the [`FileSystem::close`] operation.
+    /// Releases one open reference to the inode.
     ///
     /// # Errors
     ///
-    /// This read-only driver currently has no pending metadata to publish and does
-    /// not fail.
+    /// Always succeeds without device I/O.
     pub async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
         self.nodes.close(node.get());
         Ok(())
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node, offset = offset, bytes = buf.len())))]
-    /// Performs the [`FileSystem::read`] operation.
+    /// Reads file data at `offset`. Holes in the file read as zeros.
     ///
     /// # Errors
     ///

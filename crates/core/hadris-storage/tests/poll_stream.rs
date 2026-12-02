@@ -31,9 +31,14 @@ fn run<F: Future>(future: F) -> (F::Output, usize) {
     let mut cx = Context::from_waker(&waker);
     let mut future = core::pin::pin!(future);
     loop {
+        let wakes_before_poll = parker.wakes.load(Ordering::SeqCst);
         match future.as_mut().poll(&mut cx) {
             Poll::Ready(result) => return (result, parker.wakes.load(Ordering::SeqCst)),
-            Poll::Pending => std::thread::park(),
+            Poll::Pending => {
+                while parker.wakes.load(Ordering::SeqCst) == wakes_before_poll {
+                    std::thread::park();
+                }
+            }
         }
     }
 }
@@ -86,7 +91,6 @@ impl Native {
                 state.ready = Some(ready.clone());
                 let waker = cx.waker().clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
                     ready.store(true, Ordering::Release);
                     waker.wake();
                 });

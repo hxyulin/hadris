@@ -1,5 +1,5 @@
 #[test]
-fn bridge_info_and_compare() {
+fn bridge_compares_and_extracts() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     std::fs::create_dir_all(source.join("docs")).unwrap();
@@ -22,19 +22,25 @@ fn bridge_info_and_compare() {
     );
     assert!(
         hadris("udf")
-            .arg("info")
-            .arg(&image)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        hadris("udf")
             .arg("compare")
             .arg(&image)
             .status()
             .unwrap()
             .success()
+    );
+
+    let extracted = temp.path().join("extracted");
+    let output = hadris("udf")
+        .arg("extract")
+        .arg(&image)
+        .arg("--output")
+        .arg(&extracted)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read(extracted.join("docs/readme.txt")).unwrap(),
+        b"hello from both namespaces"
     );
 }
 

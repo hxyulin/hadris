@@ -79,14 +79,13 @@ mod tests {
 
     #[test]
     fn little_endian_repr() {
-        assert_eq!(U16::<LittleEndian>::new(0x1234).bytes, [0x34, 0x12]);
-        assert_eq!(
-            U32::<LittleEndian>::new(0x12345678).bytes,
-            [0x78, 0x56, 0x34, 0x12]
-        );
-        assert_eq!(
-            U64::<LittleEndian>::new(0x123456789abcdef0).bytes,
-            [0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12]
-        );
+        let short = U16::<LittleEndian>::new(0x1234);
+        let word = U32::<LittleEndian>::new(0x1234_5678);
+        let long = U64::<LittleEndian>::new(0x1234_5678_9abc_def0);
+        assert_eq!((short.get(), short.bytes), (0x1234, [0x34, 0x12]));
+        assert_eq!(word.get(), 0x1234_5678);
+        assert_eq!(word.bytes, [0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(long.get(), 0x1234_5678_9abc_def0);
+        assert_eq!(long.bytes, [0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12]);
     }
 }

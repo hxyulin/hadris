@@ -44,6 +44,33 @@ pub(crate) fn write_regions(
 
 io_transform! {
 
+/// Allocates and zeros each cluster before linking it to the pending chain.
+pub(crate) async fn allocate_zeroed<D: BlockDevice>(
+    dev: &mut D, block: &mut BlockBuf, fat: &mut Fat, held: &mut Held,
+    count: u32, mut invalidate: Option<impl FnMut() + Send>,
+) -> FsResult<u32, D::Error> {
+    let size = fat.geometry().cluster_size() as usize;
+    let mut last = 0;
+    for _ in 0..count {
+        let cluster = rawio::allocate(dev, block, fat, Some(held)).await?;
+        let at = fat.cluster_at(cluster)?;
+        match &mut invalidate {
+            #[cfg(feature = "alloc")]
+            Some(invalidate) => {
+                invalidate();
+                super::block_io::write_bytes(dev, block, at, None, size).await?;
+            }
+            _ => rawio::write_zeros(dev, block, at, size).await?,
+        }
+        if last != 0 {
+            rawio::set(dev, block, fat, last, cluster).await?;
+            held.set_extra(0);
+        }
+        last = cluster;
+    }
+    Ok(held.head())
+}
+
 pub(crate) async fn flush_device<D: BlockDevice>(dev: &mut D, read_only: &mut bool) -> FsResult<(), D::Error> {
     if *read_only {
         return Ok(());

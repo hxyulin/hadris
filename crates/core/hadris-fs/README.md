@@ -152,7 +152,7 @@ Code that is generic over the filesystem cannot prove that, so it bounds on
 devices, and shares it through `async_::SendVolume`, a `Volume` over
 `Sendable::new(fs)`. Lazy `read_tree` takes a `SendVolume`, so the content
 futures writers await are `Send`. See the
-[unified ISO async guide](../../../docs/unified-async-iso.md).
+[async I/O guide](https://hxyulin.github.io/hadris/guides/async-io).
 
 Async `copy_tree` takes `&Volume<F>` instead of `&mut F`; wrap the target
 with `Volume::new(fs)` and recover it with `into_inner().await` when done.

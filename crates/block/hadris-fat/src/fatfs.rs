@@ -672,8 +672,12 @@ impl<D: BlockDevice> FatFs<D> {
     }
 
     fn invalidate_directory(&mut self) {
-        self.listed_entry = None;
-        if let Some(index) = &mut self.directory_index {
+        Self::clear_directory_lookup(&mut self.listed_entry, &mut self.directory_index);
+    }
+
+    fn clear_directory_lookup(listed: &mut Option<Box<ListedEntry>>, index: &mut Option<Box<DirectoryIndex>>) {
+        *listed = None;
+        if let Some(index) = index {
             index.clear();
         }
     }
@@ -1042,14 +1046,14 @@ impl<D: BlockDevice> FatFs<D> {
         };
         if append.is_some() {
             let units = (!new.short_only()).then(|| text.encode_utf16().collect::<alloc::vec::Vec<_>>());
-            AppendIndex::record_name(&mut append, plan.start + plan.slots - 1, plan.short, units.as_deref());
+            AppendIndex::record_name(&mut append, plan.short_slot(), plan.short, units.as_deref());
         }
         if let Some(mut append) = append {
             append.free.consume(plan.start, plan.slots, plan.hint);
             self.append_index = Some(append);
         }
         self.nodes.remove(reserved);
-        let slot = plan.start + plan.slots - 1;
+        let slot = plan.short_slot();
         self.nodes.insert(id, node, node.dir)?;
         self.record_id(id, NodeSlot { dir: start, slot, offset: node.entry, position: ChainPos::NONE });
         Ok(id)
@@ -1708,10 +1712,10 @@ impl<D: BlockDevice> FatFs<D> {
     ) -> FsResult<u64, D::Error> {
         self.append_index = None;
         self.invalidate_directory();
-        self.run = Run::of(dir, plan.start, plan.start + plan.slots - 1);
+        self.run = Run::of(dir, plan.start, plan.short_slot());
         let mut walk = DirWalk::resume(dir, plan.hint);
         let mut written = 0;
-        let result = match rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, plan.start + plan.slots - 1).await {
+        let result = match rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, plan.short_slot()).await {
             Ok(Some(offset)) => {
                 if let Some(pending) = self.pending.as_mut()
                     && pending.owner == Owner::None
@@ -1720,17 +1724,10 @@ impl<D: BlockDevice> FatFs<D> {
                 }
                 self.begin_write().await?;
                 let rename = &mut self.rename;
-                let result = rawio::write_slots(
-                    &mut self.dev,
-                    &mut self.block,
-                    &self.fat,
-                    &mut walk,
-                    plan.start,
-                    plan.slots,
-                    dirs::name_slots(new, entry, plan.slots, rename.as_mut().map(|rename| &mut rename.phase)),
-                    &mut written,
-                )
-                .await;
+                let result = dirs::write_name(
+                    &mut self.dev, &mut self.block, &self.fat, &mut walk, plan, (new, entry),
+                    (&mut written, rename.as_mut().map(|rename| &mut rename.phase)),
+                ).await;
                 self.note(result).map(|()| offset)
             }
             Ok(None) => Err(ErrorKind::Corrupt.into()),
@@ -1840,7 +1837,7 @@ impl<D: BlockDevice> FatFs<D> {
     ) -> FsResult<(), D::Error> {
         entry.set_name(plan.short);
         entry.set_nt_case(plan.nt_case);
-        let short = plan.start + plan.slots - 1;
+        let short = plan.short_slot();
         let mut walk = DirWalk::new(to);
         let mut end = None;
         let mut offset = 0;
@@ -2029,22 +2026,14 @@ impl<D: BlockDevice> FatFs<D> {
     /// them in the pending allocation.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::fat", level = "trace", skip_all, fields(count = count)))]
     async fn allocate_zeroed(&mut self, count: u32) -> FsResult<u32, D::Error> {
-        let mut last = 0;
-        for _ in 0..count {
-            let held = self.pending.as_mut().map(|pending| &mut pending.held);
-            let result = rawio::allocate(&mut self.dev, &mut self.block, &mut self.fat, held).await;
-            let cluster = self.note(result)?;
-            let at = self.fat.cluster_at(cluster)?;
-            self.put_data(at, None, self.fat.geometry().cluster_size() as usize).await?;
-            if last != 0 {
-                self.set_fat(last, cluster).await?;
-                if let Some(pending) = self.pending.as_mut() {
-                    pending.held.set_extra(0);
-                }
-            }
-            last = cluster;
-        }
-        Ok(self.pending.map_or(0, |pending| pending.held.head()))
+        let held = &mut self.pending.as_mut().expect("pending allocation").held;
+        let listed = &mut self.listed_entry;
+        let index = &mut self.directory_index;
+        let result = mutation::allocate_zeroed(
+            &mut self.dev, &mut self.block, &mut self.fat, held, count,
+            Some(|| Self::clear_directory_lookup(listed, index)),
+        ).await;
+        self.note(result)
     }
 
     /// Frees the chain starting at `first`, which nothing links any more,

@@ -46,16 +46,14 @@ the FAT32 free count, and flushes the device, so the `Cache` writes back its
 dirty blocks. `Cache<D>` from `hadris-storage` replaces the old FAT sector
 cache: it caches any block device and costs nothing unless constructed.
 
-Writes are ordered so that an interrupted operation leaves a volume that
-`fsck` repairs: at worst lost clusters, a chain longer than its file, or a
-renamed node under both names. `hadris::fat::sync::check` reports exactly those
-leftovers without changing the volume.
+A live mount recovers interrupted operations on the next write or `sync`.
+A reset loses that recovery state and can leave a volume that needs `fsck`.
+`hadris::fat::sync::check` reports problems without changing the volume.
 
 ## Mutation checklist
 
-- Close `File` handles (or call `close` on the node) so sizes reach the
-  directory entry; `sync` writes all of them. Closing does not flush the
-  device: call `File::sync_all` (`fsync`) or `sync` for durability.
+- Close `File` handles to publish file sizes. For durability, call
+  `File::sync_all` before closing or `sync` afterwards.
 - Removing a file that is still open fails with `ErrorKind::Busy`; close it
   first. A node you only looked up does not block removal; its id answers
   `ErrorKind::NotFound` afterwards until you `forget` it.

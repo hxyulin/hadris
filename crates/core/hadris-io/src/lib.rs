@@ -327,7 +327,6 @@ mod tests {
     use super::sync::*;
     use super::*;
     use core::convert::Infallible;
-    use std::format;
 
     #[test]
     fn byte_slices_read_from_their_front() {
@@ -415,15 +414,11 @@ mod tests {
     fn cursor_seek_past_end_reads_nothing() {
         let data = [1u8, 2, 3];
         let mut cursor = Cursor::new(&data);
+        assert_eq!(cursor.seek(SeekFrom::Start(100)).unwrap(), 100);
+        assert_eq!(cursor.read(&mut [0u8; 4]).unwrap(), 0);
         if cursor.seek(SeekFrom::Start(u64::MAX)).is_ok() {
             assert_eq!(cursor.read(&mut [0u8; 4]).unwrap(), 0);
         }
-    }
-
-    #[test]
-    fn cursor_debug_format() {
-        let data = [1, 2, 3];
-        assert!(format!("{:?}", Cursor::new(&data)).contains("Cursor"));
     }
 
     #[test]

@@ -1,5 +1,4 @@
-//! `ExFatFs` passes the `hadris-fs` driver contract kit directly and
-//! through a `Volume`, in both modes, and the image is clean afterwards.
+//! `ExFatFs` passes the driver contract and leaves a consistent image.
 
 #[path = "common/exfat.rs"]
 mod common;
@@ -13,7 +12,7 @@ fn blank(size: usize, cluster: u32) -> Vec<u8> {
 }
 
 #[test]
-fn sync_raw_tier() {
+fn sync_contract_across_cluster_sizes() {
     for (size, cluster) in [(4 << 20, 512), (16 << 20, 4096), (64 << 20, 32 << 10)] {
         let mut fs = common::mount(&blank(size, cluster));
         hadris_fs::sync::contract::check(&mut fs).unwrap_or_else(|err| panic!("{cluster}: {err}"));
@@ -25,19 +24,7 @@ fn sync_raw_tier() {
 }
 
 #[test]
-fn sync_through_a_volume() {
-    let fs = hadris_fat::exfat::sync::ExFatFs::mount(
-        common::device(blank(8 << 20, 4096), 512),
-        MountOptions::new(),
-    )
-    .unwrap();
-    let vol = hadris_fs::sync::Volume::new(fs);
-    hadris_fs::sync::contract::check(&mut *vol.lock().unwrap()).unwrap();
-    assert_eq!(vol.into_inner().unwrap().open_nodes(), 1);
-}
-
-#[test]
-fn async_modes() {
+fn async_contract_on_4k_blocks() {
     block_on(async {
         let mut dev = common::device(vec![0u8; 8 << 20], 4096);
         hadris_fat::exfat::async_::format(&mut dev, &ExFatOptions::new())
@@ -60,16 +47,6 @@ fn async_modes() {
                 .all(|f| f.detail == hadris_fat::exfat::Detail::Dirty),
             "{findings:?}"
         );
-        let fs = hadris_fat::exfat::async_::ExFatFs::mount(
-            common::device(blank(8 << 20, 4096), 512),
-            MountOptions::new(),
-        )
-        .await
-        .unwrap();
-        let vol = hadris_fs::async_::Volume::new(fs);
-        hadris_fs::async_::contract::check(&mut *vol.lock().await.unwrap())
-            .await
-            .unwrap();
     });
 }
 

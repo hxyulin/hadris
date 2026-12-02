@@ -169,6 +169,33 @@ fn contract_holds_on_a_blank_volume() {
 }
 
 #[test]
+fn fixture_is_unmounted_when_population_panics() {
+    let img = require_image!("PanicCleanup");
+    let mut mount = None;
+    let result: std::thread::Result<Option<()>> =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            img.with_mounted(|path| {
+                mount = Some(path.to_owned());
+                std::panic::panic_any("fixture population failed");
+            })
+        }));
+    if let Some(mount) = mount {
+        let panic = result.unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"fixture population failed")
+        );
+        assert!(
+            !mount.exists(),
+            "mount directory remained at {}",
+            mount.display()
+        );
+    } else {
+        assert!(result.unwrap().is_none());
+    }
+}
+
+#[test]
 fn nested_directories() {
     let img = require_image!("Nested");
     let mounted = img.with_mounted(|mnt| {

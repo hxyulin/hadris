@@ -110,31 +110,22 @@ impl NtfsTestImage {
     where
         F: FnOnce(&Path) -> R,
     {
-        let mount_dir = self.staging_path.join("mnt");
-        std::fs::create_dir_all(&mount_dir).ok()?;
+        let mount_dir = tempfile::tempdir().unwrap();
 
         self.fix_journal();
 
         let output = Command::new("ntfs-3g")
             .arg(&self.image_path)
-            .arg(&mount_dir)
+            .arg(mount_dir.path())
             .stderr(Stdio::piped())
             .stdout(Stdio::null())
             .output()
             .ok()?;
 
-        if !output.status.success() {
-            eprintln!(
-                "SKIP: ntfs-3g mount failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return None;
-        }
-
         // ntfs-3g-mac can exit successfully even when macFUSE failed to
         // perform the mount.  Do not let the closure populate the ordinary
         // staging directory and mistake that for an NTFS fixture.
-        if !is_mount_point(&mount_dir) {
+        if !is_mount_point(mount_dir.path()) {
             eprintln!(
                 "SKIP: ntfs-3g did not mount the image: {}",
                 String::from_utf8_lossy(&output.stderr)
@@ -142,15 +133,30 @@ impl NtfsTestImage {
             return None;
         }
 
-        let result = f(&mount_dir);
-
-        // Linux typically provides fusermount; macOS uses umount.
-        if !unmount(&mount_dir) {
-            eprintln!("SKIP: failed to unmount {}", mount_dir.display());
-            return None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(
+                output.status.success(),
+                "ntfs-3g failed after mounting: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            f(mount_dir.path())
+        }));
+        if !unmount(mount_dir.path()) {
+            let path = mount_dir.keep();
+            let message = format!("failed to unmount NTFS fixture at {}", path.display());
+            match result {
+                Ok(_) => panic!("{message}"),
+                Err(panic) => {
+                    eprintln!("{message}");
+                    std::panic::resume_unwind(panic);
+                }
+            }
         }
 
-        Some(result)
+        match result {
+            Ok(value) => Some(value),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     /// Clear the dirty journal flag so ntfscp / ntfs-3g won't refuse to work.

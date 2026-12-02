@@ -188,20 +188,8 @@
 //!
 //! ## Sync and async
 //!
-//! The same source is compiled once per enabled mode: `sync` and `async_`,
-//! whose futures are `Send` when the device and its operation state are. Each holds `FatFs`, `check` and, with `write`, `format` and `write`. The crate root holds only the mode-independent types.
-//!
-//! ## Modules
-//!
-//! - `sync::FatFs`, `async_::FatFs`: the driver
-//! - `sync::format`, `sync::write` and their `async` versions: the
-//!   formatter and the tree writer (require `write`)
-//! - `sync::check` and its `async` versions: the checker, from
-//!   `hadris-fat-raw`
-//! - `exfat`: the exFAT driver, `ExFatFs`, with its own `sync` and
-//!   `async_` modes, formatter and checker
-//! - `Detail` and `exfat::Detail`: what exactly is wrong with a volume, read
-//!   from mount and read errors with `Detail::of`
+//! Device operations live in `sync` or `async_`. Async futures are `Send`
+//! when both the device and its operation state are `Send`.
 //!
 //! ## The raw layer
 //!

@@ -833,7 +833,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         } else { 0 };
         let (old_parent, new_parent) = (dirs::parent_cluster(&self.fat, from_start), dirs::parent_cluster(&self.fat, to_start));
         self.invalidate_listings();
-        self.run = Some(Run { dir: to_start, first: plan.start, short: plan.start + plan.slots - 1 });
+        self.run = Some(Run { dir: to_start, first: plan.start, short: plan.short_slot() });
         self.rename = Some(Rename {
             source: Run { dir: from_start, first: src.first, short: src.slot },
             source_offset: src.offset,
@@ -1356,21 +1356,10 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// pending chain and returns its first cluster.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::fat::embedded", level = "trace", skip_all, fields(count = count)))]
     async fn allocate_zeroed(&mut self, count: u32) -> FsResult<u32, D::Error> {
-        let cluster_size = self.fat.geometry().cluster_size() as usize;
-        let mut last = 0;
-        for _ in 0..count {
-            let result = rawio::allocate(&mut self.dev, &mut self.block, &mut self.fat, Some(&mut self.pending.held)).await;
-            let cluster = self.note(result)?;
-            let at = self.fat.cluster_at(cluster)?;
-            let zeroed = rawio::write_zeros(&mut self.dev, &mut self.block, at, cluster_size).await;
-            self.note(zeroed)?;
-            if last != 0 {
-                self.set_fat(last, cluster).await?;
-                self.pending.held.set_extra(0);
-            }
-            last = cluster;
-        }
-        Ok(self.pending.held.head())
+        let result = mutation::allocate_zeroed(
+            &mut self.dev, &mut self.block, &mut self.fat, &mut self.pending.held, count, None::<fn()>,
+        ).await;
+        self.note(result)
     }
 
     /// Frees the chain at `first`, which nothing links any more, and
@@ -1422,7 +1411,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let kind = self.kind();
         let mut entry = new_entry(plan.short, plan.nt_case, is_dir, attrs, now, self.options.utc_offset());
         self.grow(&plan).await?;
-        let last = plan.start + plan.slots - 1;
+        let last = plan.short_slot();
         let mut walk = DirWalk::new(dir);
         let offset = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, last)
             .await?
@@ -1497,7 +1486,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// Writes `entry` and the long name of `new` into the run `plan` found
     /// and returns the short entry's offset.
     async fn insert_entry(&mut self, dir: DirStart, new: &NewName<'_>, plan: &Plan, entry: &ShortEntry) -> FsResult<u64, D::Error> {
-        let last = plan.start + plan.slots - 1;
+        let last = plan.short_slot();
         let mut walk = DirWalk::new(dir);
         let offset = rawio::slot_offset(&mut self.dev, &mut self.block, &self.fat, &mut walk, last)
             .await?
@@ -1507,17 +1496,10 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let mut written = 0;
         self.begin_write().await?;
         let rename = &mut self.rename;
-        let result = rawio::write_slots(
-            &mut self.dev,
-            &mut self.block,
-            &self.fat,
-            &mut walk,
-            plan.start,
-            plan.slots,
-            dirs::name_slots(new, entry, plan.slots, rename.as_mut().map(|rename| &mut rename.phase)),
-            &mut written,
-        )
-        .await;
+        let result = dirs::write_name(
+            &mut self.dev, &mut self.block, &self.fat, &mut walk, plan, (new, entry),
+            (&mut written, rename.as_mut().map(|rename| &mut rename.phase)),
+        ).await;
         self.note(result)?;
         self.run = None;
         Ok(offset)

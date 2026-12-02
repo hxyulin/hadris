@@ -494,19 +494,51 @@ pub fn exfatprogs_version(tool: &Tool) -> Option<(u32, u32, u32)> {
     ))
 }
 
-fn attach(path: &Path) -> Option<String> {
-    let out = Command::new("hdiutil")
-        .args([
-            "attach",
-            "-nomount",
-            "-imagekey",
-            "diskimage-class=CRawDiskImage",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    Some(text.split_whitespace().next()?.to_owned())
+fn attach(path: &Path, mount: Option<&Path>) -> String {
+    let mut command = Command::new("hdiutil");
+    command.args(["attach", "-imagekey", "diskimage-class=CRawDiskImage"]);
+    match mount {
+        Some(mount) => command.arg("-mountpoint").arg(mount),
+        None => command.arg("-nomount"),
+    };
+    let out = command.arg(path).output().expect("run hdiutil attach");
+    assert!(
+        out.status.success(),
+        "hdiutil attach {} failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .filter(|disk| disk.starts_with("/dev/disk"))
+        .unwrap_or_else(|| panic!("hdiutil did not report a device for {}", path.display()))
+        .to_owned()
+}
+
+fn detach(disk: &str) -> Result<(), String> {
+    let run = |extra: &[&str]| {
+        Command::new("hdiutil")
+            .arg("detach")
+            .args(extra)
+            .arg(disk)
+            .output()
+            .map_err(|error| format!("could not run hdiutil detach {disk}: {error}"))
+    };
+    for _ in 0..5 {
+        if run(&[])?.status.success() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let output = run(&["-force"])?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "hdiutil could not detach {disk}, even with -force: {}",
+        String::from_utf8_lossy(&output.stderr)
+    ))
 }
 
 fn run(tool: &Tool, path: &Path) -> Option<(bool, String)> {
@@ -528,14 +560,14 @@ fn run(tool: &Tool, path: &Path) -> Option<(bool, String)> {
                 .ok()?
         }
         Tool::MacOs => {
-            let disk = attach(path)?;
+            let disk = attach(path, None);
             let raw = disk.replace("/dev/disk", "/dev/rdisk");
             let out = Command::new("/sbin/fsck_exfat")
                 .args(["-n"])
                 .arg(&raw)
                 .output();
-            let _ = Command::new("hdiutil").args(["detach", &disk]).output();
-            out.ok()?
+            detach(&disk).unwrap_or_else(|error| panic!("{error}"));
+            out.expect("run fsck_exfat")
         }
     };
     let text = format!(
@@ -687,13 +719,18 @@ pub fn newfs_exfat(size: usize, label: &str) -> Option<Vec<u8>> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("newfs.img");
     std::fs::write(&path, vec![0u8; size]).unwrap();
-    let disk = attach(&path)?;
+    let disk = attach(&path, None);
     let out = Command::new("/sbin/newfs_exfat")
         .args(["-v", label])
         .arg(disk.replace("/dev/disk", "/dev/rdisk"))
         .output();
-    let _ = Command::new("hdiutil").args(["detach", &disk]).output();
-    assert!(out.ok()?.status.success(), "newfs_exfat failed");
+    detach(&disk).unwrap_or_else(|error| panic!("{error}"));
+    let out = out.expect("run newfs_exfat");
+    assert!(
+        out.status.success(),
+        "newfs_exfat failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Some(std::fs::read(&path).unwrap())
 }
 
@@ -706,35 +743,20 @@ pub fn with_macos_mount(image: &[u8], f: impl FnOnce(&Path)) -> Option<Vec<u8>> 
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kernel.img");
-    let mount = dir.path().join("mnt");
-    std::fs::create_dir(&mount).unwrap();
+    let mount = tempfile::tempdir().unwrap();
     std::fs::write(&path, image).unwrap();
-    let out = Command::new("hdiutil")
-        .args([
-            "attach",
-            "-imagekey",
-            "diskimage-class=CRawDiskImage",
-            "-mountpoint",
-        ])
-        .arg(&mount)
-        .arg(&path)
-        .output()
-        .ok()?;
-    assert!(
-        out.status.success(),
-        "hdiutil attach failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let disk = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()?
-        .to_owned();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mount)));
-    let detach = Command::new("hdiutil").args(["detach", &disk]).output();
+    let disk = attach(&path, Some(mount.path()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(mount.path())));
+    if let Err(error) = detach(&disk) {
+        let path = mount.keep();
+        eprintln!("{error}. Mount directory left at {}", path.display());
+        if result.is_ok() {
+            panic!("{error}");
+        }
+    }
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
-    assert!(detach.ok()?.status.success(), "hdiutil detach failed");
     Some(std::fs::read(&path).unwrap())
 }
 

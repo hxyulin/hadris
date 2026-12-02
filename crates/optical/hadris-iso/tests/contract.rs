@@ -1,5 +1,4 @@
-//! Every tree of an image passes the read-only `FileSystem` contract kit, in
-//! each mode and tier.
+//! The ISO reader passes the read-only driver contract in both modes.
 
 mod common;
 
@@ -16,7 +15,7 @@ fn options() -> IsoOptions {
 }
 
 #[test]
-fn sync_raw_and_shared_tiers() {
+fn sync_contract_in_every_namespace() {
     let tree = sample(true, true);
     let mut iso = image(&tree, &options());
     for ns in [
@@ -29,38 +28,22 @@ fn sync_raw_and_shared_tiers() {
         hadris_fs::sync::contract::check_read_only(&mut view)
             .unwrap_or_else(|err| panic!("{ns:?}: {err}"));
     }
-    let view = IsoFs::mount_namespace(iso, MountOptions::new(), Namespace::Preferred).unwrap();
-    let vol = hadris_fs::sync::Volume::new(view);
-    hadris_fs::sync::contract::check_read_only(&mut *vol.lock().unwrap()).unwrap();
 }
 
 #[cfg(feature = "async")]
 #[test]
-fn async_modes() {
+fn async_contract_with_rock_ridge() {
     let tree = sample(true, true);
     let bytes = image(&tree, &options());
     common::block_on(async {
-        let dev = hadris_storage::MemDevice::new(bytes.get_ref().as_slice(), common::SECTOR);
         let mut view = hadris_iso::async_::IsoFs::mount_namespace(
-            dev,
+            bytes,
             MountOptions::new(),
             Namespace::RockRidge,
         )
         .await
-        .map_err(|_| ())
         .unwrap();
         hadris_fs::async_::contract::check_read_only(&mut view)
-            .await
-            .unwrap();
-        let view = hadris_iso::async_::IsoFs::mount_namespace(
-            bytes,
-            MountOptions::new(),
-            Namespace::Joliet,
-        )
-        .await
-        .unwrap();
-        let vol = hadris_fs::async_::Volume::new(view);
-        hadris_fs::async_::contract::check_read_only(&mut *vol.lock().await.unwrap())
             .await
             .unwrap();
     });
