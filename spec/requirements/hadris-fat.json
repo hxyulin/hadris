@@ -402,7 +402,7 @@
         },
         {
           "path": "crates/block/hadris-fat/src/exfat/mkfs.rs",
-          "name": "format_volume"
+          "name": "format"
         }
       ],
       "tests": [
@@ -462,7 +462,7 @@
       "status": "verified",
       "symbols": [
         {
-          "path": "crates/block/hadris-fat/src/exfat/fs.rs",
+          "path": "crates/block/hadris-fat-raw/src/exfat/io/volume.rs",
           "name": "set_bit"
         },
         {
