@@ -460,6 +460,53 @@ mod device_tests {
         ))
     }
 
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri omits O_APPEND from F_GETFL")]
+    #[test]
+    fn file_device_rejects_append_mode() {
+        let path = temp_path("append");
+        std::fs::write(&path, [0u8; 512]).unwrap();
+        let open = || {
+            std::fs::File::options()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap()
+        };
+        let err = FileDevice::new(open()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err = FileDevice::with_block_size(open(), BlockSize::new(512).unwrap()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri does not implement F_SETFL on files")]
+    #[test]
+    fn file_device_rechecks_append_mode_after_construction() {
+        use std::os::fd::AsRawFd;
+
+        let path = temp_path("append-alias");
+        let original = [0u8; 512];
+        std::fs::write(&path, original).unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let alias = file.try_clone().unwrap();
+        let mut dev = FileDevice::new(file).unwrap();
+        // SAFETY: the descriptor stays open for this call, and F_SETFL takes an int.
+        let result = unsafe { libc::fcntl(alias.as_raw_fd(), libc::F_SETFL, libc::O_APPEND) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        let err = dev.write_blocks(BlockIndex::new(0), &[1; 512]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.location(), Some(Location::Block(0)));
+        assert_eq!(dev.block_count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn file_device_reads_writes_and_grows() {
         let path = temp_path("file");
@@ -512,6 +559,35 @@ mod device_tests {
         drop(read_only);
         assert_eq!(std::fs::read(&path).unwrap()[..512], [5; 512]);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_device_accepts_an_overlapped_image() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+
+        let path = temp_path("overlapped");
+        let open = || {
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(&path)
+                .unwrap()
+        };
+        std::fs::write(&path, []).unwrap();
+        let file = open();
+        assert_eq!(crate::host::file_len(&file).unwrap(), 0);
+        drop(file);
+
+        std::fs::write(&path, [9; 512]).unwrap();
+        let mut device = FileDevice::new(open()).unwrap();
+        assert_eq!(device.block_count(), 1);
+        let mut block = [0; 512];
+        device.read_blocks(BlockIndex::new(0), &mut block).unwrap();
+        assert_eq!(block, [9; 512]);
+        drop(device);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -51,6 +51,10 @@ Each published package owns its version and may be released independently.
 
 ### Fixed
 
+- **hadris-storage:** `FileDevice` rejects append-mode handles on Linux and
+  Android so a block write cannot silently append to the image.
+- **hadris-storage:** Windows disk geometry queries wait for pending I/O on
+  handles opened for overlapped I/O before releasing their buffers.
 - **hadris-apfs:** Snapshot mounts reject dataless, encrypted, deleted, and
   reverted snapshots. Keyed and fully loaded object maps skip mappings pending
   revert. Extended attribute listings report duplicates, and inline
