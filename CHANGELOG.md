@@ -17,6 +17,13 @@ Each published package owns its version and may be released independently.
 
 ### Changed
 
+- **hadris-cli:** On Windows, CPIO extraction refuses absolute and
+  drive-prefixed symlink targets.
+- The minimum supported Rust version is 1.89.0.
+- GPT and UDF checksums and APFS directory hashes use the `crc` crate.
+  The public checksum APIs retain their existing signatures.
+- `Guid` uses `uuid` for parsing, formatting, and version 4 generation.
+  Its on-disk byte order and accepted text forms are unchanged.
 - **hadris-apfs:** The default mount limits retained unpinned metadata and keeps
   nodes pinned by lookups or open handles.
 - **hadris-apfs:** `Container::directory_owned_entry_by_key` can look up a
@@ -51,6 +58,12 @@ Each published package owns its version and may be released independently.
 
 ### Fixed
 
+- **hadris-fs:** Reading a host tree on FreeBSD preserves device major and
+  minor numbers.
+- **hadris-fs, hadris-cli:** Tree writes and CPIO extraction resolve output
+  paths through directory handles and refuse symlink directory components.
+- **hadris-macros:** `send_async!` handles method type parameters with
+  function bounds that have their own return types.
 - **hadris-storage:** `FileDevice` rejects append-mode handles on Linux and
   Android so a block write cannot silently append to the image.
 - **hadris-storage:** Windows disk geometry queries wait for pending I/O on

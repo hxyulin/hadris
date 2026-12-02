@@ -15,7 +15,7 @@ Release assets cover Linux x86-64/ARM64 (static musl binaries), macOS Intel/
 Apple Silicon (macOS 11 or newer), and Windows x86-64. The `hadris` binary
 includes APFS inspection and extraction as `hadris apfs`.
 
-Or compile it from crates.io with Rust 1.88 or newer:
+Or compile it from crates.io with Rust 1.89 or newer:
 
 ```bash
 cargo install hadris-cli --version 3.0.0-rc.4 --locked

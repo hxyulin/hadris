@@ -6,6 +6,7 @@
 //! items; existing items follow the specification.
 
 use bytemuck::{Pod, Zeroable};
+use crc::{CRC_32_ISO_HDLC, Crc, Table};
 
 use crate::Guid;
 
@@ -398,27 +399,12 @@ impl RawGptEntry {
     }
 }
 
-const fn crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
+#[cfg(feature = "std")]
+const CRC_LANES: usize = 16;
+#[cfg(not(feature = "std"))]
+const CRC_LANES: usize = 1;
 
-static CRC_TABLE: [u32; 256] = crc_table();
+static GPT_CRC: Crc<u32, Table<CRC_LANES>> = Crc::<u32, Table<CRC_LANES>>::new(&CRC_32_ISO_HDLC);
 
 /// Incremental CRC32 (ISO-HDLC, the GPT checksum).
 #[derive(Debug, Clone, Copy)]
@@ -438,11 +424,10 @@ impl Crc32 {
 
     /// Adds `bytes`.
     pub fn update(&mut self, bytes: &[u8]) {
-        let mut crc = self.0;
-        for &byte in bytes {
-            crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
-        }
-        self.0 = crc;
+        // The digest constructor reflects its initial value.
+        let mut digest = GPT_CRC.digest_with_initial(self.0.reverse_bits());
+        digest.update(bytes);
+        self.0 = !digest.finalize();
     }
 
     /// The checksum of every byte added.
@@ -453,9 +438,7 @@ impl Crc32 {
 
 /// CRC32 (ISO-HDLC) of `bytes`, as GPT headers store it.
 pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = Crc32::new();
-    crc.update(bytes);
-    crc.finish()
+    GPT_CRC.checksum(bytes)
 }
 
 /// The CRC of a header block's first `header_size` bytes with the CRC
@@ -489,6 +472,14 @@ mod tests {
     fn crc32_matches_the_reference_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
+
+        let mut crc = Crc32::new();
+        crc.update(b"1234");
+        let saved = crc;
+        crc.update(b"");
+        crc.update(b"56789");
+        assert_eq!(crc.finish(), 0xCBF4_3926);
+        assert_eq!(saved.finish(), crc32(b"1234"));
     }
 
     #[test]

@@ -26,6 +26,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
+uuid = { workspace = true, features = ["v4"] }
 hadris = { workspace = true, features = ["std", "sync", "detect", "part", "apfs-encryption"] }
 hadris-cpio = { workspace = true, features = ["std", "sync", "write"] }
 hadris-fat = { workspace = true, features = ["std", "sync", "write"] }
@@ -38,9 +39,11 @@ hadris-storage = { workspace = true, features = ["std", "sync"] }
 hadris-udf = { workspace = true, features = ["std", "sync", "bridge"] }
 anyhow.workspace = true
 bytemuck.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
 clap.workspace = true
 tempfile.workspace = true
-zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 hadris-apfs = { workspace = true, features = ["std", "sync"] }

@@ -187,7 +187,7 @@ jobs:
     # Promote rustc warnings to errors so issues like `unconditional_recursion`
     # (see issue #23) fail CI instead of slipping through.
     env:
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
       RUSTFLAGS: "-D warnings"
     steps:
       - name: Require successful change classification
@@ -200,7 +200,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         if: needs.changes.outputs.rust == 'true'
         with:
-          toolchain: 1.88.0
+          toolchain: 1.89.0
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.rust == 'true'
       - name: Check workspace (default features)
@@ -239,7 +239,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ["1.88.0"]
+        toolchain: ["1.89.0"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -261,7 +261,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
       RUSTFLAGS: "-D warnings"
     strategy:
       fail-fast: false
@@ -273,7 +273,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: 1.88.0
+          toolchain: 1.89.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv-${{ matrix.group }}
@@ -287,7 +287,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
       RUSTFLAGS: "-D warnings"
     strategy:
       fail-fast: false
@@ -304,7 +304,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: 1.88.0
+          toolchain: 1.89.0
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
@@ -434,6 +434,7 @@ jobs:
             export RUSTUP_TOOLCHAIN=1.97.1 HADRIS_REQUIRE_TEST_DISK=1
             export HADRIS_TEST_DISK="$dev" HADRIS_TEST_DISK_LEN=4194304 HADRIS_TEST_DISK_BLOCK_SIZE=4096
             cargo test -p hadris-storage --lib device_tests
+            cargo test -p hadris-fs --lib device_number_uses_the_freebsd_layout
             cargo test -p hadris-fs --features std,sync --test tree content_path
 
   test-device-windows:

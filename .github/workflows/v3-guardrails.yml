@@ -57,7 +57,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # cargo-semver-checks needs a newer toolchain than the pinned 1.88.
+      # cargo-semver-checks needs a newer toolchain than the pinned 1.89.
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable

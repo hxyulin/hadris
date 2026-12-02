@@ -29,6 +29,7 @@ features = ["std", "sync", "async", "tracing"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+crc.workspace = true
 tracing = { workspace = true, optional = true }
 hadris-io = { workspace = true, default-features = false }
 hadris-fs = { workspace = true, default-features = false }

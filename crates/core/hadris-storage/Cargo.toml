@@ -20,7 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["std", "sync"]
 alloc = ["hadris-io/alloc"]
-std = ["alloc", "hadris-io/std", "dep:libc", "dep:windows-sys"]
+std = ["alloc", "hadris-io/std", "dep:libc", "dep:rustix", "dep:windows-sys"]
 sync = ["hadris-io/sync"]
 async = ["hadris-io/async"]
 
@@ -29,6 +29,9 @@ hadris-io = { workspace = true }
 hadris-macros.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
+[target.'cfg(any(target_vendor = "apple", target_os = "freebsd"))'.dependencies]
 libc = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]

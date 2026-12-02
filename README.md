@@ -4,7 +4,7 @@
 <h1 align="center">Hadris</h1>
 <p align="center">The Rust storage stack.</p>
 <p align="center">
-  <a href="rust-toolchain.toml"><img alt="Rust 1.88 or newer" src="https://img.shields.io/badge/Rust-1.88%2B-dea584?logo=rust"></a>
+  <a href="rust-toolchain.toml"><img alt="Rust 1.89 or newer" src="https://img.shields.io/badge/Rust-1.89%2B-dea584?logo=rust"></a>
   <a href="https://github.com/hxyulin/hadris/actions/workflows/rust.yml"><img alt="Rust CI" src="https://github.com/hxyulin/hadris/actions/workflows/rust.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/hxyulin/hadris/actions/workflows/docs.yml"><img alt="Documentation" src="https://github.com/hxyulin/hadris/actions/workflows/docs.yml/badge.svg?branch=main"></a>
   <a href="LICENSE-MIT"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
@@ -47,7 +47,7 @@ cargo binstall hadris-cli --version 3.0.0-rc.4
 hadris --help
 ```
 
-Or compile it using Rust 1.88 or newer:
+Or compile it using Rust 1.89 or newer:
 
 ```sh
 cargo install hadris-cli --version 3.0.0-rc.4 --locked

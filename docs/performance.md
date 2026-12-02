@@ -10,7 +10,7 @@ read runs and append traversal, with device counts and reproducible CSV data.
 ## FAT benchmark
 
 The harness needs no new dependencies and uses Cargo's optimized bench
-profile on Rust 1.88 or later:
+profile on Rust 1.89 or later:
 
 ```bash
 cargo bench -p hadris-fat --bench performance

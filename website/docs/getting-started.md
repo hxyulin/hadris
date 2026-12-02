@@ -31,7 +31,7 @@ cargo binstall hadris-cli --version 3.0.0-rc.4
 hadris --help
 ```
 
-Or compile it with Rust 1.88 or newer:
+Or compile it with Rust 1.89 or newer:
 
 ```sh
 cargo install hadris-cli --version 3.0.0-rc.4 --locked

@@ -14,7 +14,7 @@ use hadris_common::types::{
 // @hadris-tests boot::tests::check_bpb_rejects_bad_sizes, fatfs_format::rejects_bad_options_and_devices
 // @hadris-fuzz fat_read
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::AnyBitPattern, bytemuck::NoUninit)]
 pub struct RawBpb {
     /// BS_jmpBoot
     pub jump: [u8; 3],
@@ -81,13 +81,6 @@ pub struct RawBpb {
     pub total_sectors_32: [u8; 4],
 }
 
-// SAFETY: The `repr(C)` fields all have alignment one, so every byte belongs to a field.
-unsafe impl bytemuck::NoUninit for RawBpb {}
-// SAFETY: All fields are byte arrays or integer wrappers that admit zero.
-unsafe impl bytemuck::Zeroable for RawBpb {}
-// SAFETY: Every field admits all bit patterns; the layout has no padding or pointers.
-unsafe impl bytemuck::AnyBitPattern for RawBpb {}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 /// FAT12/16 extended BIOS parameter block and boot-sector payload.
@@ -124,7 +117,7 @@ pub struct RawBpbExt16 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::AnyBitPattern, bytemuck::NoUninit)]
 /// FAT32 extended BIOS parameter block and boot-sector payload.
 pub struct RawBpbExt32 {
     /// BPB_FatSz32
@@ -198,13 +191,6 @@ pub struct RawBpbExt32 {
     pub signature_word: U16<LittleEndian>,
 }
 
-// SAFETY: The `repr(C)` fields all have alignment one, so every byte belongs to a field.
-unsafe impl bytemuck::NoUninit for RawBpbExt32 {}
-// SAFETY: All fields are byte arrays or integer wrappers that admit zero.
-unsafe impl bytemuck::Zeroable for RawBpbExt32 {}
-// SAFETY: Every field admits all bit patterns; the layout has no padding or pointers.
-unsafe impl bytemuck::AnyBitPattern for RawBpbExt32 {}
-
 /// BPB_ExtFlags
 ///
 /// This is a union of the flags that are set in the BPB_ExtFlags field
@@ -223,7 +209,7 @@ pub struct BpbExt32Flags(u16);
 // @hadris-tests boot::tests::fs_info_signatures, fatfs_read::fsinfo_unknown_values_mount_and_count_by_scanning
 // @hadris-fuzz fat_read
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::AnyBitPattern, bytemuck::NoUninit)]
 pub struct RawFsInfo {
     /// FSI_LeadSig
     ///
@@ -252,10 +238,3 @@ pub struct RawFsInfo {
     /// The trail signature, this have to be 0xAA550000
     pub trail_signature: U32<LittleEndian>,
 }
-
-// SAFETY: The `repr(C, packed)` layout has no padding, so every byte belongs to a field.
-unsafe impl bytemuck::NoUninit for RawFsInfo {}
-// SAFETY: All fields are byte arrays or integer wrappers that admit zero.
-unsafe impl bytemuck::Zeroable for RawFsInfo {}
-// SAFETY: Every field admits all bit patterns; the layout has no padding or pointers.
-unsafe impl bytemuck::AnyBitPattern for RawFsInfo {}

@@ -19,6 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = []
 
 [dependencies]
+crc.workspace = true
 bitflags = { workspace = true }
 bytemuck = { workspace = true, features = ["derive", "min_const_generics"] }
 

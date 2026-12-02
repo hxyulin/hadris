@@ -272,19 +272,14 @@ impl DirectorySearchKey<'_> {
 
 #[cfg(feature = "alloc")]
 fn ascii_directory_hash(name: &str, case_insensitive: bool) -> u32 {
+    static NAME_CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
     // APFS keeps the low 22 bits of the uncomplemented CRC-32C of the UTF-32LE name without its terminator.
-    let mut crc = u32::MAX;
+    let mut digest = NAME_CRC.digest();
     for byte in name.bytes() {
         let ascii = if case_insensitive { byte.to_ascii_lowercase() } else { byte };
-        for byte in u32::from(ascii).to_le_bytes() {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
-            }
-        }
+        digest.update(&u32::from(ascii).to_le_bytes());
     }
-    crc & 0x003f_ffff
+    !digest.finalize() & 0x003f_ffff
 }
 
 #[cfg(feature = "alloc")]

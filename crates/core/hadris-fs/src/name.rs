@@ -1,6 +1,8 @@
 use core::fmt;
 use core::str::Utf8Error;
 
+use ref_cast::{RefCastCustom, ref_cast_custom};
+
 use crate::ErrorKind;
 
 /// Why a byte string is not a valid [`Name`].
@@ -82,7 +84,7 @@ const fn validate(bytes: &[u8]) -> Result<(), NameError> {
 /// that is empty, is `.` or `..`, or contains `/` or NUL with
 /// [`ErrorKind::InvalidInput`], and [`check`](Self::check) is how it tells.
 /// The encoding is filesystem-defined, so the bytes need not be UTF-8.
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, RefCastCustom)]
 #[repr(transparent)]
 pub struct Name([u8]);
 
@@ -93,11 +95,8 @@ impl Name {
     }
 
     /// Views `bytes` as a name in a `const` context.
-    pub const fn from_bytes(bytes: &[u8]) -> &Name {
-        // SAFETY: `Name` is `repr(transparent)` over `[u8]`, so the pointer
-        // cast preserves layout, metadata and lifetime.
-        unsafe { &*(bytes as *const [u8] as *const Name) }
-    }
+    #[ref_cast_custom]
+    pub const fn from_bytes(bytes: &[u8]) -> &Name;
 
     /// Checks that the name can name a directory entry: it is not empty,
     /// `.` or `..`, and holds no `/` or NUL byte.
@@ -490,6 +489,15 @@ mod tests {
     fn name_const_constructor() {
         const NAME: &Name = Name::from_bytes(b"boot");
         assert_eq!(NAME.as_bytes(), b"boot");
+    }
+
+    #[test]
+    fn name_from_bytes_borrows_the_original_subslice() {
+        let data = [0, 0xff, b'a', b'/'];
+        let bytes = &data[1..3];
+        let name = Name::from_bytes(bytes);
+        assert_eq!(name.as_bytes(), [0xff, b'a']);
+        assert!(core::ptr::eq(name.as_bytes(), bytes));
     }
 
     #[test]

@@ -33,6 +33,8 @@ unused-license-exception = "allow"
 exceptions = [
     # libFuzzer's runtime, linked only into the fuzz harnesses.
     { name = "libfuzzer-sys", allow = ["NCSA"] },
+    # Windows filesystem bindings used by cap-primitives.
+    { name = "winx", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 
 [licenses.private]

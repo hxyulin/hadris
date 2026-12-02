@@ -122,15 +122,9 @@ fn parse_uuid(value: &str) -> Result<[u8; 16], String> {
     {
         return Err("expected a UUID such as 01234567-89ab-cdef-0123-456789abcdef".into());
     }
-    let digits: String = value.chars().filter(|c| *c != '-').collect();
-    if digits.len() != 32 || !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("UUID must contain 32 hexadecimal digits".into());
-    }
-    let mut uuid = [0; 16];
-    for (i, byte) in uuid.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).map_err(|err| err.to_string())?;
-    }
-    Ok(uuid)
+    uuid::Uuid::try_parse(value)
+        .map(uuid::Uuid::into_bytes)
+        .map_err(|_| "UUID must contain 32 hexadecimal digits".into())
 }
 
 fn read_password(mut input: impl BufRead) -> Result<zeroize::Zeroizing<Vec<u8>>> {
@@ -190,20 +184,8 @@ pub fn run(args: Args) -> Result<()> {
             println!("Block size: {}", latest.block_size);
             println!("Block count: {}", latest.block_count);
             for volume in container.volume_superblocks(&latest)? {
-                let uuid = volume.volume_id;
-                let hex = uuid
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
-                println!(
-                    "Object ID: {}; UUID: {}-{}-{}-{}-{}",
-                    volume.object.identifier,
-                    &hex[..8],
-                    &hex[8..12],
-                    &hex[12..16],
-                    &hex[16..20],
-                    &hex[20..]
-                );
+                let uuid = uuid::Uuid::from_bytes(volume.volume_id);
+                println!("Object ID: {}; UUID: {uuid}", volume.object.identifier);
                 println!(
                     "Volume {}: {} ({} files, {} directories, {} snapshots)",
                     volume.fs_index,
