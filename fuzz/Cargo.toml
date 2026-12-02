@@ -15,6 +15,7 @@ name = "hadris-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
+rust-version = "1.89.0"
 
 [package.metadata]
 cargo-fuzz = true
@@ -101,6 +102,7 @@ bench = false
 
 # Detach from the parent workspace — cargo-fuzz packages are standalone.
 [workspace]
+resolver = "3"
 
 [[bin]]
 name = "apfs_read"

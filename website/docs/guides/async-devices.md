@@ -114,4 +114,4 @@ Production tests cover local devices, Send devices with local operation state,
 borrowed Send futures executed on scoped threads, read/write round trips,
 cache invalidation and retry, partial stream transfers, thread-driven wakeups,
 errors and cancellation. ISO sessions and UDF bridge writing are included.
-CI runs the affected crates on Rust 1.88 and Rust 1.97.1.
+CI runs the affected crates on Rust 1.89 and Rust 1.97.1.

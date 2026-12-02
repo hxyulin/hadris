@@ -221,23 +221,20 @@ le_int!(
     U64Le, u64, 8
 );
 
+static DESCRIPTOR_CRC: crc::Crc<u16, crc::Table<16>> =
+    crc::Crc::<u16, crc::Table<16>>::new(&crc::CRC_16_XMODEM);
+
 /// The CRC of a descriptor: CRC-CCITT with polynomial `0x1021` and
 /// initial value zero (ECMA-167 3/7.2.6).
 pub const fn crc16(data: &[u8]) -> u16 {
-    crc16_update(0, data)
+    DESCRIPTOR_CRC.checksum(data)
 }
 
 /// Continues [`crc16`] over more bytes.
 pub const fn crc16_update(crc: u16, data: &[u8]) -> u16 {
-    let mut crc = crc;
-    let mut i = 0;
-    while i < data.len() {
-        let mut x = ((crc >> 8) ^ data[i] as u16) & 0xFF;
-        x ^= x >> 4;
-        crc = (crc << 8) ^ (x << 12) ^ (x << 5) ^ x;
-        i += 1;
-    }
-    crc
+    let mut digest = DESCRIPTOR_CRC.digest_with_initial(crc);
+    digest.update(data);
+    digest.finalize()
 }
 
 /// Descriptor tag (ECMA-167 3/7.2).
@@ -607,8 +604,10 @@ mod tests {
 
     #[test]
     fn crc_matches_the_itu_reference() {
+        const CHUNKED: u16 = crc16_update(crc16(b"1234"), b"56789");
         assert_eq!(crc16(&[]), 0);
         assert_eq!(crc16(b"123456789"), 0x31C3);
+        assert_eq!(CHUNKED, 0x31C3);
     }
 
     #[test]

@@ -588,9 +588,7 @@ unsafe fn disk_ioctl<T>(file: &File, code: u32) -> Option<T> {
     use core::ptr::null;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, FALSE, TRUE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::IO::{
-        DeviceIoControl, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0,
-    };
+    use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
     // SAFETY: Null attributes and name request a private, unnamed event.
@@ -601,16 +599,9 @@ unsafe fn disk_ioctl<T>(file: &File, code: u32) -> Option<T> {
     // SAFETY: CreateEventW returned a new handle that we own.
     let event = unsafe { OwnedHandle::from_raw_handle(event) };
     let mut overlapped = OVERLAPPED {
-        Internal: 0,
-        InternalHigh: 0,
-        Anonymous: OVERLAPPED_0 {
-            Anonymous: OVERLAPPED_0_0 {
-                Offset: 0,
-                OffsetHigh: 0,
-            },
-        },
         // Suppress packets carrying this stack pointer to any completion port.
         hEvent: event.as_raw_handle().map_addr(|addr| addr | 1),
+        ..OVERLAPPED::default()
     };
     let request = &raw mut overlapped;
     let mut output = MaybeUninit::<T>::uninit();

@@ -5,7 +5,7 @@
 #   base-ref          the branch a change lands on (default: origin/main,
 #                     then main); the fallback baseline is the merge-base of
 #                     HEAD and this ref
-#   SEMVER_TOOLCHAIN  rustup toolchain to run under (default: stable; 1.88 is too old)
+#   SEMVER_TOOLCHAIN  rustup toolchain to run under (default: stable; 1.89 is too old)
 #
 # Each crate is checked against its latest 3.x release, the newest tag
 # `<crate>-vX.Y.Z` with X >= 3 and no pre-release. A crate without such a

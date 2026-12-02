@@ -1,5 +1,6 @@
 use core::fmt;
 use core::str::FromStr;
+use uuid::Uuid;
 
 /// A 128-bit GUID in the mixed-endian byte order GPT and exFAT store.
 ///
@@ -42,25 +43,12 @@ impl Guid {
 
     /// A GUID from the five groups of its text form, as numbers.
     pub const fn from_fields(time_low: u32, time_mid: u16, time_hi: u16, rest: [u8; 8]) -> Self {
-        let a = time_low.to_le_bytes();
-        let b = time_mid.to_le_bytes();
-        let c = time_hi.to_le_bytes();
-        Self([
-            a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], rest[0], rest[1], rest[2], rest[3],
-            rest[4], rest[5], rest[6], rest[7],
-        ])
+        Self(Uuid::from_fields(time_low, time_mid, time_hi, &rest).to_bytes_le())
     }
 
     /// Whether every byte is zero.
     pub const fn is_nil(self) -> bool {
-        let mut i = 0;
-        while i < 16 {
-            if self.0[i] != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        Uuid::from_bytes(self.0).is_nil()
     }
 
     /// Parses the 36-character text form `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
@@ -80,91 +68,28 @@ impl Guid {
         if s.len() != 36 || s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
             return None;
         }
-        let mut digits = [0u8; 32];
-        let mut n = 0;
-        let mut i = 0;
-        while i < 36 {
-            if i != 8 && i != 13 && i != 18 && i != 23 {
-                digits[n] = match hex(s[i]) {
-                    Some(v) => v,
-                    None => return None,
-                };
-                n += 1;
-            }
-            i += 1;
+        match Uuid::try_parse(text) {
+            Ok(uuid) => Some(Self(uuid.to_bytes_le())),
+            Err(_) => None,
         }
-        let mut text_order = [0u8; 16];
-        let mut k = 0;
-        while k < 16 {
-            text_order[k] = (digits[2 * k] << 4) | digits[2 * k + 1];
-            k += 1;
-        }
-        let t = text_order;
-        Some(Self([
-            t[3], t[2], t[1], t[0], t[5], t[4], t[7], t[6], t[8], t[9], t[10], t[11], t[12], t[13],
-            t[14], t[15],
-        ]))
     }
 
-    /// A random version 4 GUID from the standard library's hasher keys,
-    /// which the operating system seeds.
+    /// A random version 4 GUID from the operating system's random generator.
     ///
-    /// Hadris never makes one on its own: every constructor that needs a
-    /// GUID takes it.
+    /// Constructors that require a GUID take one from the caller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating system cannot provide random bytes.
     #[cfg(feature = "std")]
     pub fn random() -> Self {
-        use std::hash::{BuildHasher, Hasher};
-
-        static COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        let state = std::collections::hash_map::RandomState::new();
-        let mut bytes = [0u8; 16];
-        for (i, chunk) in bytes.chunks_mut(8).enumerate() {
-            let mut hasher = state.build_hasher();
-            hasher.write_u64(COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
-            hasher.write_usize(i);
-            if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-                hasher.write_u128(now.as_nanos());
-            }
-            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
-        }
-        bytes[7] = (bytes[7] & 0x0F) | 0x40;
-        bytes[8] = (bytes[8] & 0x3F) | 0x80;
-        Self(bytes)
-    }
-}
-
-const fn hex(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
+        Self(Uuid::new_v4().to_bytes_le())
     }
 }
 
 impl fmt::Display for Guid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let b = &self.0;
-        write!(
-            f,
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            b[3],
-            b[2],
-            b[1],
-            b[0],
-            b[5],
-            b[4],
-            b[7],
-            b[6],
-            b[8],
-            b[9],
-            b[10],
-            b[11],
-            b[12],
-            b[13],
-            b[14],
-            b[15]
-        )
+        fmt::Display::fmt(&Uuid::from_bytes_le(self.0).hyphenated(), f)
     }
 }
 

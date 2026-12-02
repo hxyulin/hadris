@@ -35,7 +35,7 @@ bytemuck = { workspace = true, features = [
   "derive",
   "min_const_generics",
 ] }
-defmt = { version = "1.0", optional = true }
+defmt = { version = "1.2", optional = true }
 
 [dev-dependencies]
 hadris-io = { workspace = true }

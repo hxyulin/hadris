@@ -13,6 +13,11 @@ fn roundtrip<T: bytemuck::AnyBitPattern + bytemuck::NoUninit>(expected_size: usi
     let bytes: Vec<u8> = (0..expected_size).map(|index| index as u8).collect();
     let value: T = bytemuck::pod_read_unaligned(&bytes);
     assert_eq!(bytemuck::bytes_of(&value), bytes);
+
+    let mut zeroed = T::zeroed();
+    assert!(bytemuck::bytes_of(&zeroed).iter().all(|&byte| byte == 0));
+    bytemuck::bytes_of_mut(&mut zeroed).copy_from_slice(&bytes);
+    assert_eq!(bytemuck::bytes_of(&zeroed), bytes);
 }
 
 #[test]

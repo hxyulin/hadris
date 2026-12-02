@@ -114,44 +114,26 @@ mod zone {
 
 #[cfg(windows)]
 mod zone {
-    #[repr(C)]
-    struct SystemTime([u16; 8]);
-
-    #[repr(C)]
-    struct TimeZoneInformation {
-        bias: i32,
-        standard_name: [u16; 32],
-        standard_date: SystemTime,
-        standard_bias: i32,
-        daylight_name: [u16; 32],
-        daylight_date: SystemTime,
-        daylight_bias: i32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
-    }
+    use windows_sys::Win32::System::SystemServices::{
+        TIME_ZONE_ID_DAYLIGHT, TIME_ZONE_ID_STANDARD,
+    };
+    use windows_sys::Win32::System::Time::{
+        GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+    };
 
     pub(super) fn offset_minutes() -> i16 {
-        let mut info = TimeZoneInformation {
-            bias: 0,
-            standard_name: [0; 32],
-            standard_date: SystemTime([0; 8]),
-            standard_bias: 0,
-            daylight_name: [0; 32],
-            daylight_date: SystemTime([0; 8]),
-            daylight_bias: 0,
-        };
+        let mut info = TIME_ZONE_INFORMATION::default();
         // SAFETY: `info` is a valid, writable TIME_ZONE_INFORMATION.
         let id = unsafe { GetTimeZoneInformation(&mut info) };
-        let bias = match id {
-            1 => info.bias + info.standard_bias,
-            2 => info.bias + info.daylight_bias,
-            u32::MAX => return 0,
-            _ => info.bias,
+        if id == TIME_ZONE_ID_INVALID {
+            return 0;
+        }
+        let additional_bias = match id {
+            TIME_ZONE_ID_STANDARD => info.StandardBias,
+            TIME_ZONE_ID_DAYLIGHT => info.DaylightBias,
+            _ => 0,
         };
-        i16::try_from(-bias).unwrap_or(0)
+        i16::try_from(-i64::from(info.Bias) - i64::from(additional_bias)).unwrap_or(0)
     }
 }
 

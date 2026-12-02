@@ -17,6 +17,11 @@ Each published package owns its version and may be released independently.
 
 ### Changed
 
+- The minimum supported Rust version is 1.89.0.
+- GPT and UDF checksums and APFS directory hashes use the `crc` crate.
+  The public checksum APIs retain their existing signatures.
+- `Guid` uses `uuid` for parsing, formatting, and version 4 generation.
+  Its on-disk byte order and accepted text forms are unchanged.
 - **hadris-apfs:** The default mount limits retained unpinned metadata and keeps
   nodes pinned by lookups or open handles.
 - **hadris-apfs:** `Container::directory_owned_entry_by_key` can look up a

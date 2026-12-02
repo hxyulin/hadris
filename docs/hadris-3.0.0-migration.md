@@ -70,7 +70,7 @@ Choose the next section according to the application:
 | CPIO on a pipe | `sync` or `async`, and `cpio`; `write` for writing | Keep byte streams; use `CpioReader` or `Writer` |
 
 See [stability](../website/docs/stability.md) for the 3.x compatibility policy,
-preview crates, and raw crates. The MSRV remains Rust 1.88.0.
+preview crates, and raw crates. The minimum supported Rust version is 1.89.0.
 
 The principles behind these changes are in
 [principles and features](v3-api-design.md); use the
