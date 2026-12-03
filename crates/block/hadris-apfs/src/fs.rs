@@ -212,13 +212,8 @@ impl Nodes {
     }
 
     #[cfg(feature = "write")]
-    fn clear_cache(&mut self) {
-        self.recent.clear();
-        self.inodes.clear();
-        self.damaged.clear();
-        self.directories.clear();
-        self.extents.clear();
-        self.symlinks.clear();
+    fn invalidate(&mut self, node: u64) {
+        self.release(node);
     }
 
     /// Drops everything held for `node`.
@@ -297,7 +292,6 @@ io_transform! {
 /// The usual mount constructors remain read-only. With `write`, explicit
 /// writable mounts validate the supported single-volume, unencrypted layout.
 /// Each mutation publishes a durable checkpoint before returning.
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct ApfsFs<D> {
     container: Container<D>,
@@ -306,6 +300,21 @@ pub struct ApfsFs<D> {
     nodes: Nodes,
     #[cfg(feature = "write")]
     writable: bool,
+    #[cfg(feature = "write")]
+    clock: core::panic::AssertUnwindSafe<&'static dyn hadris_fs::Clock>,
+}
+
+impl<D: core::fmt::Debug> core::fmt::Debug for ApfsFs<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut s = f.debug_struct("ApfsFs");
+        s.field("container", &self.container)
+            .field("checkpoint", &self.checkpoint)
+            .field("volume", &self.volume)
+            .field("nodes", &self.nodes);
+        #[cfg(feature = "write")]
+        s.field("writable", &self.writable);
+        s.finish_non_exhaustive()
+    }
 }
 
 impl<D: BlockDevice> ApfsFs<D> {
@@ -468,6 +477,8 @@ impl<D: BlockDevice> ApfsFs<D> {
             nodes: Nodes::new(options.node_limit()),
             #[cfg(feature = "write")]
             writable,
+            #[cfg(feature = "write")]
+            clock: core::panic::AssertUnwindSafe(options.clock()),
         };
         let _ = writable;
         #[cfg(feature = "write")]
@@ -606,6 +617,15 @@ impl<D: BlockDevice> ApfsFs<D> {
         if let Some(inode) = self.nodes.inodes.get(&id) {
             return Ok(*inode);
         }
+        #[cfg(feature = "write")]
+        if self.writable {
+            if let Some(result) = self.container.cached_write_inode(id) {
+                let inode = result?;
+                self.nodes.reserve(id)?;
+                self.nodes.inodes.insert(id, inode);
+                return Ok(inode);
+            }
+        }
         self.nodes.reserve(id)?;
         let inode = self.read_inode(id).await?;
         if let Some(reason) = self.entry_damage(inode.parent_id, id, &inode).await? {
@@ -699,6 +719,13 @@ impl<D: BlockDevice> ApfsFs<D> {
     async fn load_extents(&mut self, inode: &InodeRecord) -> FsResult<(), D::Error> {
         if self.nodes.extents.contains_key(&inode.private_id) {
             return Ok(());
+        }
+        #[cfg(feature = "write")]
+        if self.writable {
+            if let Some(extents) = self.container.cached_write_extents(inode.private_id) {
+                self.nodes.extents.insert(inode.private_id, extents);
+                return Ok(());
+            }
         }
         let extents = self.read_extents(inode).await?;
         self.nodes.extents.insert(inode.private_id, extents);
@@ -1198,10 +1225,16 @@ impl<D: BlockDevice> ApfsFs<D> {
         }
     }
 
-    async fn mutate(&mut self, operation: crate::write::WriteOperation<'_>) -> FsResult<Option<u64>, D::Error> {
-        let result = self.container.mutate(&mut self.checkpoint, &mut self.volume, operation).await;
-        self.nodes.clear_cache();
-        result
+    async fn mutate(&mut self, operation: crate::write::WriteOperation<'_>, invalidated: &[u64]) -> FsResult<Option<u64>, D::Error> {
+        let now = crate::write::timestamp::<D::Error>(self.clock.0.now())?;
+        let result = self.container.mutate(&mut self.checkpoint, &mut self.volume, now, operation).await?;
+        for &node in invalidated {
+            self.nodes.invalidate(node);
+        }
+        if let Some(created) = result {
+            self.nodes.invalidate(created);
+        }
+        Ok(result)
     }
 
     async fn writable_file(&mut self, node: NodeId) -> FsResult<(), D::Error> {
@@ -1223,7 +1256,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     pub async fn setattr(&mut self, node: NodeId, changes: &SetAttr) -> FsResult<(), D::Error> {
         self.require_writable()?;
         self.inode(node).await?;
-        self.mutate(crate::write::WriteOperation::SetAttr { node: node.get(), attrs: changes }).await?;
+        self.mutate(crate::write::WriteOperation::SetAttr { node: node.get(), attrs: changes }, &[node.get()]).await?;
         Ok(())
     }
 
@@ -1235,14 +1268,14 @@ impl<D: BlockDevice> ApfsFs<D> {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.mutate(crate::write::WriteOperation::Write { node: node.get(), offset, data: buf }).await?;
+        self.mutate(crate::write::WriteOperation::Write { node: node.get(), offset, data: buf }, &[node.get()]).await?;
         Ok(buf.len())
     }
 
     /// Truncates or zero-extends a file.
     pub async fn truncate(&mut self, node: NodeId, len: u64) -> FsResult<(), D::Error> {
         self.writable_file(node).await?;
-        self.mutate(crate::write::WriteOperation::Truncate { node: node.get(), len }).await?;
+        self.mutate(crate::write::WriteOperation::Truncate { node: node.get(), len }, &[node.get()]).await?;
         Ok(())
     }
 
@@ -1261,7 +1294,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         self.reserve_created_node()?;
         let id = self.mutate(crate::write::WriteOperation::Create {
             parent: dir.get(), name: name.as_bytes(), directory, attrs,
-        }).await?.ok_or(ErrorKind::Corrupt)?;
+        }, &[dir.get()]).await?.ok_or(ErrorKind::Corrupt)?;
         let node = NodeId::new(id).ok_or(ErrorKind::Corrupt)?;
         self.pin(node)?;
         Ok(node)
@@ -1297,7 +1330,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         self.check_removal(&inode)?;
         self.mutate(crate::write::WriteOperation::Remove {
             parent: dir.get(), name: name.as_bytes(), directory,
-        }).await?;
+        }, &[dir.get(), id]).await?;
         if directory || inode.link_or_child_count <= 1 {
             self.removed(id);
         }
@@ -1379,12 +1412,17 @@ impl<D: BlockDevice> ApfsFs<D> {
                 ancestor = NodeId::new(parent).ok_or(ErrorKind::Corrupt)?;
             }
         }
-        self.mutate(crate::write::WriteOperation::Rename {
-            from_parent: from_dir.get(), from: from.as_bytes(),
-            to_parent: to_dir.get(), to: to.as_bytes(), replace,
-        }).await?;
         if let Some(target) = removed {
+            self.mutate(crate::write::WriteOperation::Rename {
+                from_parent: from_dir.get(), from: from.as_bytes(),
+                to_parent: to_dir.get(), to: to.as_bytes(), replace,
+            }, &[from_dir.get(), to_dir.get(), source, target]).await?;
             self.removed(target);
+        } else {
+            self.mutate(crate::write::WriteOperation::Rename {
+                from_parent: from_dir.get(), from: from.as_bytes(),
+                to_parent: to_dir.get(), to: to.as_bytes(), replace,
+            }, &[from_dir.get(), to_dir.get(), source]).await?;
         }
         Ok(())
     }

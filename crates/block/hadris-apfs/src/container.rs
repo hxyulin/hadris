@@ -37,6 +37,8 @@ pub struct Container<D> {
     device_block_size: u32,
     #[cfg(feature = "write")]
     write_in_flight: bool,
+    #[cfg(feature = "write")]
+    write_state: Option<crate::write::WriteState>,
     #[cfg(feature = "alloc")]
     zero_error: Option<ApfsError>,
     /// The filesystem trees of the volume queried last, so that keyed
@@ -333,6 +335,8 @@ where
                 Ok(Self { device, info, device_block_size,
                     #[cfg(feature = "write")]
                     write_in_flight: false,
+                    #[cfg(feature = "write")]
+                    write_state: None,
                     #[cfg(feature = "alloc")]
                     zero_error,
                     #[cfg(feature = "alloc")]

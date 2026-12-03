@@ -134,17 +134,13 @@ fn name<E>(bytes: &[u8]) -> FsResult<&str, E> {
     Ok(text)
 }
 fn name_hash(text: &str) -> u32 {
+    static NAME_CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
     let normal = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(text);
-    let mut crc = u32::MAX;
+    let mut digest = NAME_CRC.digest();
     for c in normal.chars() {
-        for byte in u32::from(c).to_le_bytes() {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1));
-            }
-        }
+        digest.update(&u32::from(c).to_le_bytes());
     }
-    crc & 0x3f_ffff
+    !digest.finalize() & 0x3f_ffff
 }
 pub(crate) fn drec_key(parent: u64, text: &str, hashed: bool) -> Vec<u8> {
     let mut k = key(parent, 9);
@@ -164,8 +160,8 @@ pub(crate) fn timestamp<E>(t: hadris_fs::DateTime) -> FsResult<u64, E> {
         .and_then(|v| v.checked_add(u64::from(t.nanoseconds())))
         .ok_or_else(|| ErrorKind::LimitExceeded.into())
 }
-fn attrs<E>(v: &mut [u8], a: &SetAttr, creating: bool) -> FsResult<(), E> {
-    if !creating && a.attributes().is_some_and(|v| !v.is_empty()) {
+fn attrs<E>(v: &mut [u8], a: &SetAttr) -> FsResult<(), E> {
+    if a.attributes().is_some_and(|v| !v.is_empty()) {
         return Err(ErrorKind::Unsupported.into());
     }
     if let Some(p) = a.permissions() {
@@ -188,6 +184,22 @@ fn attrs<E>(v: &mut [u8], a: &SetAttr, creating: bool) -> FsResult<(), E> {
     Ok(())
 }
 
+fn key_id_type(k: &[u8]) -> (u64, u8) {
+    let h = raw64(k, 0);
+    (h & 0x0fff_ffff_ffff_ffff, (h >> 60) as u8)
+}
+
+#[derive(Debug)]
+pub(crate) struct MetadataOutcome {
+    pub created: Option<u64>,
+    pub removed: Option<u64>,
+    pub freed_data: Vec<(u64, u64)>,
+    pub delta_files: i64,
+    pub delta_dirs: i64,
+    pub delta_symlinks: i64,
+}
+
+#[derive(Debug)]
 pub(crate) struct Records {
     pub entries: Vec<OwnedEntry>,
     pub next_id: u64,
@@ -212,12 +224,12 @@ impl Records {
             match k.record_type {
                 FS_TYPE_INODE => {
                     let i = InodeRecord::parse(&e.key, &e.value)?;
-                    if i.bsd_flags != 0 || i.uncompressed_size != 0 {
-                        return Err(unsupported("APFS write BSD inode flags or compressed size"));
+                    if i.uncompressed_size != 0 {
+                        return Err(unsupported("APFS write compressed size"));
                     }
                     if e.key.len() != 8
                         || i.private_id != i.id
-                        || i.is_compressed()
+                        || (i.mode & 0o170000 == 0o100000 && i.is_compressed())
                         || !matches!(i.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
                         || (i.mode & 0o170000 != 0o040000 && i.link_or_child_count != 1)
                         || raw64(&e.value, 48) & !u64::from(i.id == 3) != 0
@@ -265,9 +277,7 @@ impl Records {
                             .checked_add(x.length / BLOCK as u64)
                             .is_none_or(|end| end > blocks)
                     {
-                        return Err(unsupported(
-                            "APFS write encrypted, sparse or malformed extents",
-                        ));
+                        return Err(unsupported("APFS write encrypted or malformed extents"));
                     }
                     extents.push(x);
                 }
@@ -381,24 +391,24 @@ impl Records {
             let first = extents.partition_point(|e| e.id < i.id);
             let end = extents.partition_point(|e| e.id <= i.id);
             let owned = &extents[first..end];
-            let mut logical = 0u64;
-            for x in owned {
-                if x.logical_address != logical {
-                    return Err(unsupported("APFS sparse files"));
-                }
-                logical = logical
-                    .checked_add(x.length)
-                    .ok_or(crate::ApfsError::AddressOverflow)?;
-                physical.push((x.physical_block, x.physical_block + x.length / BLOCK as u64));
-            }
             let size = i.data_stream_size.unwrap_or(0);
+            let rounded = size
+                .checked_add(BLOCK as u64 - 1)
+                .map(|s| s / BLOCK as u64 * BLOCK as u64)
+                .ok_or(crate::ApfsError::AddressOverflow)?;
             if i.mode & 0o170000 == 0o100000 {
-                if size
-                    .checked_add(BLOCK as u64 - 1)
-                    .map(|s| s / BLOCK as u64 * BLOCK as u64)
-                    != Some(logical)
-                    || (size > 0) != streams.contains(&i.id)
-                {
+                let mut prev_end = 0u64;
+                for x in owned {
+                    if x.logical_address < prev_end {
+                        return Err(ErrorKind::Corrupt.into());
+                    }
+                    prev_end = x
+                        .logical_address
+                        .checked_add(x.length)
+                        .ok_or(crate::ApfsError::AddressOverflow)?;
+                    physical.push((x.physical_block, x.physical_block + x.length / BLOCK as u64));
+                }
+                if prev_end > rounded || (size > 0) != streams.contains(&i.id) {
                     return Err(unsupported("APFS file stream layout"));
                 }
             } else if !owned.is_empty() || streams.contains(&i.id) {
@@ -416,15 +426,46 @@ impl Records {
         }
         Ok(extents)
     }
+    fn range_for(&self, id: u64, record_type: u8) -> core::ops::Range<usize> {
+        let start = self
+            .entries
+            .partition_point(|e| key_id_type(&e.key) < (id, record_type));
+        let end = start
+            + self.entries[start..].partition_point(|e| key_id_type(&e.key) == (id, record_type));
+        start..end
+    }
+    fn object_range(&self, id: u64) -> core::ops::Range<usize> {
+        let start = self
+            .entries
+            .partition_point(|e| (raw64(&e.key, 0) & 0x0fff_ffff_ffff_ffff) < id);
+        let end = start
+            + self.entries[start..]
+                .partition_point(|e| (raw64(&e.key, 0) & 0x0fff_ffff_ffff_ffff) == id);
+        start..end
+    }
+    fn insert_sorted(&mut self, item: OwnedEntry) {
+        let hashed = self.hashed;
+        let idx = self
+            .entries
+            .partition_point(|e| fs_cmp(&e.key, &item.key, hashed) == Ordering::Less);
+        self.entries.insert(idx, item);
+    }
     pub fn inode_index<E>(&self, id: u64) -> FsResult<usize, E> {
+        let target = key(id, FS_TYPE_INODE);
+        let hashed = self.hashed;
         self.entries
-            .iter()
-            .position(|e| e.key == key(id, 3))
-            .ok_or_else(|| ErrorKind::NotFound.into())
+            .binary_search_by(|e| fs_cmp(&e.key, &target, hashed))
+            .map_err(|_| ErrorKind::NotFound.into())
     }
     pub fn inode<E>(&self, id: u64) -> FsResult<InodeRecord, E> {
         let e = &self.entries[self.inode_index::<E>(id)?];
         Ok(InodeRecord::parse(&e.key, &e.value)?)
+    }
+    pub fn touch_inode<E>(&mut self, id: u64, now: u64) -> FsResult<(), E> {
+        let idx = self.inode_index::<E>(id)?;
+        w64(&mut self.entries[idx].value, 24, now);
+        w64(&mut self.entries[idx].value, 32, now);
+        Ok(())
     }
     fn directory<E>(&self, id: u64) -> FsResult<(), E> {
         if self.inode::<E>(id)?.mode & 0o170000 != 0o040000 {
@@ -433,19 +474,53 @@ impl Records {
             Ok(())
         }
     }
+    fn directory_has_children(&self, id: u64) -> bool {
+        let idx = self
+            .entries
+            .partition_point(|e| key_id_type(&e.key) < (id, FS_TYPE_DIRECTORY_RECORD));
+        self.entries
+            .get(idx)
+            .is_some_and(|e| key_id_type(&e.key) == (id, FS_TYPE_DIRECTORY_RECORD))
+    }
     fn find<E>(&self, v: &VolumeSuperblock, parent: u64, n: &[u8]) -> FsResult<Option<usize>, E> {
         let n = name::<E>(n)?;
-        for (idx, e) in self.entries.iter().enumerate() {
-            if FileSystemKey::parse(&e.key)?.record_type == 9 {
+        if self.hashed {
+            let target_hash = name_hash(n);
+            let start = self.entries.partition_point(|e| {
+                let (id, ty) = key_id_type(&e.key);
+                (id, ty) < (parent, FS_TYPE_DIRECTORY_RECORD)
+                    || ((id, ty) == (parent, FS_TYPE_DIRECTORY_RECORD)
+                        && (u32::from_le_bytes(
+                            e.key[8..12].try_into().expect("validated directory key"),
+                        ) >> 10)
+                            < target_hash)
+            });
+            for (offset, e) in self.entries[start..].iter().enumerate() {
+                let (id, ty) = key_id_type(&e.key);
+                if (id, ty) != (parent, FS_TYPE_DIRECTORY_RECORD) {
+                    break;
+                }
+                let h =
+                    u32::from_le_bytes(e.key[8..12].try_into().expect("validated directory key"))
+                        >> 10;
+                if h != target_hash {
+                    break;
+                }
                 let d = DirectoryEntryRecord::parse(&e.key, &e.value, v.directory_key_layout())?;
-                if d.parent_id == parent && v.name_comparison().matches(d.name_str()?, n) {
-                    return Ok(Some(idx));
+                if v.name_comparison().matches(d.name_str()?, n) {
+                    return Ok(Some(start + offset));
                 }
             }
+            Ok(None)
+        } else {
+            let target = drec_key(parent, n, false);
+            Ok(self
+                .entries
+                .binary_search_by(|e| fs_cmp(&e.key, &target, false))
+                .ok())
         }
-        Ok(None)
     }
-    fn count<E>(&mut self, parent: u64, delta: i32) -> FsResult<(), E> {
+    fn count<E>(&mut self, parent: u64, delta: i32, now: u64) -> FsResult<(), E> {
         let idx = self.inode_index::<E>(parent)?;
         let i = self.inode::<E>(parent)?;
         let n = i
@@ -454,9 +529,28 @@ impl Records {
             .filter(|n| *n >= 0)
             .ok_or_else(|| Error::from(ErrorKind::LimitExceeded))?;
         w32(&mut self.entries[idx].value, 56, n as u32);
+        w64(&mut self.entries[idx].value, 24, now);
+        w64(&mut self.entries[idx].value, 32, now);
         Ok(())
     }
-    fn remove_at<E>(&mut self, idx: usize, directory: bool) -> FsResult<(), E> {
+    fn remove_object_records<E>(&mut self, id: u64) -> FsResult<Vec<(u64, u64)>, E> {
+        let range = self.object_range(id);
+        let mut freed = Vec::new();
+        for e in &self.entries[range.clone()] {
+            if FileSystemKey::parse(&e.key)?.record_type == FS_TYPE_FILE_EXTENT {
+                let x = FileExtentRecord::parse(&e.key, &e.value)?;
+                freed.push((x.physical_block, x.length / BLOCK as u64));
+            }
+        }
+        self.entries.drain(range);
+        Ok(freed)
+    }
+    fn remove_at<E>(
+        &mut self,
+        idx: usize,
+        directory: bool,
+        now: u64,
+    ) -> FsResult<(u64, Vec<(u64, u64)>, i64, i64, i64), E> {
         let id = raw64(&self.entries[idx].value, 0);
         let parent = FileSystemKey::parse(&self.entries[idx].key)?.id;
         let i = self.inode::<E>(id)?;
@@ -472,24 +566,27 @@ impl Records {
             }
             .into());
         }
-        if isdir
-            && self.entries.iter().any(|e| {
-                FileSystemKey::parse(&e.key).is_ok_and(|k| k.id == id && k.record_type == 9)
-            })
-        {
+        if isdir && self.directory_has_children(id) {
             return Err(ErrorKind::DirectoryNotEmpty.into());
         }
         self.entries.remove(idx);
-        self.entries
-            .retain(|e| FileSystemKey::parse(&e.key).is_ok_and(|k| k.id != id));
-        self.count::<E>(parent, -1)
+        let freed = self.remove_object_records::<E>(id)?;
+        self.count::<E>(parent, -1, now)?;
+        let (df, dd, ds) = match i.mode & 0o170000 {
+            0o100000 => (-1, 0, 0),
+            0o040000 => (0, -1, 0),
+            0o120000 => (0, 0, -1),
+            _ => (0, 0, 0),
+        };
+        Ok((id, freed, df, dd, ds))
     }
     pub fn metadata<E>(
         &mut self,
         v: &VolumeSuperblock,
+        now: u64,
         op: WriteOperation<'_>,
-    ) -> FsResult<Option<u64>, E> {
-        let result = match op {
+    ) -> FsResult<MetadataOutcome, E> {
+        match op {
             WriteOperation::Create {
                 parent,
                 name: n,
@@ -509,17 +606,31 @@ impl Records {
                 let mut val = vec![0; 92];
                 w64(&mut val, 0, parent);
                 w64(&mut val, 8, id);
+                w64(&mut val, 16, now);
+                w64(&mut val, 24, now);
+                w64(&mut val, 32, now);
+                w64(&mut val, 40, now);
                 w32(&mut val, 56, u32::from(!directory));
                 w16(&mut val, 80, if directory { 0o040755 } else { 0o100644 });
-                attrs::<E>(&mut val, a, true)?;
-                self.entries.push(entry(key(id, 3), val));
+                attrs::<E>(&mut val, a)?;
+                let mut name_bytes = n.as_bytes().to_vec();
+                name_bytes.push(0);
+                set_xfield(&mut val, 4, 2, Some(name_bytes))?;
+                self.insert_sorted(entry(key(id, FS_TYPE_INODE), val));
                 let mut d = vec![0; 18];
                 w64(&mut d, 0, id);
+                w64(&mut d, 8, now);
                 w16(&mut d, 16, if directory { 4 } else { 8 });
-                self.entries
-                    .push(entry(drec_key(parent, n, self.hashed), d));
-                self.count::<E>(parent, 1)?;
-                Some(id)
+                self.insert_sorted(entry(drec_key(parent, n, self.hashed), d));
+                self.count::<E>(parent, 1, now)?;
+                Ok(MetadataOutcome {
+                    created: Some(id),
+                    removed: None,
+                    freed_data: Vec::new(),
+                    delta_files: i64::from(!directory),
+                    delta_dirs: i64::from(directory),
+                    delta_symlinks: 0,
+                })
             }
             WriteOperation::Remove {
                 parent,
@@ -530,8 +641,16 @@ impl Records {
                 let idx = self
                     .find::<E>(v, parent, n)?
                     .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
-                self.remove_at::<E>(idx, directory)?;
-                None
+                let (removed, freed_data, delta_files, delta_dirs, delta_symlinks) =
+                    self.remove_at::<E>(idx, directory, now)?;
+                Ok(MetadataOutcome {
+                    created: None,
+                    removed: Some(removed),
+                    freed_data,
+                    delta_files,
+                    delta_dirs,
+                    delta_symlinks,
+                })
             }
             WriteOperation::Rename {
                 from_parent,
@@ -561,20 +680,33 @@ impl Records {
                         p = self.inode::<E>(p)?.parent_id;
                     }
                 }
+                let mut removed = None;
+                let mut freed_data = Vec::new();
+                let (mut delta_files, mut delta_dirs, mut delta_symlinks) = (0, 0, 0);
                 if let Some(dst) = self.find::<E>(v, to_parent, to)? {
                     if dst != src {
                         if !replace {
                             return Err(ErrorKind::AlreadyExists.into());
                         }
-                        self.remove_at::<E>(dst, directory)?;
+                        let (rem_id, freed, df, dd, ds) =
+                            self.remove_at::<E>(dst, directory, now)?;
+                        removed = Some(rem_id);
+                        freed_data = freed;
+                        delta_files = df;
+                        delta_dirs = dd;
+                        delta_symlinks = ds;
                     }
                 }
                 let src = self
                     .find::<E>(v, from_parent, from)?
                     .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
-                self.entries[src].key = drec_key(to_parent, text, self.hashed);
+                let mut drec = self.entries.remove(src);
+                drec.key = drec_key(to_parent, text, self.hashed);
+                w64(&mut drec.value, 8, now);
+                self.insert_sorted(drec);
                 let idx = self.inode_index::<E>(id)?;
                 w64(&mut self.entries[idx].value, 0, to_parent);
+                w64(&mut self.entries[idx].value, 32, now);
                 set_xfield(
                     &mut self.entries[idx].value,
                     4,
@@ -586,20 +718,35 @@ impl Records {
                     }),
                 )?;
                 if from_parent != to_parent {
-                    self.count::<E>(from_parent, -1)?;
-                    self.count::<E>(to_parent, 1)?;
+                    self.count::<E>(from_parent, -1, now)?;
+                    self.count::<E>(to_parent, 1, now)?;
+                } else {
+                    self.touch_inode::<E>(from_parent, now)?;
                 }
-                None
+                Ok(MetadataOutcome {
+                    created: None,
+                    removed,
+                    freed_data,
+                    delta_files,
+                    delta_dirs,
+                    delta_symlinks,
+                })
             }
             WriteOperation::SetAttr { node, attrs: a } => {
                 let idx = self.inode_index::<E>(node)?;
-                attrs::<E>(&mut self.entries[idx].value, a, false)?;
-                None
+                attrs::<E>(&mut self.entries[idx].value, a)?;
+                w64(&mut self.entries[idx].value, 32, now);
+                Ok(MetadataOutcome {
+                    created: None,
+                    removed: None,
+                    freed_data: Vec::new(),
+                    delta_files: 0,
+                    delta_dirs: 0,
+                    delta_symlinks: 0,
+                })
             }
-            _ => return Err(ErrorKind::InvalidInput.into()),
-        };
-        self.sort();
-        Ok(result)
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
     }
     pub fn replace_extents<E>(
         &mut self,
@@ -622,28 +769,28 @@ impl Records {
             0x20,
             if size > 0 { Some(stream) } else { None },
         )?;
-        self.entries.retain(|e| {
-            FileSystemKey::parse(&e.key)
-                .is_ok_and(|k| k.id != id || !matches!(k.record_type, 6 | 8))
-        });
+        let r8 = self.range_for(id, FS_TYPE_FILE_EXTENT);
+        self.entries.drain(r8);
+        let r6 = self.range_for(id, 6);
+        self.entries.drain(r6);
         if size > 0 {
-            self.entries
-                .push(entry(key(id, 6), 1u32.to_le_bytes().to_vec()));
+            self.insert_sorted(entry(key(id, 6), 1u32.to_le_bytes().to_vec()));
         }
-        for e in extents {
-            let mut k = key(id, 8);
-            k.extend_from_slice(&e.logical_address.to_le_bytes());
-            let mut val = vec![0; 24];
-            w64(&mut val, 0, e.length);
-            w64(&mut val, 8, e.physical_block);
-            self.entries.push(entry(k, val));
-        }
-        self.sort();
+        let at = self
+            .entries
+            .partition_point(|e| key_id_type(&e.key) < (id, FS_TYPE_FILE_EXTENT));
+        self.entries.splice(
+            at..at,
+            extents.iter().map(|e| {
+                let mut k = key(id, FS_TYPE_FILE_EXTENT);
+                k.extend_from_slice(&e.logical_address.to_le_bytes());
+                let mut val = vec![0; 24];
+                w64(&mut val, 0, e.length);
+                w64(&mut val, 8, e.physical_block);
+                entry(k, val)
+            }),
+        );
         Ok(())
-    }
-    pub fn sort(&mut self) {
-        let hashed = self.hashed;
-        self.entries.sort_by(|a, b| fs_cmp(&a.key, &b.key, hashed));
     }
 }
 pub(crate) fn unsupported<E>(message: &'static str) -> Error<E> {
@@ -741,37 +888,80 @@ fn set_xfield<E>(v: &mut Vec<u8>, ty: u8, flags: u8, data: Option<Vec<u8>>) -> F
     Ok(())
 }
 
+#[derive(Debug)]
 pub(crate) struct AllocationChunk {
     pub start: u64,
     pub count: u32,
+    pub free_count: u32,
     pub bitmap: Vec<u8>,
-    pub new_bitmap: u64,
+    pub bitmap_block: u64,
+    pub cib_index: usize,
 }
+#[derive(Debug)]
+pub(crate) struct CibBlock {
+    pub block: u64,
+    pub bytes: Vec<u8>,
+    pub first_chunk: usize,
+    pub chunk_count: usize,
+}
+#[derive(Debug)]
 pub(crate) struct Allocation {
     pub chunks: Vec<AllocationChunk>,
     pub free: u64,
     pub next_oid: u64,
-    pub used: u64,
     pub avoid: [u64; 2],
     pub cursor: u64,
+    pub dirty_chunks: BTreeSet<usize>,
 }
 impl Allocation {
-    pub fn allocated(&self, block: u64) -> bool {
+    pub fn chunk_for(&self, block: u64) -> Option<usize> {
+        let idx = self
+            .chunks
+            .partition_point(|c| c.start + u64::from(c.count) <= block);
         self.chunks
-            .iter()
-            .find(|c| block >= c.start && block - c.start < u64::from(c.count))
-            .is_some_and(|c| {
-                let bit = (block - c.start) as usize;
-                c.bitmap[bit / 8] & (1 << (bit % 8)) != 0
-            })
+            .get(idx)
+            .filter(|c| block >= c.start && block - c.start < u64::from(c.count))
+            .map(|_| idx)
     }
-    pub fn allocate(&mut self) -> crate::Result<u64> {
-        for c in &mut self.chunks {
-            if c.start + u64::from(c.count) <= self.cursor {
+    pub fn mark_dirty_range(&self, start: u64, count: u64, dirty: &mut BTreeSet<usize>) {
+        if count == 0 {
+            return;
+        }
+        let end = start.saturating_add(count);
+        let mut at = start;
+        while at < end {
+            let Some(idx) = self.chunk_for(at) else {
+                break;
+            };
+            dirty.insert(idx);
+            let c = &self.chunks[idx];
+            at = c.start + u64::from(c.count);
+        }
+    }
+    pub fn allocated(&self, block: u64) -> bool {
+        self.chunk_for(block).is_some_and(|idx| {
+            let c = &self.chunks[idx];
+            let bit = (block - c.start) as usize;
+            c.bitmap[bit / 8] & (1 << (bit % 8)) != 0
+        })
+    }
+    fn allocate_range(&mut self, from: u64, to: u64) -> Option<u64> {
+        let start_chunk = self
+            .chunks
+            .partition_point(|c| c.start + u64::from(c.count) <= from);
+        for (rel, c) in self.chunks[start_chunk..].iter_mut().enumerate() {
+            let chunk_idx = start_chunk + rel;
+            if c.start >= to {
+                break;
+            }
+            if c.free_count == 0 {
                 continue;
             }
-            let first = self.cursor.saturating_sub(c.start) as usize;
+            let first = from.saturating_sub(c.start) as usize;
             for (byte_idx, byte) in c.bitmap.iter_mut().enumerate().skip(first / 8) {
+                if *byte == u8::MAX {
+                    continue;
+                }
                 let mut candidates = !*byte;
                 if byte_idx == first / 8 {
                     candidates &= u8::MAX << (first % 8);
@@ -784,18 +974,55 @@ impl Allocation {
                         break;
                     }
                     let block = c.start + idx as u64;
+                    if block >= to {
+                        return None;
+                    }
                     if self.avoid.contains(&block) {
                         continue;
                     }
                     *byte |= 1 << bit;
+                    c.free_count -= 1;
                     self.free -= 1;
-                    self.used += 1;
+                    self.dirty_chunks.insert(chunk_idx);
                     self.cursor = block + 1;
-                    return Ok(block);
+                    return Some(block);
                 }
             }
         }
+        None
+    }
+    pub fn allocate(&mut self) -> crate::Result<u64> {
+        if self.free == 0 {
+            return Err(crate::ApfsError::InvalidValue("APFS write space exhausted"));
+        }
+        let old_cursor = self.cursor;
+        if let Some(block) = self.allocate_range(old_cursor, u64::MAX) {
+            return Ok(block);
+        }
+        if old_cursor > 0 {
+            if let Some(block) = self.allocate_range(0, old_cursor) {
+                return Ok(block);
+            }
+        }
         Err(crate::ApfsError::InvalidValue("APFS write space exhausted"))
+    }
+    pub fn free_block(&mut self, block: u64) {
+        if let Some(chunk_idx) = self.chunk_for(block) {
+            let c = &mut self.chunks[chunk_idx];
+            let bit = (block - c.start) as usize;
+            let mask = 1 << (bit % 8);
+            if c.bitmap[bit / 8] & mask != 0 {
+                c.bitmap[bit / 8] &= !mask;
+                c.free_count += 1;
+                self.free += 1;
+                self.dirty_chunks.insert(chunk_idx);
+            }
+        }
+    }
+    pub fn free_range(&mut self, start: u64, count: u64) {
+        for block in start..start.saturating_add(count) {
+            self.free_block(block);
+        }
     }
     pub fn node(&mut self, physical: bool) -> crate::Result<(u64, u64)> {
         let block = self.allocate()?;
@@ -809,5 +1036,44 @@ impl Allocation {
             oid
         };
         Ok((oid, block))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct WriteState {
+    pub nx: Vec<u8>,
+    pub volume: Vec<u8>,
+    pub sm: Vec<u8>,
+    pub reaper: Vec<u8>,
+    pub allocation: Allocation,
+    pub records: Records,
+    pub cibs: Vec<CibBlock>,
+    pub extents: Vec<FileExtentRecord>,
+    pub volume_meta_blocks: Vec<u64>,
+    pub container_meta_blocks: Vec<u64>,
+    pub files: u64,
+    pub directories: u64,
+    pub symlinks: u64,
+    pub desc_start: u32,
+    pub desc_len: u32,
+    pub desc_next: u32,
+    pub data_start: u32,
+    pub data_len: u32,
+    pub data_next: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::name_hash;
+
+    #[test]
+    fn name_hash_matches_unicode_nfd_and_ascii_crc32c() {
+        assert_eq!(name_hash("caf\u{e9}"), name_hash("cafe\u{301}"));
+        static NAME_CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
+        let mut digest = NAME_CRC.digest();
+        for byte in b"notes.txt" {
+            digest.update(&u32::from(*byte).to_le_bytes());
+        }
+        assert_eq!(name_hash("notes.txt"), !digest.finalize() & 0x3f_ffff);
     }
 }
