@@ -51,11 +51,12 @@ Each published package owns its version and may be released independently.
   Changed data and metadata are copied to free blocks; checkpoint maps and
   data are flushed before the new container superblock is published and
   flushed. Interrupted writes require reopening before further mutations.
-  Old allocations are retained, so repeated mutations eventually exhaust
-  free space. Snapshots, clones, existing sparse files, compression,
-  encryption, sealing, Fusion and active space-manager pools/queues are
-  rejected before writes. Modified images have been read independently with
-  `apfs-fuse`; native macOS writes and Apple `fsck_apfs` are not qualified.
+  Superseded data, metadata, bitmap, and chunk-info blocks are reclaimed once
+  the new checkpoint is committed. Snapshots, clones, compression,
+  encryption, sealing, Fusion, hard links, additional extended attributes,
+  and active space-manager pools/queues are rejected before writes. Modified
+  images have been read independently with `apfs-fuse`; native macOS writes
+  and Apple `fsck_apfs` are not qualified.
 - **hadris-storage:** `BlockCache` provides a bounded LRU cache of whole blocks
   for callers that handle device reads and writes themselves.
 - **hadris-cli:** `udf info --recording-space` can query a Linux optical drive

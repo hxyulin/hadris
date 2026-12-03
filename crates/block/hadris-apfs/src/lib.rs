@@ -47,8 +47,8 @@
 //! With `write`, `ApfsFs::mount_writable` and `mount_volume_writable` explicitly
 //! enable experimental mutations of a restricted single-volume, unencrypted
 //! layout. Ordinary mounts remain read-only. Mutations use copy-on-write
-//! metadata and ordered checkpoint publication, retaining old allocations
-//! without reclaiming them. Unsupported layouts are rejected before writes.
+//! metadata and ordered checkpoint publication, reclaiming superseded blocks
+//! once the new checkpoint is committed. Unsupported layouts are rejected before writes.
 //!
 //! `sync::format` and `async_::format` also need `write`: they create a new
 //! container with one empty volume on a writable device, which

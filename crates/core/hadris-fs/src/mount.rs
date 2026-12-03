@@ -34,7 +34,7 @@ pub enum Durability {
 /// | Option | FAT | exFAT | ISO 9660 | UDF | NTFS | APFS |
 /// |---|---|---|---|---|---|---|
 /// | [`read_only`](Self::read_only) | yes | yes | always read-only | always read-only | always read-only | yes (explicit writable mount) |
-/// | [`with_clock`](Self::with_clock) | yes | yes | no | no | no | no |
+/// | [`with_clock`](Self::with_clock) | yes | yes | no | no | no | yes (writable mount) |
 /// | [`with_utc_offset`](Self::with_utc_offset) | yes | yes | no | no | no | no |
 /// | [`with_code_page`](Self::with_code_page) | yes | no | no | no | no | no |
 /// | [`with_node_limit`](Self::with_node_limit) | yes | yes | no | no | no | yes |
@@ -107,8 +107,8 @@ impl MountOptions {
         self.durability
     }
 
-    /// Stamps new and changed nodes with the time from `clock`. FAT and
-    /// exFAT only.
+    /// Stamps new and changed nodes with the time from `clock`. FAT, exFAT
+    /// and writable APFS.
     pub const fn with_clock(mut self, clock: &'static dyn Clock) -> Self {
         self.clock = clock;
         self

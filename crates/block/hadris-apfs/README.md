@@ -112,34 +112,34 @@ writable device and reject `MountOptions::read_only()`.
 
 The supported layout is deliberately narrow: one unencrypted, case-sensitive
 volume with 4096-byte APFS blocks, plain or normalization-hashed directory
-keys, ordinary files, directories and embedded symlink targets. Images made
-by the out-of-tree XNU `tools/mkapfs` implementation are supported. Existing
-snapshots, clones/shared streams, hard links, sparse files, compression,
-encryption/sealing, Fusion, additional extended attributes, volume roles or
-reserves, and active space-manager internal pools, free queues or allocation
-zones are rejected before writing. This is not a general macOS-volume writer.
+keys, ordinary files (including sparse files), directories, BSD inode flags, and
+embedded symlink targets. Images made by the out-of-tree XNU `tools/mkapfs`
+implementation are supported. Existing snapshots, clones/shared streams, hard
+links, compressed files, encryption/sealing, Fusion, additional extended
+attributes, volume roles or reserves, and active space-manager internal pools,
+free queues or allocation zones are rejected before writing. This is not a
+general macOS-volume writer.
 
-Supported mutations are `create`, `mkdir`, `write` (including zero-filled
-growth), `truncate`, `unlink`, `rmdir`, `rename`, and `setattr` for permissions,
-owner and supported timestamps. `fsync`, `sync` and writable unmount flush the
-device. Removing the last name of an open node fails with `Busy`.
-New names must be valid UTF-8 and no longer than 255 bytes.
+Supported mutations are `create`, `mkdir`, `write` (with sparse growth),
+`truncate`, `unlink`, `rmdir`, `rename`, and `setattr` for permissions,
+owner and supported timestamps. `MountOptions::with_clock` supplies timestamps
+for mutations. `fsync`, `sync` and writable unmount flush the device. Removing
+the last name of an open node fails with `Busy`. New names must be valid UTF-8
+and no longer than 255 bytes.
 
-Each mutation validates the supported on-disk layout, stages metadata in
-memory, copies changed data and rebuilds the filesystem, extent-reference and
-object-map trees on free blocks. Allocation bitmaps and chunk-info blocks
-are copied too. It writes inactive checkpoint-data and descriptor slots,
-flushes the device, publishes a checksummed container superblock, then
-flushes again. The previous checkpoint is untouched until publication.
-An I/O failure or async cancellation after writes begin disables further
-mutations on that mount; reopen the device to select its valid checkpoint.
-Publication errors can mean the new checkpoint reached disk despite the error.
-Do not retry a mutation blindly.
-
-Old allocations are never reclaimed, including blocks made obsolete by
-truncate or unlink. Repeated mutations therefore consume space until
-`NoSpace`; this is an experimental correctness-first implementation, not a
-bounded-memory or sustained-write design. Back up images before using it.
+Each mutation caches validated container/volume state at mount time, copies
+changed data blocks (avoiding read-modify-write for full-block overwrites) and
+rebuilds the filesystem, extent-reference and object-map trees on free blocks.
+Only dirty allocation bitmaps and chunk-info blocks are copied and rewritten,
+and superseded blocks from the previous checkpoint are reclaimed in the new
+bitmaps after all allocations for the transaction succeed. Contiguous writes are
+coalesced, inactive checkpoint-data and descriptor slots are written, the device
+is flushed, a checksummed container superblock is published, and the device is
+flushed again. The previous checkpoint is untouched until publication. An I/O
+failure or async cancellation after writes begin disables further mutations on
+that mount; reopen the device to select its valid checkpoint. Publication errors
+can mean the new checkpoint reached disk despite the error. Do not retry a
+mutation blindly.
 
 Persistence, rotating checkpoints, interrupted/torn writes and async
 cancellation are covered by regression tests. A modified `mkapfs` image was
@@ -211,14 +211,8 @@ The container is built in one pass like `mkapfs` does: each file in one
 contiguous extent, then the trees. Nothing is written when the tree does not
 fit (`NoSpace`), a directory holds two names the volume compares equal
 (`AlreadyExists`) or a symbolic link target is empty, over 1024 bytes or holds
-a NUL (`InvalidInput`). Such a container is not limited by the mutation
-budget below and stays writable through `mount_writable`.
-
-A new container has a small budget of mutations, because the writable driver
-never reclaims blocks and rebuilds the filesystem tree and the allocation
-bitmaps on every change. Creating empty files one at a time on a fresh volume
-stopped with `NoSpace` after about 20 files in 1 MiB, 270 in 16 MiB, 710 in
-64 MiB and 1,600 in 256 MiB, so size a container for the changes it will take.
+a NUL (`InvalidInput`). Such a container stays writable through `mount_writable`,
+and superseded blocks are reclaimed across subsequent mutations.
 
 Evidence is the independent `apfsutil` and `apfs-fuse` readers, which report
 the label and UUIDs and read both key layouts empty and after writes, plus
