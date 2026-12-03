@@ -49,6 +49,10 @@ pub trait FileSource: core::fmt::Debug {
 
     /// Reads into `buf` starting at `offset`, returning how many bytes were
     /// read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Io`] when the underlying source cannot be read.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ErrorKind>;
 }
 
@@ -165,12 +169,16 @@ impl ApfsNode {
 
     /// Adds `node` to this directory under `name`.
     ///
-    /// Fails with `NotADirectory` when this node is not a directory, with
-    /// `InvalidInput` for a name that is empty, `.`, `..` or contains `/` or
-    /// NUL, with `NameTooLong` for more than 255 bytes, and with
-    /// `AlreadyExists` when the directory already holds that exact name.
     /// Names that differ only in Unicode normalization are rejected when the
     /// container is formatted, if its volume compares names that way.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ErrorKind::NotADirectory`] when this node is not a
+    /// directory, with [`ErrorKind::InvalidInput`] for a name that is empty,
+    /// `.`, `..` or contains `/` or NUL, with [`ErrorKind::NameTooLong`] for
+    /// more than 255 bytes, and with [`ErrorKind::AlreadyExists`] when the
+    /// directory already holds that exact name.
     pub fn add(&mut self, name: &str, node: ApfsNode) -> Result<(), ErrorKind> {
         let Kind::Directory(children) = &mut self.kind else {
             return Err(ErrorKind::NotADirectory);
@@ -189,6 +197,9 @@ impl ApfsNode {
     }
 
     /// Adds `node` under `name` and returns this directory, for chaining.
+    ///
+    /// # Errors
+    ///
     /// Fails like [`ApfsNode::add`].
     pub fn with_child(mut self, name: &str, node: ApfsNode) -> Result<Self, ErrorKind> {
         self.add(name, node)?;

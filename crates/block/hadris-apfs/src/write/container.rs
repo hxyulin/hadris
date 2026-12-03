@@ -21,6 +21,11 @@ use hadris_storage::BlockIndex;
 
 const WRITE_RUN: usize = 32;
 
+struct StagedFile {
+    allocated: u64,
+    freed: Vec<write::BlockRange>,
+}
+
 fn write_error<E>(e: crate::ApfsError) -> Error<E> {
     match e {
         crate::ApfsError::InvalidValue("APFS write space exhausted") => {
@@ -765,7 +770,7 @@ impl<D: BlockDevice> Container<D> {
         now: u64,
         write: Option<(u64, &[u8])>,
         writes: &mut Vec<(u64, Vec<u8>)>,
-    ) -> FsResult<(u64, Vec<(u64, u64)>), D::Error> {
+    ) -> FsResult<StagedFile, D::Error> {
         let inode = state.records.inode::<D::Error>(node)?;
         if inode.mode & 0o170000 != 0o100000 {
             return Err(if inode.mode & 0o170000 == 0o040000 {
@@ -913,7 +918,7 @@ impl<D: BlockDevice> Container<D> {
         state.records.replace_extents::<D::Error>(node, new_len, &merged)?;
         state.records.touch_inode::<D::Error>(node, now)?;
         state.extents.splice(first..end, merged);
-        Ok((allocated, freed))
+        Ok(StagedFile { allocated, freed })
     }
 
     pub(crate) async fn mutate(
@@ -948,10 +953,10 @@ impl<D: BlockDevice> Container<D> {
                 let end = offset
                     .checked_add(data.len() as u64)
                     .ok_or_else(|| Error::from(ErrorKind::FileTooLarge))?;
-                let (added, freed) = self
+                let staged = self
                     .stage_file(&mut state, node, old.max(end), now, Some((offset, data)), &mut writes)
                     .await?;
-                (None, added, freed)
+                (None, staged.allocated, staged.freed)
             }
             WriteOperation::Truncate { node, len } => {
                 let old = state.records.inode::<D::Error>(node)?;
@@ -968,10 +973,10 @@ impl<D: BlockDevice> Container<D> {
                     self.write_state = Some(state);
                     return Ok(None);
                 }
-                let (added, freed) = self
+                let staged = self
                     .stage_file(&mut state, node, len, now, None, &mut writes)
                     .await?;
-                (None, added, freed)
+                (None, staged.allocated, staged.freed)
             }
             other => {
                 let outcome = state.records.metadata::<D::Error>(volume, now, other)?;

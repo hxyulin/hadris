@@ -380,6 +380,13 @@ impl<D: BlockDevice> ApfsFs<D> {
     ///
     /// Unsupported container layouts fail before any writes. `read_only`
     /// options are rejected rather than silently granting write access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] for `read_only` options or ambiguous
+    /// selection, [`ErrorKind::ReadOnly`] for a read-only device,
+    /// [`ErrorKind::Unsupported`] for unsupported container/volume layouts, or
+    /// any mount/device error. Failures retain the device in [`MountError`].
     #[cfg(feature = "write")]
     pub async fn mount_writable(
         device: D,
@@ -389,6 +396,13 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     /// Mounts an explicitly selected volume for experimental writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selection errors documented on
+    /// [`mount_volume`](Self::mount_volume) and the writable-mount errors
+    /// documented on [`mount_writable`](Self::mount_writable). All failures
+    /// retain the device in [`MountError`].
     #[cfg(feature = "write")]
     pub async fn mount_volume_writable(
         device: D,
@@ -1152,6 +1166,11 @@ impl<D: BlockDevice> ApfsFs<D> {
 
     #[cfg(feature = "write")]
     /// Flushes the device on a writable mount; read-only mounts have no changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] if a previous write was interrupted, or
+    /// propagates any device flush error.
     pub async fn sync(&mut self) -> FsResult<(), D::Error> {
         if self.writable {
             self.container.flush_write().await?;
@@ -1253,6 +1272,12 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     /// Persists supported inode times, permissions and ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::Unsupported`] for unrepresentable attributes, or any
+    /// inode/transaction/device error.
     pub async fn setattr(&mut self, node: NodeId, changes: &SetAttr) -> FsResult<(), D::Error> {
         self.require_writable()?;
         self.inode(node).await?;
@@ -1260,7 +1285,14 @@ impl<D: BlockDevice> ApfsFs<D> {
         Ok(())
     }
 
-    /// Writes file data, zero-filling a gap and growing the file as needed.
+    /// Writes file data, growing the file sparsely as needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::IsADirectory`]/[`ErrorKind::Symlink`]/[`ErrorKind::Unsupported`]
+    /// for non-regular or compressed files, [`ErrorKind::NoSpace`] when
+    /// container space is exhausted, or any transaction/device error.
     pub async fn write(&mut self, node: NodeId, offset: u64, buf: &[u8]) -> FsResult<usize, D::Error> {
         self.writable_file(node).await?;
         let len = u64::try_from(buf.len()).map_err(|_| ErrorKind::LimitExceeded)?;
@@ -1272,7 +1304,13 @@ impl<D: BlockDevice> ApfsFs<D> {
         Ok(buf.len())
     }
 
-    /// Truncates or zero-extends a file.
+    /// Truncates or sparsely extends a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::FileTooLarge`] if `len` exceeds APFS limits, or any
+    /// file/transaction/device error.
     pub async fn truncate(&mut self, node: NodeId, len: u64) -> FsResult<(), D::Error> {
         self.writable_file(node).await?;
         self.mutate(crate::write::WriteOperation::Truncate { node: node.get(), len }, &[node.get()]).await?;
@@ -1280,6 +1318,10 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     /// Flushes a node's already-published checkpoint and the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns any inode lookup or device flush error.
     pub async fn fsync(&mut self, node: NodeId) -> FsResult<(), D::Error> {
         self.inode(node).await?;
         self.sync().await
@@ -1301,11 +1343,23 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     /// Creates and pins an empty file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::AlreadyExists`] if `name` exists,
+    /// [`ErrorKind::InvalidInput`]/[`ErrorKind::NameTooLong`] for invalid names,
+    /// [`ErrorKind::LimitExceeded`] when the node limit is reached, or any
+    /// transaction/device error.
     pub async fn create(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr) -> FsResult<NodeId, D::Error> {
         self.create_node(dir, name, attrs, false).await
     }
 
     /// Creates and pins an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`create`](Self::create).
     pub async fn mkdir(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr) -> FsResult<NodeId, D::Error> {
         self.create_node(dir, name, attrs, true).await
     }
@@ -1338,16 +1392,40 @@ impl<D: BlockDevice> ApfsFs<D> {
     }
 
     /// Removes a non-directory entry, refusing the last name of an open file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::NotFound`] if `name` is missing,
+    /// [`ErrorKind::IsADirectory`] for a directory, [`ErrorKind::Busy`] for an
+    /// open file, or any transaction/device error.
     pub async fn unlink(&mut self, dir: NodeId, name: &Name) -> FsResult<(), D::Error> {
         self.remove_node(dir, name, false).await
     }
 
     /// Removes an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::NotFound`] if `name` is missing,
+    /// [`ErrorKind::NotADirectory`] for a non-directory,
+    /// [`ErrorKind::DirectoryNotEmpty`] if non-empty, or any
+    /// transaction/device error.
     pub async fn rmdir(&mut self, dir: NodeId, name: &Name) -> FsResult<(), D::Error> {
         self.remove_node(dir, name, true).await
     }
 
     /// Moves a node without changing its id, optionally replacing the target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::NotFound`] if `from` is missing,
+    /// [`ErrorKind::AlreadyExists`] for `RenameMode::NoReplace`,
+    /// [`ErrorKind::IsADirectory`]/[`ErrorKind::NotADirectory`]/[`ErrorKind::DirectoryNotEmpty`]/[`ErrorKind::Busy`]
+    /// for incompatible or open targets, [`ErrorKind::InvalidInput`] for
+    /// cyclic directory moves, or any transaction/device error.
     pub async fn rename(
         &mut self,
         from_dir: NodeId,

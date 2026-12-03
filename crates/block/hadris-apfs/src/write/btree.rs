@@ -19,7 +19,7 @@ const INVALID_OFFSET: u16 = 0xffff;
 
 /// Encoded blocks and the object-to-block mappings for every emitted node.
 #[derive(Debug)]
-pub struct BuiltTree {
+pub(crate) struct BuiltTree {
     pub root_oid: u64,
     pub root_block: u64,
     /// Physical block addresses paired with sealed object bytes, root last.
@@ -179,7 +179,7 @@ fn u64_len(value: usize) -> Result<u64> {
 /// Fixed dimensions must be nonzero and match all leaf records. Oversized records
 /// and separator keys that cannot form a finite index tree are rejected. Allocation
 /// can have occurred before an error; callers must discard the uncommitted result.
-pub fn build(
+pub(crate) fn build(
     entries: &[OwnedEntry],
     xid: u64,
     subtype: u32,

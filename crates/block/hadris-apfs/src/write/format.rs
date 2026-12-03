@@ -59,6 +59,8 @@ async fn zero<D: BlockDevice>(dev: &mut D, zeros: &[u8], first: u64, count: u64)
 /// beyond the metadata is left as it is. A format that fails or is
 /// interrupted leaves a device that does not mount.
 ///
+/// # Errors
+///
 /// Fails with [`ErrorKind::InvalidInput`] for a label or time that is out of
 /// range or a size that is not a multiple of 4096, with
 /// [`ErrorKind::NoSpace`] when the device is too small for the container,

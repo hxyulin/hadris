@@ -14,6 +14,7 @@ pub(crate) mod btree;
 pub(crate) mod mkfs;
 pub(crate) mod tree;
 pub(crate) const BLOCK: usize = 4096;
+pub(crate) type BlockRange = (u64, u64);
 
 pub(crate) enum WriteOperation<'a> {
     Write {
@@ -187,6 +188,14 @@ fn attrs<E>(v: &mut [u8], a: &SetAttr) -> FsResult<(), E> {
 fn key_id_type(k: &[u8]) -> (u64, u8) {
     let h = raw64(k, 0);
     (h & 0x0fff_ffff_ffff_ffff, (h >> 60) as u8)
+}
+
+struct RemovedEntry {
+    id: u64,
+    freed: Vec<BlockRange>,
+    delta_files: i64,
+    delta_dirs: i64,
+    delta_symlinks: i64,
 }
 
 #[derive(Debug)]
@@ -545,12 +554,7 @@ impl Records {
         self.entries.drain(range);
         Ok(freed)
     }
-    fn remove_at<E>(
-        &mut self,
-        idx: usize,
-        directory: bool,
-        now: u64,
-    ) -> FsResult<(u64, Vec<(u64, u64)>, i64, i64, i64), E> {
+    fn remove_at<E>(&mut self, idx: usize, directory: bool, now: u64) -> FsResult<RemovedEntry, E> {
         let id = raw64(&self.entries[idx].value, 0);
         let parent = FileSystemKey::parse(&self.entries[idx].key)?.id;
         let i = self.inode::<E>(id)?;
@@ -572,13 +576,19 @@ impl Records {
         self.entries.remove(idx);
         let freed = self.remove_object_records::<E>(id)?;
         self.count::<E>(parent, -1, now)?;
-        let (df, dd, ds) = match i.mode & 0o170000 {
+        let (delta_files, delta_dirs, delta_symlinks) = match i.mode & 0o170000 {
             0o100000 => (-1, 0, 0),
             0o040000 => (0, -1, 0),
             0o120000 => (0, 0, -1),
             _ => (0, 0, 0),
         };
-        Ok((id, freed, df, dd, ds))
+        Ok(RemovedEntry {
+            id,
+            freed,
+            delta_files,
+            delta_dirs,
+            delta_symlinks,
+        })
     }
     pub fn metadata<E>(
         &mut self,
@@ -641,15 +651,14 @@ impl Records {
                 let idx = self
                     .find::<E>(v, parent, n)?
                     .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
-                let (removed, freed_data, delta_files, delta_dirs, delta_symlinks) =
-                    self.remove_at::<E>(idx, directory, now)?;
+                let removed = self.remove_at::<E>(idx, directory, now)?;
                 Ok(MetadataOutcome {
                     created: None,
-                    removed: Some(removed),
-                    freed_data,
-                    delta_files,
-                    delta_dirs,
-                    delta_symlinks,
+                    removed: Some(removed.id),
+                    freed_data: removed.freed,
+                    delta_files: removed.delta_files,
+                    delta_dirs: removed.delta_dirs,
+                    delta_symlinks: removed.delta_symlinks,
                 })
             }
             WriteOperation::Rename {
@@ -688,13 +697,12 @@ impl Records {
                         if !replace {
                             return Err(ErrorKind::AlreadyExists.into());
                         }
-                        let (rem_id, freed, df, dd, ds) =
-                            self.remove_at::<E>(dst, directory, now)?;
-                        removed = Some(rem_id);
-                        freed_data = freed;
-                        delta_files = df;
-                        delta_dirs = dd;
-                        delta_symlinks = ds;
+                        let removed_entry = self.remove_at::<E>(dst, directory, now)?;
+                        removed = Some(removed_entry.id);
+                        freed_data = removed_entry.freed;
+                        delta_files = removed_entry.delta_files;
+                        delta_dirs = removed_entry.delta_dirs;
+                        delta_symlinks = removed_entry.delta_symlinks;
                     }
                 }
                 let src = self

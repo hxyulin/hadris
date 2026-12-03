@@ -362,7 +362,7 @@ mod sync {
         let calls = write_calls.load(Ordering::Relaxed);
         let written = blocks_written.load(Ordering::Relaxed);
         assert!(
-            written >= 16 && written < 35,
+            (16..35).contains(&written),
             "unexpected blocks written: {written}"
         );
         assert!(
