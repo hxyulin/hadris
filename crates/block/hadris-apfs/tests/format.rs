@@ -314,7 +314,7 @@ mod sync {
     }
 
     #[test]
-    fn inode_bsd_flags_are_stored() {
+    fn inode_bsd_flags_are_stored_and_preserved_across_writes() {
         let mut root = ApfsNode::directory().with_flags(0x8000_0000);
         root.add(
             "keep",
@@ -323,8 +323,13 @@ mod sync {
         .unwrap();
         let mut dev = blank(4096);
         format(&mut dev, &ApfsOptions::new().with_root(root)).unwrap();
-        let mut fs = ApfsFs::mount(dev, MountOptions::new()).unwrap();
+        let mut fs = ApfsFs::mount_writable(dev, MountOptions::new()).unwrap();
         let keep = fs.lookup(fs.root(), Name::new("keep")).unwrap();
+        let added = fs
+            .create(keep, Name::new("note.txt"), &SetAttr::new())
+            .unwrap();
+        fs.write(added, 0, b"hello").unwrap();
+        fs.sync().unwrap();
         let device = fs.into_inner();
         let mut container = hadris_apfs::sync::Container::open(device).unwrap();
         let checkpoint = container.latest_superblock().unwrap();

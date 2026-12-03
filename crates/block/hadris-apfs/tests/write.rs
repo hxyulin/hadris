@@ -218,6 +218,220 @@ mod sync {
             );
         }
     }
+
+    #[test]
+    fn space_reclamation_survives_more_than_twice_container_capacity() {
+        // Container is 16 MiB (4096 blocks); write and overwrite > 36 MiB total.
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        let file = fs
+            .create(root, Name::new("cycle"), &SetAttr::new())
+            .unwrap();
+        let chunk = vec![0x3c; BLOCK * 64]; // 256 KiB per write
+        for round in 0..150_u8 {
+            let payload = vec![round; chunk.len()];
+            assert_eq!(fs.write(file, 0, &payload).unwrap(), payload.len());
+            if round % 25 == 24 {
+                let tmp = fs.create(root, Name::new("tmp"), &SetAttr::new()).unwrap();
+                fs.write(tmp, 0, &payload).unwrap();
+                fs.forget(tmp, u64::MAX);
+                fs.unlink(root, Name::new("tmp")).unwrap();
+            }
+        }
+        fs = reopen(fs);
+        let file = fs.lookup(root, Name::new("cycle")).unwrap();
+        let mut actual = vec![0; chunk.len()];
+        assert_eq!(fs.read(file, 0, &mut actual).unwrap(), chunk.len());
+        assert!(actual.iter().all(|&b| b == 149));
+    }
+
+    #[test]
+    fn sparse_writes_and_truncate_do_not_allocate_holes() {
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        let file = fs
+            .create(root, Name::new("sparse"), &SetAttr::new())
+            .unwrap();
+        let hole_offset = 1_u64 << 20;
+        let tail = b"tail-bytes";
+        assert_eq!(fs.write(file, hole_offset, tail).unwrap(), tail.len());
+
+        let stat = fs.stat(file).unwrap();
+        assert_eq!(stat.len(), hole_offset + tail.len() as u64);
+        assert_eq!(stat.allocated(), BLOCK as u64);
+
+        let mut head = [0xff; 64];
+        assert_eq!(fs.read(file, 0, &mut head).unwrap(), 64);
+        assert!(head.iter().all(|&b| b == 0));
+
+        // Write into the middle of the hole: allocates only one more block.
+        assert_eq!(fs.write(file, (BLOCK * 10) as u64, b"mid").unwrap(), 3);
+        let stat = fs.stat(file).unwrap();
+        assert_eq!(stat.allocated(), (BLOCK * 2) as u64);
+
+        fs = reopen(fs);
+        let mut check = [0; 3];
+        assert_eq!(fs.read(file, (BLOCK * 10) as u64, &mut check).unwrap(), 3);
+        assert_eq!(&check, b"mid");
+        let mut check_tail = [0; 10];
+        assert_eq!(fs.read(file, hole_offset, &mut check_tail).unwrap(), 10);
+        assert_eq!(&check_tail, tail);
+
+        fs.truncate(file, 0).unwrap();
+        assert_eq!(fs.stat(file).unwrap().allocated(), 0);
+    }
+
+    #[test]
+    fn cached_writes_avoid_rmw_and_coalesce_contiguous_blocks() {
+        use hadris_storage::sync::BlockDevice;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SharedCountingDevice {
+            inner: MemDevice<Vec<u8>>,
+            reads: Arc<AtomicUsize>,
+            write_calls: Arc<AtomicUsize>,
+            blocks_written: Arc<AtomicUsize>,
+        }
+        impl hadris_io::ErrorType for SharedCountingDevice {
+            type Error = core::convert::Infallible;
+        }
+        impl BlockDevice for SharedCountingDevice {
+            fn block_size(&self) -> BlockSize {
+                self.inner.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            fn writable(&self) -> bool {
+                true
+            }
+            fn read_blocks(
+                &mut self,
+                first: hadris_storage::BlockIndex,
+                buf: &mut [u8],
+            ) -> Result<(), hadris_io::Error<Self::Error>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_blocks(first, buf)
+            }
+            fn write_blocks(
+                &mut self,
+                first: hadris_storage::BlockIndex,
+                buf: &[u8],
+            ) -> Result<(), hadris_io::Error<Self::Error>> {
+                self.write_calls.fetch_add(1, Ordering::Relaxed);
+                self.blocks_written
+                    .fetch_add(buf.len() / BLOCK, Ordering::Relaxed);
+                self.inner.write_blocks(first, buf)
+            }
+            fn flush(&mut self) -> Result<(), hadris_io::Error<Self::Error>> {
+                self.inner.flush()
+            }
+        }
+
+        // > 32,768 blocks so the container spans 2 bitmap chunks.
+        let blocks = 40_960;
+        let mut raw = device(vec![0; blocks * BLOCK]);
+        hadris_apfs::sync::format(&mut raw, &hadris_apfs::ApfsOptions::new()).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let blocks_written = Arc::new(AtomicUsize::new(0));
+        let dev = SharedCountingDevice {
+            inner: raw,
+            reads: Arc::clone(&reads),
+            write_calls: Arc::clone(&write_calls),
+            blocks_written: Arc::clone(&blocks_written),
+        };
+        let mut fs = ApfsFs::mount_writable(dev, MountOptions::new()).unwrap();
+        let file = fs
+            .create(fs.root(), Name::new("big"), &SetAttr::new())
+            .unwrap();
+        let payload = vec![0xab; BLOCK * 16];
+        fs.write(file, 0, &payload).unwrap();
+
+        reads.store(0, Ordering::Relaxed);
+        write_calls.store(0, Ordering::Relaxed);
+        blocks_written.store(0, Ordering::Relaxed);
+        let replacement = vec![0xcd; BLOCK * 16];
+        fs.write(file, 0, &replacement).unwrap();
+
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "expected 0 reads on cached full-block overwrite"
+        );
+        let calls = write_calls.load(Ordering::Relaxed);
+        let written = blocks_written.load(Ordering::Relaxed);
+        assert!(
+            written >= 16 && written < 35,
+            "unexpected blocks written: {written}"
+        );
+        assert!(
+            calls <= 10,
+            "expected coalesced writes (calls={calls}, blocks_written={written})"
+        );
+        let mut back = vec![0; BLOCK * 16];
+        assert_eq!(fs.read(file, 0, &mut back).unwrap(), back.len());
+        assert_eq!(back, replacement);
+    }
+
+    #[test]
+    fn clock_timestamps_and_inode_name_xfield_are_maintained() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        struct StepClock(AtomicI64);
+        impl hadris_fs::Clock for StepClock {
+            fn now(&self) -> hadris_fs::DateTime {
+                let secs = self.0.fetch_add(10, Ordering::Relaxed);
+                hadris_fs::DateTime::from_unix_seconds(secs).unwrap()
+            }
+        }
+        static CLOCK: StepClock = StepClock(AtomicI64::new(1_700_000_000));
+        let opts = MountOptions::new().with_clock(&CLOCK);
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), opts).unwrap();
+        let root = fs.root();
+        let created = fs
+            .create(root, Name::new("timed.txt"), &SetAttr::new())
+            .unwrap();
+        let st_create = fs.stat(created).unwrap();
+        let t_create = st_create.created().unwrap().unix_seconds();
+        assert!(t_create >= 1_700_000_000);
+        assert_eq!(
+            fs.stat(root).unwrap().modified().unwrap().unix_seconds(),
+            t_create
+        );
+
+        fs.write(created, 0, b"data").unwrap();
+        let st_write = fs.stat(created).unwrap();
+        assert!(st_write.modified().unwrap().unix_seconds() > t_create);
+
+        fs.rename(
+            root,
+            Name::new("timed.txt"),
+            root,
+            Name::new("renamed.txt"),
+            RenameMode::Replace,
+        )
+        .unwrap();
+        let st_rename = fs.stat(created).unwrap();
+        assert!(
+            st_rename.changed().unwrap().unix_seconds()
+                > st_write.changed().unwrap().unix_seconds()
+        );
+
+        let dev = fs.into_inner();
+        let mut container = hadris_apfs::sync::Container::open(dev).unwrap();
+        let cp = container.latest_superblock().unwrap();
+        let vol = container.volume_superblocks(&cp).unwrap().remove(0);
+        let recs = container
+            .filesystem_records(&vol, created.get(), 3)
+            .unwrap();
+        assert_eq!(recs.len(), 1);
+        let val = &recs[0].value;
+        // Verify INO_EXT_TYPE_NAME (type 4) holds "renamed.txt\0".
+        assert!(
+            val.windows(b"renamed.txt\0".len())
+                .any(|w| w == b"renamed.txt\0")
+        );
+    }
 }
 
 #[cfg(feature = "async")]

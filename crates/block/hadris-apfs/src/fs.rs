@@ -1471,4 +1471,11 @@ mod tests {
         assert!(!nodes.pins.contains_key(&2));
         assert_eq!(nodes.damaged.len(), RECENT_NODES);
     }
+
+    #[test]
+    fn apfs_fs_preserves_unwind_safety() {
+        fn assert_unwind_safe<T: core::panic::UnwindSafe + core::panic::RefUnwindSafe>() {}
+
+        assert_unwind_safe::<super::ApfsFs<()>>();
+    }
 }
