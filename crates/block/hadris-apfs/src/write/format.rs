@@ -77,6 +77,7 @@ pub async fn format<D: BlockDevice>(dev: &mut D, options: &ApfsOptions) -> FsRes
     if !matches!(device_block, 512 | 1024 | 2048 | 4096)
         || physical > BLOCK as u64
         || BLOCK as u64 % physical != 0
+        || dev.disk_offset() % physical != 0
     {
         return Err(ErrorKind::Unsupported.into());
     }
@@ -102,17 +103,20 @@ pub async fn format<D: BlockDevice>(dev: &mut D, options: &ApfsOptions) -> FsRes
         zero(dev, &zeros, plan.last_block(), 1).await?;
     }
     zero(dev, &zeros, 0, 1).await?;
+    dev.flush().await?;
     let areas = plan.areas();
     zero(dev, &zeros, areas.start, areas.end - areas.start).await?;
     for (block, data) in &blocks {
         put(dev, *block, data).await?;
     }
-    for (block, content) in plan.data(options) {
-        let len = content.len();
+    for (block, len, content) in plan.data(options) {
+        if content.len() != len {
+            return Err(ErrorKind::Corrupt.into());
+        }
         let mut at = block;
         let mut offset = 0;
         while offset < len {
-            let want = ((len - offset) as usize).min(scratch.len());
+            let want = (len - offset).min(scratch.len() as u64) as usize;
             read_source(content, offset, &mut scratch[..want])?;
             let whole = want / BLOCK * BLOCK;
             if whole > 0 {

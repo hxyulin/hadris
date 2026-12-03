@@ -164,6 +164,20 @@ mod sync {
     }
 
     #[test]
+    fn checkpoint_superblock_in_inactive_slot_is_rejected() {
+        let mut image = fixture::image();
+        // Move the superblock from active slot 1 (block 2) to inactive slot 4 (block 5).
+        let sb = image[2 * BLOCK..3 * BLOCK].to_vec();
+        image[2 * BLOCK..3 * BLOCK].fill(0);
+        image[5 * BLOCK..6 * BLOCK].copy_from_slice(&sb);
+        let (error, dev) = ApfsFs::mount_writable(device(image.clone()), MountOptions::new())
+            .unwrap_err()
+            .into_parts();
+        assert_eq!(error.kind(), ErrorKind::Corrupt);
+        assert_eq!(dev.into_inner(), image);
+    }
+
+    #[test]
     fn exhausted_allocation_leaves_the_current_checkpoint_unchanged() {
         let mut image = fixture::image();
         image[63 * BLOCK..63 * BLOCK + fixture::BLOCK_COUNT / 8].fill(0xff);
@@ -184,13 +198,20 @@ mod sync {
     fn interrupted_checkpoint_reopens_as_one_complete_version() {
         use crate::write_fault::FaultDevice;
         let replacement = vec![0x5a; BLOCK * 2 + 31];
+        let mount_events = ApfsFs::mount_writable(FaultDevice::new(), MountOptions::new())
+            .unwrap()
+            .into_inner()
+            .events;
+        assert!(mount_events > 0);
         let mut baseline = ApfsFs::mount_writable(FaultDevice::new(), MountOptions::new()).unwrap();
         let node = baseline
             .lookup(baseline.root(), Name::new("existing"))
             .unwrap();
         baseline.write(node, 0, &replacement).unwrap();
         let events = baseline.into_inner().events;
-        for (fail_at, torn) in (0..events).flat_map(|event| [(event, false), (event, true)]) {
+        for (fail_at, torn) in
+            (mount_events..events).flat_map(|event| [(event, false), (event, true)])
+        {
             let mut disk = FaultDevice::new();
             disk.fail_at = Some(fail_at);
             disk.torn = torn;

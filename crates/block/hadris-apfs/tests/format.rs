@@ -314,6 +314,36 @@ mod sync {
     }
 
     #[test]
+    fn a_source_whose_length_changes_during_format_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug)]
+        struct Shifting(AtomicUsize);
+        impl hadris_apfs::FileSource for Shifting {
+            fn len(&self) -> u64 {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    4096
+                } else {
+                    8192
+                }
+            }
+            fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, ErrorKind> {
+                buf.fill(0x11);
+                Ok(buf.len())
+            }
+        }
+        let mut root = ApfsNode::directory();
+        root.add("shift", ApfsNode::file_from(Shifting(AtomicUsize::new(0))))
+            .unwrap();
+        let mut dev = blank(4096);
+        assert_eq!(
+            format(&mut dev, &ApfsOptions::new().with_root(root))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
     fn inode_bsd_flags_are_stored_and_preserved_across_writes() {
         let mut root = ApfsNode::directory().with_flags(0x8000_0000);
         root.add(

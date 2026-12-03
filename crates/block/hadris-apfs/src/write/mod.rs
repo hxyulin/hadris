@@ -90,7 +90,7 @@ pub(crate) fn extent_ref(block: u64, count: u64, owner: u64) -> OwnedEntry {
     w64(&mut v, 0, count | (1 << 60));
     w64(&mut v, 8, owner);
     w32(&mut v, 16, 1);
-    entry(key(block, 1), v)
+    entry(key(block, 2), v)
 }
 pub(crate) fn omap(block: u64, root: u64, xid: u64, flags: u32) -> Vec<u8> {
     let mut b = object(block, xid, 0x4000_000b, 0);
@@ -816,7 +816,12 @@ fn visit_xfields<E>(
     }
     let n = usize::from(u16::from_le_bytes(crate::types::take(v, 92)?));
     let used = usize::from(u16::from_le_bytes(crate::types::take(v, 94)?));
-    if n > 2 || used != v.len() - 96 {
+    let table = n.checked_mul(4).ok_or(crate::ApfsError::AddressOverflow)?;
+    let data_total = v
+        .len()
+        .checked_sub(96 + table)
+        .ok_or(crate::ApfsError::InputTooSmall)?;
+    if n > 2 || used != data_total {
         return Err(unsupported("APFS inode extended-field layout"));
     }
     let mut at = 96 + n * 4;
@@ -877,12 +882,11 @@ fn set_xfield<E>(v: &mut Vec<u8>, ty: u8, flags: u8, data: Option<Vec<u8>>) -> F
         return Ok(());
     }
     let data_len: usize = fields.iter().map(|f| f.2.len().div_ceil(8) * 8).sum();
-    let used = fields.len() * 4 + data_len;
-    if used > u16::MAX as usize {
+    if data_len > u16::MAX as usize {
         return Err(ErrorKind::LimitExceeded.into());
     }
     v.extend_from_slice(&(fields.len() as u16).to_le_bytes());
-    v.extend_from_slice(&(used as u16).to_le_bytes());
+    v.extend_from_slice(&(data_len as u16).to_le_bytes());
     for (ty, flags, data) in &fields {
         v.push(*ty);
         v.push(*flags);
@@ -1072,7 +1076,9 @@ pub(crate) struct WriteState {
 
 #[cfg(test)]
 mod tests {
-    use super::name_hash;
+    use super::{extent_ref, name_hash, set_xfield, validate_xfields, w16};
+    use alloc::vec;
+    use hadris_fs::ErrorKind;
 
     #[test]
     fn name_hash_matches_unicode_nfd_and_ascii_crc32c() {
@@ -1083,5 +1089,35 @@ mod tests {
             digest.update(&u32::from(*byte).to_le_bytes());
         }
         assert_eq!(name_hash("notes.txt"), !digest.finalize() & 0x3f_ffff);
+    }
+
+    #[test]
+    fn extent_ref_uses_apfs_type_extent() {
+        let e = extent_ref(61, 3, 16);
+        let header = u64::from_le_bytes(e.key[..8].try_into().unwrap());
+        assert_eq!(header & 0x0fff_ffff_ffff_ffff, 61);
+        assert_eq!(header >> 60, 2);
+    }
+
+    #[test]
+    fn xf_used_data_uses_padded_payload_size() {
+        // Real macOS APFS and linux-apfs `apfsck` (`inode.c`) interpret `xf_used_data`
+        // as the padded payload size after the `xf_num_exts * 4` descriptor table,
+        // differing from the ambiguous wording in Apple's APFS Reference PDF.
+        let mut inode = vec![0u8; 92];
+        set_xfield::<()>(&mut inode, 8, 0x20, Some(vec![0u8; 40])).unwrap();
+        let num_exts = u16::from_le_bytes([inode[92], inode[93]]);
+        let used_data = u16::from_le_bytes([inode[94], inode[95]]);
+        assert_eq!(num_exts, 1);
+        assert_eq!(used_data, 40);
+        assert_eq!(inode.len(), 92 + 4 + 4 + 40);
+        validate_xfields::<()>(&inode).unwrap();
+
+        // Setting `xf_used_data` to include the 4-byte descriptor (44) must be rejected.
+        w16(&mut inode, 94, 44);
+        assert_eq!(
+            validate_xfields::<()>(&inode).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
     }
 }

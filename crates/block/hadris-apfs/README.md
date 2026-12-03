@@ -108,7 +108,9 @@ is set still enables both, as the on-disk rules require.
 Enable `write` (which implies `alloc`) and call `ApfsFs::mount_writable` or
 `mount_volume_writable`. Ordinary and password mount constructors remain
 read-only even when this feature is enabled. Writable constructors require a
-writable device and reject `MountOptions::read_only()`.
+writable device, reject `MountOptions::read_only()`, and require exclusive
+access to the backing storage for the lifetime of the mount (concurrent
+writable mounts of the same image will overwrite each other's checkpoints).
 
 The supported layout is deliberately narrow: one unencrypted, case-sensitive
 volume with 4096-byte APFS blocks, plain or normalization-hashed directory

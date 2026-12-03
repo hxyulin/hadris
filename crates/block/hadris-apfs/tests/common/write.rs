@@ -36,14 +36,14 @@ pub fn image() -> Vec<u8> {
     reference.extend_from_slice(&1_u32.to_le_bytes());
     store(
         64,
-        tree(64, 15, None, 0x10 | 0x40, &[(fs_key(61, 1), reference)]),
+        tree(64, 15, None, 0x10 | 0x40, &[(fs_key(61, 2), reference)]),
     );
     store(65, tree(65, 16, None, 0x10, &[]));
     let mut root = inode_entry(2, 2, 0o040755, 0);
     root.1.truncate(92);
     w64(&mut root.1, 0, 1);
     let mut file = inode_entry(16, 16, 0o100644, ORIGINAL.len() as u64);
-    put(&mut file.1, 94, &44_u16.to_le_bytes());
+    put(&mut file.1, 94, &40_u16.to_le_bytes());
     file.1[97] = 0x20;
     w64(&mut file.1, 108, BLOCK as u64);
     let mut root_name = drec_entry_bytes(1, b"root", 2, false);

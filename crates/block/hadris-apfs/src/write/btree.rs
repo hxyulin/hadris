@@ -396,7 +396,9 @@ fn emit<T: Record>(
     if let Some(info) = info {
         let at = BLOCK - INFO_SIZE;
         let (key, value) = params.fixed.unwrap_or((0, 0));
-        w32(&mut data, at, if params.physical { 0x10 } else { 0x40 });
+        let tree_flags =
+            if params.physical { 0x10 } else { 0 } | if params.fixed.is_none() { 0x40 } else { 0 };
+        w32(&mut data, at, tree_flags);
         w32(&mut data, at + 4, u32_len(BLOCK)?);
         w32(&mut data, at + 8, u32_len(key)?);
         w32(&mut data, at + 12, u32_len(value)?);
@@ -465,7 +467,10 @@ mod tests {
         let info = node.tree_info().unwrap();
         assert_eq!(info.key_count, entries.len() as u64);
         assert_eq!(info.node_count, tree.nodes.len() as u64);
-        assert_eq!(info.fixed.flags, if physical { 0x10 } else { 0x40 });
+        assert_eq!(
+            info.fixed.flags,
+            if physical { 0x10 } else { 0 } | if fixed.is_none() { 0x40 } else { 0 }
+        );
         assert_eq!(tree.nodes.len(), tree.mappings.len());
         let mut decoded = Vec::new();
         walk(&tree, tree.root_oid, info, &mut decoded);

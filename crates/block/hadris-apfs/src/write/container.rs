@@ -367,8 +367,14 @@ impl<D: BlockDevice> Container<D> {
         {
             return Err(unsupported("APFS write checkpoint areas"));
         }
+        let desc_start = nx.checkpoint_descriptor_area_start_index;
+        let desc_len = nx.checkpoint_descriptor_area_length;
+        if desc_len == 0 || desc_len > dc || desc_start >= dc {
+            return Err(unsupported("APFS write checkpoint ring geometry"));
+        }
         let mut raw = None;
-        for idx in 0..dc {
+        for step in 0..desc_len {
+            let idx = ((u64::from(desc_start) + u64::from(step)) % u64::from(dc)) as u32;
             let b = self.read_apfs_block_vec(base + u64::from(idx)).await?;
             if verify_object(&b).is_ok() && ContainerSuperblock::parse(&b).is_ok_and(|s| s == *nx)
             {
@@ -376,21 +382,15 @@ impl<D: BlockDevice> Container<D> {
                 break;
             }
         }
-        let raw = if let Some(b) = raw {
-            b
-        } else {
-            let b = self.read_apfs_block_vec(0).await?;
-            verify_object(&b)?;
-            if ContainerSuperblock::parse(&b)? != *nx {
-                return Err(ErrorKind::Corrupt.into());
-            }
-            b
-        };
+        let raw = raw.ok_or_else(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                "APFS checkpoint superblock not in active descriptor interval",
+            )
+        })?;
         if !zero(&raw[1232..1264]) || !zero(&raw[1264 + 8..1296]) || !zero(&raw[1344..1384]) {
             return Err(unsupported("APFS write container extension objects"));
         }
-        let desc_start = nx.checkpoint_descriptor_area_start_index;
-        let desc_len = nx.checkpoint_descriptor_area_length;
         let desc_next = le_u32(&raw, 128)?;
         free_ring_pair::<D::Error>(dc, desc_start, desc_len, desc_next)?;
         let data_start = le_u32(&raw, 144)?;
@@ -739,6 +739,9 @@ impl<D: BlockDevice> Container<D> {
                 }
             }
         }
+        // Ensure the selected checkpoint is durable before a future transaction can
+        // allocate and overwrite blocks that this checkpoint's bitmap freed.
+        self.device.flush().await?;
         Ok(WriteState {
             nx: raw,
             volume: vb,

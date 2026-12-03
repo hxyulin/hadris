@@ -271,7 +271,7 @@ pub(crate) struct Plan {
     next_oid: u64,
     container_uuid: [u8; 16],
     volume_uuid: [u8; 16],
-    data_starts: Vec<u64>,
+    data_spans: Vec<(u64, u64)>,
     metadata: Vec<(u64, Vec<u8>)>,
 }
 
@@ -308,13 +308,15 @@ impl Plan {
             limit: block_count,
         };
         let mut data_blocks = 0;
-        let mut data_starts = Vec::new();
+        let mut data_spans = Vec::new();
         for inode in &mut flat {
-            let count = inode.data_blocks();
-            if count > 0 {
-                inode.data_block = alloc.data(count).map_err(plan_error)?;
-                data_starts.push(inode.data_block);
-                data_blocks += count;
+            if matches!(inode.node.kind, tree::Kind::File(_)) {
+                let count = inode.data_blocks();
+                if count > 0 {
+                    inode.data_block = alloc.data(count).map_err(plan_error)?;
+                    data_blocks += count;
+                }
+                data_spans.push((inode.data_block, inode.size()));
             }
         }
         let cib_start = alloc.meta(cib_count).map_err(plan_error)?;
@@ -428,18 +430,23 @@ impl Plan {
             next_oid,
             container_uuid,
             volume_uuid,
-            data_starts,
+            data_spans,
             metadata,
         })
     }
 
-    /// Where each nonempty file's data goes, with its contents, in tree order.
-    pub(crate) fn data<'a>(&self, options: &'a ApfsOptions) -> Vec<(u64, &'a tree::Content)> {
+    /// Where each nonempty file's data goes, with its planned length and contents, in tree order.
+    pub(crate) fn data<'a>(&self, options: &'a ApfsOptions) -> Vec<(u64, u64, &'a tree::Content)> {
         let mut files = Vec::new();
         if let Some(root) = &options.root {
             tree::file_data(root, &mut files);
         }
-        self.data_starts.iter().copied().zip(files).collect()
+        self.data_spans
+            .iter()
+            .copied()
+            .zip(files)
+            .filter_map(|((block, len), content)| (len > 0).then_some((block, len, content)))
+            .collect()
     }
 
     pub(crate) fn formatted(&self) -> Formatted {

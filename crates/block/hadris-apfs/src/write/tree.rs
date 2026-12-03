@@ -72,10 +72,6 @@ impl Content {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ErrorKind> {
         match self {
             Content::Bytes(data) => {
@@ -214,17 +210,16 @@ pub(crate) struct Flat<'a> {
     pub name: &'a str,
     pub node: &'a ApfsNode,
     pub children: Vec<usize>,
+    /// Snapshot of the file's length taken once during `flatten`.
+    pub planned_len: u64,
     /// First data block of a nonempty file, set once the layout is known.
     pub data_block: u64,
 }
 
 impl Flat<'_> {
-    /// The file's data length in bytes, or 0 for anything but a regular file.
+    /// The file's planned data length in bytes, or 0 for anything but a regular file.
     pub fn size(&self) -> u64 {
-        match &self.node.kind {
-            Kind::File(content) => content.len(),
-            _ => 0,
-        }
+        self.planned_len
     }
 
     pub fn data_blocks(&self) -> u64 {
@@ -260,12 +255,17 @@ pub(crate) fn flatten(root: &ApfsNode, hashed: bool) -> Result<Vec<Flat<'_>>, Er
         if let Some(p) = parent_idx {
             out[p].children.push(index);
         }
+        let planned_len = match &node.kind {
+            Kind::File(content) => content.len(),
+            _ => 0,
+        };
         out.push(Flat {
             id,
             parent,
             name,
             node,
             children: Vec::new(),
+            planned_len,
             data_block: 0,
         });
         match &node.kind {
@@ -493,7 +493,7 @@ pub(crate) fn records(flat: &[Flat<'_>], time: u64, hashed: bool) -> Built {
     }
 }
 
-/// The contents of every nonempty file in the order `flatten` numbers them.
+/// The contents of every regular file in the order `flatten` numbers them.
 pub(crate) fn file_data<'a>(node: &'a ApfsNode, out: &mut Vec<&'a Content>) {
     match &node.kind {
         Kind::Directory(children) => {
@@ -501,7 +501,7 @@ pub(crate) fn file_data<'a>(node: &'a ApfsNode, out: &mut Vec<&'a Content>) {
                 file_data(child, out);
             }
         }
-        Kind::File(content) if !content.is_empty() => out.push(content),
-        Kind::File(_) | Kind::Symlink(_) => {}
+        Kind::File(content) => out.push(content),
+        Kind::Symlink(_) => {}
     }
 }

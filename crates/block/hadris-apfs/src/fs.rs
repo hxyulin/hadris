@@ -381,6 +381,10 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// Unsupported container layouts fail before any writes. `read_only`
     /// options are rejected rather than silently granting write access.
     ///
+    /// Callers must ensure exclusive access to the backing storage for the
+    /// lifetime of a writable mount: concurrent writable mounts of the same
+    /// image will hold stale cached checkpoints and corrupt the container.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidInput`] for `read_only` options or ambiguous
