@@ -230,17 +230,53 @@ pub(crate) fn flatten(root: &ApfsNode, hashed: bool) -> Result<Vec<Flat<'_>>, Er
     if !matches!(root.kind, Kind::Directory(_)) {
         return Err(ErrorKind::InvalidInput);
     }
-    let mut out = Vec::new();
+    let mut out: Vec<Flat<'_>> = Vec::new();
     let mut next = FIRST_USER_ID;
-    walk(
-        root,
-        "root",
-        ROOT_DIR_ID,
-        ROOT_PARENT_ID,
-        hashed,
-        &mut next,
-        &mut out,
-    )?;
+    let mut stack: Vec<(&ApfsNode, &str, u64, Option<usize>)> =
+        vec![(root, "root", ROOT_PARENT_ID, None)];
+    while let Some((node, name, parent, parent_idx)) = stack.pop() {
+        let id = if parent_idx.is_none() {
+            ROOT_DIR_ID
+        } else {
+            let id = next;
+            next = id
+                .checked_add(1)
+                .filter(|id| *id < 1 << 60)
+                .ok_or(ErrorKind::LimitExceeded)?;
+            id
+        };
+        let index = out.len();
+        if let Some(p) = parent_idx {
+            out[p].children.push(index);
+        }
+        out.push(Flat {
+            id,
+            parent,
+            name,
+            node,
+            children: Vec::new(),
+            data_block: 0,
+        });
+        match &node.kind {
+            Kind::Directory(children) => {
+                let mut seen = BTreeSet::new();
+                for (child_name, _) in children {
+                    if !seen.insert(fold(child_name, hashed)) {
+                        return Err(ErrorKind::AlreadyExists);
+                    }
+                }
+                for (child_name, child) in children.iter().rev() {
+                    stack.push((child, child_name, id, Some(index)));
+                }
+            }
+            Kind::Symlink(target) => {
+                if target.is_empty() || target.len() > MAX_SYMLINK || target.contains('\0') {
+                    return Err(ErrorKind::InvalidInput);
+                }
+            }
+            Kind::File(_) => {}
+        }
+    }
     Ok(out)
 }
 
@@ -252,51 +288,6 @@ fn fold(name: &str, hashed: bool) -> String {
     } else {
         String::from(name)
     }
-}
-
-fn walk<'a>(
-    node: &'a ApfsNode,
-    name: &'a str,
-    id: u64,
-    parent: u64,
-    hashed: bool,
-    next: &mut u64,
-    out: &mut Vec<Flat<'a>>,
-) -> Result<(), ErrorKind> {
-    let index = out.len();
-    out.push(Flat {
-        id,
-        parent,
-        name,
-        node,
-        children: Vec::new(),
-        data_block: 0,
-    });
-    match &node.kind {
-        Kind::Directory(children) => {
-            let mut seen = BTreeSet::new();
-            for (child_name, child) in children {
-                if !seen.insert(fold(child_name, hashed)) {
-                    return Err(ErrorKind::AlreadyExists);
-                }
-                let child_id = *next;
-                *next = child_id
-                    .checked_add(1)
-                    .filter(|id| *id < 1 << 60)
-                    .ok_or(ErrorKind::LimitExceeded)?;
-                let child_index = out.len();
-                out[index].children.push(child_index);
-                walk(child, child_name, child_id, id, hashed, next, out)?;
-            }
-        }
-        Kind::Symlink(target) => {
-            if target.is_empty() || target.len() > MAX_SYMLINK || target.contains('\0') {
-                return Err(ErrorKind::InvalidInput);
-            }
-        }
-        Kind::File(_) => {}
-    }
-    Ok(())
 }
 
 struct Inode<'a> {
@@ -420,15 +411,13 @@ pub(crate) fn records(flat: &[Flat<'_>], time: u64, hashed: bool) -> Built {
             uid: node.uid,
             gid: node.gid,
             time,
-            name: None,
+            name: Some(inode.name),
             stream: None,
         };
         let kind = match &node.kind {
             Kind::Directory(_) => {
                 if inode.id != ROOT_DIR_ID {
                     directories += 1;
-                } else {
-                    spec.name = Some("root");
                 }
                 spec.mode |= S_IFDIR;
                 spec.nlink = inode.children.len() as u32;
