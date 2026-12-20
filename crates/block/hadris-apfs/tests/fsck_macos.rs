@@ -23,6 +23,12 @@ impl Drop for Image {
 
 impl Image {
     fn format(name: &str, size: u64, options: ApfsOptions) -> Self {
+        let image = Self::create(name, size, options);
+        image.check("formatted");
+        image
+    }
+
+    fn create(name: &str, size: u64, options: ApfsOptions) -> Self {
         let path = std::env::temp_dir().join(format!(
             "hadris-apfs-fsck-{name}-{}.img",
             std::process::id()
@@ -36,7 +42,6 @@ impl Image {
         let image = Self(path);
         let mut device = FileDevice::new(file).unwrap();
         format(&mut device, &options.with_size(size)).unwrap();
-        image.check("formatted");
         image
     }
 
@@ -50,6 +55,13 @@ impl Image {
     }
 
     fn check(&self, step: &str) {
+        if let Some(complaint) = self.complaint() {
+            panic!("{step}: {complaint}");
+        }
+    }
+
+    /// What `fsck_apfs` reports, if it is not entirely satisfied.
+    fn complaint(&self) -> Option<String> {
         let output = Command::new("/sbin/fsck_apfs")
             .arg("-n")
             .arg(&self.0)
@@ -62,12 +74,31 @@ impl Image {
             (line.contains("warning:") || line.contains("error:"))
                 && !line.ends_with("not a valid disk name/path")
         });
-        assert!(
-            output.status.success() && !complaint,
-            "{step}: {}\n{log}",
-            output.status
-        );
+        (complaint || !output.status.success()).then(|| format!("{}\n{log}", output.status))
     }
+}
+
+/// What `fsck_apfs` reports about a container of `size` bytes made by macOS,
+/// to tell a fault in ours from a limit of the installed tool.
+fn apple_complaint(name: &str, size: u64) -> Option<String> {
+    let path = std::env::temp_dir().join(format!(
+        "hadris-apfs-fsck-apple-{name}-{}.dmg",
+        std::process::id()
+    ));
+    let output = Command::new("hdiutil")
+        .args(["create", "-quiet", "-layout", "NONE", "-type", "UDIF"])
+        .args(["-fs", "Case-sensitive APFS", "-volname", "control"])
+        .args(["-size", &format!("{}b", size / 512)])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let image = Image(path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    image.complaint()
 }
 
 fn pattern(len: usize, seed: usize) -> Vec<u8> {
@@ -95,24 +126,34 @@ fn populated() -> ApfsNode {
 
 #[test]
 fn formatted_containers_of_every_shape_pass() {
+    let mut failures = Vec::new();
     for (name, size) in [
-        ("smallest", MIB),
-        ("small", 8 * MIB),
+        ("1-mib", MIB),
+        ("2-mib", 2 * MIB),
+        ("4-mib", 4 * MIB),
+        ("8-mib", 8 * MIB),
         ("one-chunk", 128 * MIB),
         ("two-chunks", 129 * MIB),
         ("several-chunks", GIB),
         ("several-cibs", 20 * GIB),
         ("past-the-avoided-blocks", 130 * GIB),
     ] {
-        Image::format(name, size, ApfsOptions::new());
+        if let Some(complaint) = Image::create(name, size, ApfsOptions::new()).complaint() {
+            let apple = apple_complaint(name, size);
+            failures.push(format!("{name}: {complaint}\nmade by macOS: {apple:?}"));
+        }
     }
     for insensitive in [true, false] {
         let options = ApfsOptions::new()
             .with_label("Populated")
             .with_normalization_insensitive(insensitive)
             .with_root(populated());
-        Image::format(&format!("populated-{insensitive}"), 64 * MIB, options);
+        let name = format!("populated-{insensitive}");
+        if let Some(complaint) = Image::create(&name, 64 * MIB, options).complaint() {
+            failures.push(format!("{name}: {complaint}"));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
