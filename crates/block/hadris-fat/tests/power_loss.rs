@@ -448,7 +448,14 @@ impl History<'_> {
             let (_, first) = versions[0];
             let changed = versions.iter().any(|(_, file)| file.data != first.data);
             let torn = |(_, file): &(_, &File)| self.torn_directory(since, file.dir, seen);
-            if torn_sets && (changed || versions.iter().any(torn)) {
+            // A name another file also had may show that file instead.
+            let hidden = names.iter().all(|name| {
+                !seen.files.contains_key(*name)
+                    || self.trees[since..]
+                        .iter()
+                        .any(|tree| tree.get(*name).is_some_and(|file| file.id != id))
+            });
+            if torn_sets && hidden && (changed || versions.iter().any(torn)) {
                 continue;
             }
             let shortest = versions.iter().map(|(_, file)| file.data.len()).min();
@@ -557,6 +564,7 @@ fn replay(
 
 fn run(kind: Option<FatKind>, size: usize, cluster: u32) {
     let seeds = std::env::var("HADRIS_POWER_LOSS_SEEDS").map_or(6, |seeds| seeds.parse().unwrap());
+    assert!(seeds > 0, "HADRIS_POWER_LOSS_SEEDS must be at least 1");
     for seed in 0..seeds {
         println!("seed {seed}");
         let disk = Recorder(Arc::new(Mutex::new(Disk {
