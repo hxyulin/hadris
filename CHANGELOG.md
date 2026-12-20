@@ -129,6 +129,9 @@ Each published package owns its version and may be released independently.
   a directory repeat: names cut to the same suffixed candidates share one
   search, so 20,000 names that share a long prefix plan in a tenth of a
   second instead of a minute. The suffixes are unchanged.
+- **hadris-iso:** Rock Ridge symlink targets keep the `/` of empty
+  components and of roots in the middle of a target, as Linux and
+  libarchive read them: `.///file` no longer reads as `./file`.
 
 ## [3.0.0-rc.4] - 2026-11-22
 
