@@ -14,7 +14,8 @@ until the release dates them.
 
 With `all`, a crate whose tag already names an ancestor of HEAD was
 released earlier at this version (such as a 0.x raw crate during a joint
-3.x release) and is left out with a notice.
+3.x release) and is left out with a notice, or fails the plan when its
+sources or manifest changed since.
 
 Release notes come from the section `## [<crate> <version>] - YYYY-MM-DD`,
 or from `## [SECTION] - YYYY-MM-DD` for every crate with --notes SECTION
@@ -116,6 +117,13 @@ def is_ancestor(commit: str, head: str) -> bool:
     return result.returncode == 0
 
 
+def changed_since(tag: str, manifest: Path) -> bool:
+    """Whether the sources or manifest of the crate at `manifest` differ from `tag`."""
+    paths = [str(manifest), str(manifest.parent / "src")]
+    result = subprocess.run(["git", "diff", "--quiet", tag, "HEAD", "--", *paths], cwd=ROOT)
+    return result.returncode != 0
+
+
 def workspace_requirements() -> dict:
     manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
     dependencies = manifest.get("workspace", {}).get("dependencies", {})
@@ -156,6 +164,9 @@ def main() -> int:
         commit = tag_commit(tag)
         if commit and commit != head:
             if args.crates == ["all"] and is_ancestor(commit, head):
+                if changed_since(tag, Path(packages[name]["manifest_path"])):
+                    errors.append(f"{name}: changed since {tag}; bump its version")
+                    continue
                 print(f"{name} {version}: already released as {tag}; left out", file=sys.stderr)
                 continue
             errors.append(f"{name}: tag {tag} already names {commit}")

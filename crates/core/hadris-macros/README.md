@@ -5,7 +5,7 @@ Proc macros that power dual sync/async APIs across the Hadris workspace.
 Filesystem and partition crates write I/O code **once** with `async fn` / `.await`,
 then compile it once per mode:
 
-- under a `sync` module via [`strip_async!`](https://docs.rs/hadris-macros/3.0.0-rc.2) (async keywords removed)
+- under a `sync` module via [`strip_async!`](https://docs.rs/hadris-macros/3.0.0-rc.5) (async keywords removed)
 - under an `async_` module, unchanged
 - once more via `send_async!`, whose trait methods return `Send` futures,
   for `hadris_fs::async_::SendFileSystem`
@@ -102,7 +102,7 @@ declares traits that must prove `Send` futures uses `send_async!` in its
 ## Documentation
 
 - [Feature and capability guide](https://hxyulin.github.io/hadris/concepts/features)
-- [API reference](https://docs.rs/hadris-macros/3.0.0-rc.2)
+- [API reference](https://docs.rs/hadris-macros/3.0.0-rc.5)
 
 ## License
 

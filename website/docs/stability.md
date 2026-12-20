@@ -70,8 +70,8 @@ trait, but their native APIs may still change.
 
 ## Raw crates
 
-The `hadris-<format>-raw` crates (`hadris-fat-raw` 0.2, `hadris-iso-raw`,
-`hadris-udf-raw` and `hadris-cpio-raw` 0.1) hold on-disk layouts and I/O-free
+The `hadris-<format>-raw` crates (`hadris-fat-raw` 0.3, `hadris-iso-raw`
+0.2, `hadris-udf-raw` 0.1 and `hadris-cpio-raw` 0.2) hold on-disk layouts and I/O-free
 codecs. They stay at 0.x and version on their own, so any 0.x minor release
 may break them; depend on them directly with a `0.x` requirement.
 
