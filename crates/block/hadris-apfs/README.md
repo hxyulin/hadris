@@ -114,14 +114,21 @@ writable mounts of the same image will overwrite each other's checkpoints).
 
 The supported layout is deliberately narrow: one unencrypted, case-sensitive
 volume with 4096-byte APFS blocks, plain or normalization-hashed directory
-keys, ordinary files (including sparse files), directories, BSD inode flags, and
-embedded symlink targets. Containers made by `format` are supported. Existing snapshots, clones/shared streams, hard
-links, compressed files, encryption/sealing, Fusion, additional extended
-attributes, volume roles or reserves, and space managers without an internal
-pool or with queued free blocks or allocation zones are rejected before
-writing. This is not a general macOS-volume writer: volumes made by macOS are
-rejected, because they set a volume feature flag (`0x2`) and queue freed
-blocks.
+keys, ordinary files (including sparse files), directories, symbolic links, BSD
+inode flags, and extended attributes stored inside their records, such as
+Finder information and access control lists. Containers made by `format` and by
+macOS are supported. Snapshots, hard links, clones, compressed files, resource
+forks, extended attributes in their own streams, encryption/sealing, Fusion,
+volume roles or reserves, and space managers without an internal pool or with
+allocation zones are rejected before writing. One such file anywhere on the
+volume is enough for the mount to be refused, and macOS creates them in
+ordinary use: copying a file within the volume in Finder makes a clone. The default macOS format
+is case-insensitive, which is rejected too. Choose "APFS (Case-sensitive)".
+
+The first change to a volume made by macOS releases the blocks in its free
+queues, which hold the blocks of checkpoints older than the current one.
+Extended attributes are kept, but access control lists are neither enforced nor
+inherited by new files.
 
 Supported mutations are `create`, `mkdir`, `write` (with sparse growth),
 `truncate`, `unlink`, `rmdir`, `rename`, and `setattr` for permissions,
@@ -149,7 +156,8 @@ Persistence, rotating checkpoints, interrupted/torn writes and async
 cancellation are covered by regression tests. On macOS the tests also run
 Apple's `fsck_apfs -n` on image files after each kind of mutation and during
 240 mixed transactions with remounts, and it reports no errors or warnings.
-Mounting a written image with macOS itself has not been qualified.
+The same check passes on a volume that macOS makes and fills before hadris
+changes it. Mounting a written image with macOS itself has not been qualified.
 
 ## Creating a container
 

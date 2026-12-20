@@ -8,19 +8,24 @@ use alloc::{
 };
 use crate::types::checksum::verify_object;
 use crate::types::{
-    ContainerSuperblock, FileExtentRecord, FileSystemKey, InodeRecord, ObjectMapBlock,
+    CheckpointMapping, ContainerSuperblock, FileExtentRecord, FileSystemKey, InodeRecord, ObjectMapBlock,
     ObjectMapValue, OwnedEntry, VirtualObjectMap, VolumeSuperblock,
 };
 use crate::types::{le_u32, le_u64};
 use crate::write::{
     self, Allocation, AllocationChunk, BLOCK, CibBlock, MAX_FILE_SIZE, Pool, Records,
-    WriteOperation, WriteState, extent_ref, object, omap, omap_entry, record_writer, seal,
-    unsupported, w32, w64,
+    TreeObjects, WriteOperation, WriteState, merge_extent_refs, object, omap, omap_entry,
+    record_writer, seal, unsupported, w32, w64,
 };
 use hadris_fs::{Error, ErrorKind, FsResult};
 use hadris_storage::BlockIndex;
 
 const WRITE_RUN: usize = 32;
+const VOLUME_FEATURE_HARDLINK_MAP: u64 = 0x2;
+/// Offsets of the internal pool's and the main device's free queues in the
+/// space manager.
+const POOL_QUEUE: usize = 200;
+const MAIN_QUEUE: usize = 240;
 
 struct StagedFile {
     allocated: u64,
@@ -37,16 +42,22 @@ fn write_error<E>(e: crate::ApfsError) -> Error<E> {
 }
 
 fn extent_entries(extents: &[FileExtentRecord]) -> Vec<OwnedEntry> {
-    let mut result: Vec<_> = extents
+    let mut runs: Vec<_> = extents
         .iter()
-        .map(|e| extent_ref(e.physical_block, e.length / BLOCK as u64, e.id))
+        .map(|e| (e.physical_block, e.length / BLOCK as u64, e.id))
         .collect();
-    result.sort_by_key(|e| le_u64(&e.key, 0).unwrap_or(0) & 0x0fff_ffff_ffff_ffff);
-    result
+    runs.sort_unstable();
+    merge_extent_refs(runs)
 }
 
-fn free_ring_pair<E>(count: u32, start: u32, len: u32, next: u32) -> FsResult<u32, E> {
-    if count < 4 || start >= count || len == 0 || len > count - 2 || next >= count {
+fn free_ring_run<E>(count: u32, start: u32, len: u32, next: u32, want: u32) -> FsResult<u32, E> {
+    if count < 4
+        || start >= count
+        || len == 0
+        || len > count
+        || want > count - len
+        || next >= count
+    {
         return Err(unsupported("APFS checkpoint ring geometry for writes"));
     }
     for step in 0..count {
@@ -56,11 +67,11 @@ fn free_ring_pair<E>(count: u32, start: u32, len: u32, next: u32) -> FsResult<u3
             (u64::from(idx) + u64::from(count) - u64::from(start)) % u64::from(count)
                 < u64::from(len)
         };
-        if !busy(c) && !busy((c + 1) % count) {
+        if (0..want).all(|at| !busy((c + at) % count)) {
             return Ok(c);
         }
     }
-    Err(unsupported("APFS checkpoint ring has no inactive pair"))
+    Err(unsupported("APFS checkpoint ring has too few inactive slots"))
 }
 
 fn zero(data: &[u8]) -> bool {
@@ -149,28 +160,18 @@ impl<D: BlockDevice> Container<D> {
         &mut self,
         root: u64,
         subtype: u32,
-        map: Option<&VirtualObjectMap>,
+        objects: TreeObjects<'_>,
         xid: u64,
         live: &mut BTreeSet<u64>,
         blocks: &mut Vec<u64>,
     ) -> FsResult<Vec<OwnedEntry>, D::Error> {
-        let physical = map.is_none();
-        let root_block = if let Some(map) = map {
-            let value = map
-                .resolve(root)
-                .ok_or(crate::ApfsError::InvalidValue("APFS write root mapping"))?;
-            if value.flags != 0 || value.size != BLOCK as u32 {
-                return Err(unsupported("APFS write object map flags"));
-            }
-            value.address
-        } else {
-            root
-        };
+        let storage = objects.storage();
+        let root_block = objects.resolve(root)?;
         let root_data = self
             .checked_object(
                 root_block,
                 root,
-                if physical { 0x4000_0002 } else { 2 },
+                storage | 2,
                 xid,
                 live,
             )
@@ -178,20 +179,24 @@ impl<D: BlockDevice> Container<D> {
         blocks.push(root_block);
         let node = crate::types::OwnedBTreeNode::parse(root_data)?;
         let info = node.tree_info()?;
-        if info.fixed.flags & !0x50 != 0
-            || (info.fixed.flags & 0x10 != 0) != physical
+        // Beyond the storage, flags can give an insertion order or unaligned records.
+        if info.fixed.flags & !0x42 != objects.tree_flags()
             || info.fixed.node_size != BLOCK as u32
             || node.node()?.object.subtype != subtype
         {
             return Err(unsupported("APFS write B-tree flags or subtype"));
         }
         let header = node.node()?;
-        let fixed = subtype == 11;
+        let record = match subtype {
+            9 => write::btree::FREE_QUEUE_RECORD,
+            11 => (16, 16),
+            _ => (0, 0),
+        };
+        let fixed = record != (0, 0);
         if header.flags & !7 != 0
             || (header.flags & 4 != 0) != fixed
             || (header.flags & 2 != 0) != (header.level == 0)
-            || (fixed && (info.fixed.key_size != 16 || info.fixed.value_size != 16))
-            || (!fixed && (info.fixed.key_size != 0 || info.fixed.value_size != 0))
+            || (info.fixed.key_size as usize, info.fixed.value_size as usize) != record
         {
             return Err(unsupported("APFS write B-tree node layout"));
         }
@@ -211,22 +216,12 @@ impl<D: BlockDevice> Container<D> {
                     return Err(unsupported("APFS hashed B-tree child"));
                 }
                 let oid = le_u64(&e.value, 0)?;
-                let block = if let Some(map) = map {
-                    let value = map
-                        .resolve(oid)
-                        .ok_or(crate::ApfsError::InvalidValue("APFS write child mapping"))?;
-                    if value.flags != 0 || value.size != BLOCK as u32 {
-                        return Err(unsupported("APFS write child map flags"));
-                    }
-                    value.address
-                } else {
-                    oid
-                };
+                let block = objects.resolve(oid)?;
                 let b = self
                     .checked_object(
                         block,
                         oid,
-                        if physical { 0x4000_0003 } else { 3 },
+                        storage | 3,
                         xid,
                         live,
                     )
@@ -271,7 +266,7 @@ impl<D: BlockDevice> Container<D> {
             return Err(unsupported("APFS write object map snapshots or flags"));
         }
         let entries = self
-            .write_tree(map.tree_oid, 11, None, xid, live, blocks)
+            .write_tree(map.tree_oid, 11, TreeObjects::Physical, xid, live, blocks)
             .await?;
         let mut previous = None;
         for e in &entries {
@@ -289,6 +284,40 @@ impl<D: BlockDevice> Container<D> {
             previous = Some(k);
         }
         Ok((map, entries))
+    }
+
+    /// Reads the free queue described at `at` in the space manager: the runs
+    /// of blocks that recent checkpoints still used.
+    async fn free_queue(
+        &mut self,
+        sm: &[u8],
+        at: usize,
+        mappings: &[CheckpointMapping],
+        xid: u64,
+        live: &mut BTreeSet<u64>,
+        blocks: &mut Vec<u64>,
+    ) -> FsResult<Vec<write::BlockRange>, D::Error> {
+        let queued = le_u64(sm, at)?;
+        let root = le_u64(sm, at + 8)?;
+        let mut runs = Vec::new();
+        let mut total = 0u64;
+        if root != 0 {
+            for e in self
+                .write_tree(root, 9, TreeObjects::Ephemeral(mappings), xid, live, blocks)
+                .await?
+            {
+                let count = if e.value.is_empty() { 1 } else { le_u64(&e.value, 0)? };
+                if count == 0 || le_u64(&e.key, 0)? > xid {
+                    return Err(ErrorKind::Corrupt.into());
+                }
+                total = total.checked_add(count).ok_or(crate::ApfsError::AddressOverflow)?;
+                runs.push((le_u64(&e.key, 8)?, count));
+            }
+        }
+        if total != queued {
+            return Err(Error::new(ErrorKind::Corrupt, "APFS free queue block count"));
+        }
+        Ok(runs)
     }
 
     async fn load_write(
@@ -349,7 +378,7 @@ impl<D: BlockDevice> Container<D> {
                 "APFS write encrypted, sealed, snapshot or case-insensitive volume",
             ));
         }
-        if volume.optional_features != 0 {
+        if volume.optional_features & !VOLUME_FEATURE_HARDLINK_MAP != 0 {
             return Err(unsupported("APFS write volume optional features"));
         }
         let dc = nx.checkpoint_descriptor_area_block_count;
@@ -395,28 +424,24 @@ impl<D: BlockDevice> Container<D> {
             return Err(unsupported("APFS write container extension objects"));
         }
         let desc_next = le_u32(&raw, 128)?;
-        free_ring_pair::<D::Error>(dc, desc_start, desc_len, desc_next)?;
+        free_ring_run::<D::Error>(dc, desc_start, desc_len, desc_next, 2)?;
         let data_start = le_u32(&raw, 144)?;
         let data_len = le_u32(&raw, 148)?;
         let data_next = le_u32(&raw, 132)?;
-        free_ring_pair::<D::Error>(db, data_start, data_len, data_next)?;
-        let mut maps = self.checkpoint_map_blocks(nx).await?;
-        if maps.len() != 1
-            || maps[0].object.object_type != 0x4000_000c
-            || maps[0].object.transaction_identifier != nx.object.transaction_identifier
-            || maps[0].flags != 1
+        let maps = self.checkpoint_map_blocks(nx).await?;
+        if maps.is_empty()
+            || maps.iter().enumerate().any(|(index, map)| {
+                map.object.object_type != 0x4000_000c
+                    || map.object.transaction_identifier != nx.object.transaction_identifier
+                    || map.flags != u32::from(index + 1 == maps.len())
+            })
         {
             return Err(unsupported("APFS write checkpoint map chain"));
         }
-        let mappings = maps
-            .pop()
-            .ok_or(crate::ApfsError::InvalidValue("APFS write checkpoint map"))?
-            .mappings;
-        if mappings.len() != 2
-            || mappings.iter().any(|m| {
+        let mappings: Vec<_> = maps.into_iter().flat_map(|map| map.mappings).collect();
+        if mappings.iter().any(|m| {
                 m.size != BLOCK as u32
                     || m.filesystem_identifier != 0
-                    || m.object_subtype != 0
                     || m.address < data
                     || m.address >= data + u64::from(db)
                     || (m.address - data + u64::from(db) - u64::from(data_start))
@@ -436,7 +461,7 @@ impl<D: BlockDevice> Container<D> {
             .ok_or_else(|| unsupported("APFS write reaper checkpoint mapping"))?;
         let mut live = BTreeSet::new();
         let mut pool_live = BTreeSet::new();
-        let sm = self
+        let mut sm = self
             .checked_object(
                 sm_mapping.address,
                 nx.space_manager_oid,
@@ -457,8 +482,8 @@ impl<D: BlockDevice> Container<D> {
         if !zero(&sm[96..128])
             || !zero(&sm[132..144])
             || le_u32(&sm, 144)? & !1 != 0
-            || !zero(&sm[184..224])
-            || !zero(&sm[226..264])
+            || !zero(&sm[184..200])
+            || !zero(&sm[226..240])
             || !zero(&sm[266..320])
             || !zero(&sm[344..2520])
             || le_u32(&sm, 336)? != 1
@@ -469,8 +494,32 @@ impl<D: BlockDevice> Container<D> {
             || le_u32(&sm, 44)? != (BLOCK as u32 - 40) / 8
         {
             return Err(unsupported(
-                "APFS write spaceman free queues, reserves or allocation zones",
+                "APFS write spaceman tier 2 queue, reserves or allocation zones",
             ));
+        }
+        let mut queue_blocks = Vec::new();
+        let pool_queued = self
+            .free_queue(
+                &sm,
+                POOL_QUEUE,
+                &mappings,
+                nx.object.transaction_identifier,
+                &mut live,
+                &mut queue_blocks,
+            )
+            .await?;
+        let main_queued = self
+            .free_queue(
+                &sm,
+                MAIN_QUEUE,
+                &mappings,
+                nx.object.transaction_identifier,
+                &mut live,
+                &mut queue_blocks,
+            )
+            .await?;
+        if mappings.len() != 2 + queue_blocks.len() {
+            return Err(unsupported("APFS write ephemeral checkpoint objects"));
         }
         if !zero(&reaper[48..64])
             || !zero(&reaper[68..108])
@@ -565,13 +614,7 @@ impl<D: BlockDevice> Container<D> {
         {
             return Err(ErrorKind::Corrupt.into());
         }
-        if !pool.holds_exactly(&pool_live) {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "APFS internal pool bitmap does not match its blocks",
-            ));
-        }
-        let allocation = Allocation {
+        let mut allocation = Allocation {
             chunks,
             free,
             next_oid: nx.next_object_identifier,
@@ -579,6 +622,47 @@ impl<D: BlockDevice> Container<D> {
             cursor: 0,
             dirty_chunks: BTreeSet::new(),
         };
+        // The queues keep the blocks of older checkpoints. The next transaction
+        // only relies on the current one, so it can release them all.
+        for (start, count) in pool_queued {
+            for block in start..start.saturating_add(count) {
+                if !pool.allocated(block) {
+                    return Err(Error::new(ErrorKind::Corrupt, "APFS queued block marked free"));
+                }
+                pool.free(block);
+            }
+        }
+        for (start, count) in main_queued {
+            for block in start..start.saturating_add(count) {
+                if !allocation.allocated(block) {
+                    return Err(Error::new(ErrorKind::Corrupt, "APFS queued block marked free"));
+                }
+                allocation.free_block(block);
+            }
+        }
+        let mut free_queues = Vec::new();
+        for at in [POOL_QUEUE, MAIN_QUEUE] {
+            w64(&mut sm, at, 0);
+            w64(&mut sm, at + 16, 0);
+            let root = le_u64(&sm, at + 8)?;
+            if root != 0 {
+                let empty = write::btree::empty_free_queue(root, nx.object.transaction_identifier)?;
+                free_queues.push((root, empty));
+            }
+        }
+        free_ring_run::<D::Error>(
+            db,
+            data_start,
+            data_len,
+            data_next,
+            2 + free_queues.len() as u32,
+        )?;
+        if !pool.holds_exactly(&pool_live) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "APFS internal pool bitmap does not match its blocks",
+            ));
+        }
         let mut container_meta_blocks = Vec::new();
         let (_, container_entries) = self
             .write_map(
@@ -615,7 +699,12 @@ impl<D: BlockDevice> Container<D> {
                     && le_u32(&vb, 104)? == 6))
             || !zero(&vb[160..176])
             || le_u64(&vb, 208)? != 0
-            || !zero(&vb[964..1064])
+            || !zero(&vb[964..984])
+            || !zero(&vb[1000..1040])
+            || !zero(&vb[1048..1056])
+            || !zero(&vb[1072..1104])
+            || !zero(&vb[1108..1120])
+            || !zero(&vb[1136..])
             || le_u32(&vb, 116)? != 2
             || le_u32(&vb, 120)? != 0x4000_0002
             || le_u32(&vb, 124)? != 0x4000_0002
@@ -660,7 +749,7 @@ impl<D: BlockDevice> Container<D> {
             .write_tree(
                 volume.root_tree_oid,
                 14,
-                Some(&virtual_map),
+                TreeObjects::Virtual(&virtual_map),
                 volume.object.transaction_identifier,
                 &mut live,
                 &mut volume_meta_blocks,
@@ -677,19 +766,25 @@ impl<D: BlockDevice> Container<D> {
             .write_tree(
                 volume.extent_reference_tree_oid,
                 15,
-                None,
+                TreeObjects::Physical,
                 volume.object.transaction_identifier,
                 &mut live,
                 &mut volume_meta_blocks,
             )
             .await?;
-        let expected = extent_entries(&extents);
-        if references.len() != expected.len()
-            || references
-                .iter()
-                .zip(&expected)
-                .any(|(a, b)| a.key != b.key || a.value != b.value)
-        {
+        let mut runs = Vec::with_capacity(references.len());
+        for e in &references {
+            let run = (
+                le_u64(&e.key, 0)? & 0x0fff_ffff_ffff_ffff,
+                le_u64(&e.value, 0)? & 0x0fff_ffff_ffff_ffff,
+                le_u64(&e.value, 8)?,
+            );
+            if *e != write::extent_ref(run.0, run.1, run.2) {
+                return Err(unsupported("APFS write extent references or clones"));
+            }
+            runs.push(run);
+        }
+        if merge_extent_refs(runs) != extent_entries(&extents) {
             return Err(unsupported("APFS write extent references or clones"));
         }
         let mut snap_blocks = Vec::new();
@@ -697,7 +792,7 @@ impl<D: BlockDevice> Container<D> {
             .write_tree(
                 volume.snapshot_metadata_tree_oid,
                 16,
-                None,
+                TreeObjects::Physical,
                 volume.object.transaction_identifier,
                 &mut live,
                 &mut snap_blocks,
@@ -726,8 +821,9 @@ impl<D: BlockDevice> Container<D> {
                 ));
             }
         }
-        live.remove(&sm_mapping.address);
-        live.remove(&reap_mapping.address);
+        for mapping in &mappings {
+            live.remove(&mapping.address);
+        }
         if live.iter().copied().any(is_reserved) {
             return Err(Error::new(
                 ErrorKind::Corrupt,
@@ -777,6 +873,7 @@ impl<D: BlockDevice> Container<D> {
             volume: vb,
             sm,
             reaper,
+            free_queues,
             allocation,
             pool,
             records,
@@ -1198,42 +1295,52 @@ impl<D: BlockDevice> Container<D> {
         seal(&mut state.sm);
         w64(&mut state.reaper, 16, xid);
         seal(&mut state.reaper);
+        for (_, block) in &mut state.free_queues {
+            w64(block, 16, xid);
+            seal(block);
+        }
 
         let dc = checkpoint.checkpoint_descriptor_area_block_count;
         let db = checkpoint.checkpoint_data_area_block_count;
         let desc_index =
-            free_ring_pair::<D::Error>(dc, state.desc_start, state.desc_len, state.desc_next)?;
-        let data_index =
-            free_ring_pair::<D::Error>(db, state.data_start, state.data_len, state.data_next)?;
+            free_ring_run::<D::Error>(dc, state.desc_start, state.desc_len, state.desc_next, 2)?;
+        let mut ephemerals = vec![
+            (0x8000_0005, 0, checkpoint.space_manager_oid, &state.sm),
+            (0x8000_0011, 0, checkpoint.reaper_oid, &state.reaper),
+        ];
+        for (oid, block) in &state.free_queues {
+            ephemerals.push((0x8000_0002, 9, *oid, block));
+        }
+        let ephemeral_count = ephemerals.len() as u32;
+        let data_index = free_ring_run::<D::Error>(
+            db,
+            state.data_start,
+            state.data_len,
+            state.data_next,
+            ephemeral_count,
+        )?;
         let desc = checkpoint.checkpoint_descriptor_area_block + u64::from(desc_index);
         let nx_block =
             checkpoint.checkpoint_descriptor_area_block + u64::from((desc_index + 1) % dc);
-        let sm_block = checkpoint.checkpoint_data_area_block + u64::from(data_index);
-        let reap_block =
-            checkpoint.checkpoint_data_area_block + u64::from((data_index + 1) % db);
-        writes.push((sm_block, state.sm.clone()));
-        writes.push((reap_block, state.reaper.clone()));
 
         let mut map = object(desc, xid, 0x4000_000c, 0);
         w32(&mut map, 32, 1);
-        w32(&mut map, 36, 2);
-        for (idx, (kind, oid, block)) in [
-            (0x8000_0005, checkpoint.space_manager_oid, sm_block),
-            (0x8000_0011, checkpoint.reaper_oid, reap_block),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = 40 + idx * 40;
+        w32(&mut map, 36, ephemeral_count);
+        for (idx, (kind, subtype, oid, bytes)) in (0u32..).zip(ephemerals) {
+            let block =
+                checkpoint.checkpoint_data_area_block + u64::from((data_index + idx) % db);
+            let at = 40 + idx as usize * 40;
             w32(&mut map, at, kind);
+            w32(&mut map, at + 4, subtype);
             w32(&mut map, at + 8, BLOCK as u32);
             w64(&mut map, at + 24, oid);
             w64(&mut map, at + 32, block);
+            writes.push((block, bytes.clone()));
         }
         seal(&mut map);
 
         let next_desc_next = (desc_index + 2) % dc;
-        let next_data_next = (data_index + 2) % db;
+        let next_data_next = (data_index + ephemeral_count) % db;
         w64(&mut state.nx, 16, xid);
         w64(&mut state.nx, 88, state.allocation.next_oid);
         w64(&mut state.nx, 96, next_xid);
@@ -1242,7 +1349,7 @@ impl<D: BlockDevice> Container<D> {
         w32(&mut state.nx, 136, desc_index);
         w32(&mut state.nx, 140, 2);
         w32(&mut state.nx, 144, data_index);
-        w32(&mut state.nx, 148, 2);
+        w32(&mut state.nx, 148, ephemeral_count);
         w64(&mut state.nx, 160, cm);
         seal(&mut state.nx);
         let new_checkpoint = ContainerSuperblock::parse(&state.nx)?;
@@ -1282,7 +1389,7 @@ impl<D: BlockDevice> Container<D> {
         state.desc_len = 2;
         state.desc_next = next_desc_next;
         state.data_start = data_index;
-        state.data_len = 2;
+        state.data_len = ephemeral_count;
         state.data_next = next_data_next;
 
         *checkpoint = new_checkpoint;
