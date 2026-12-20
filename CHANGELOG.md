@@ -8,6 +8,23 @@ Each published package owns its version and may be released independently.
 
 ## [Unreleased]
 
+### Changed
+
+- **hadris-cli:** `fat verify` lists notices, such as a stale exFAT
+  `PercentInUse`, separately and no longer fails because of them.
+
+### Fixed
+
+- **hadris-fat:** `FatFs` flushes a renamed file's new directory entry before
+  it erases the old one. A power cut during a rename could lose a synced file
+  under both names. The embedded driver and exFAT were not affected.
+- **hadris-fat:** A FAT rename within one directory gives the new entry a
+  short name that differs from the old one when the new name allows it. A power
+  cut could leave two entries with the same short name, and repairing that with
+  `fsck.fat` 4.2 can damage unrelated files.
+- **hadris-cli:** `fat create` can write to a block device. It fills the
+  device, so `--size` is rejected there.
+
 ## [3.0.0-rc.5] - 2026-12-20
 
 The fifth release candidate of the 3.0 API. The 3.x packages move to
