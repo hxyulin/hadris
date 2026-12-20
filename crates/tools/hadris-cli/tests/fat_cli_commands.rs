@@ -227,12 +227,14 @@ fn verify_passes_with_a_notice() {
 }
 
 /// Fills the block device at `HADRIS_TEST_WRITABLE_DISK`, whose contents are
-/// lost. Skips when unset, unless `HADRIS_REQUIRE_TEST_DISK` is set on Linux.
+/// lost. Skips when unset, unless `HADRIS_REQUIRE_TEST_DISK` is set on Linux or
+/// macOS.
 #[test]
 fn create_fills_a_block_device() {
     let Some(disk) = std::env::var_os("HADRIS_TEST_WRITABLE_DISK") else {
         assert!(
-            !cfg!(target_os = "linux") || std::env::var_os("HADRIS_REQUIRE_TEST_DISK").is_none(),
+            !cfg!(any(target_os = "linux", target_os = "macos"))
+                || std::env::var_os("HADRIS_REQUIRE_TEST_DISK").is_none(),
             "HADRIS_TEST_WRITABLE_DISK is not set"
         );
         eprintln!("skipped: HADRIS_TEST_WRITABLE_DISK is not set");

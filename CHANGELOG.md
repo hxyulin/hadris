@@ -22,6 +22,9 @@ Each published package owns its version and may be released independently.
   short name that differs from the old one when the new name allows it. A power
   cut could leave two entries with the same short name, and repairing that with
   `fsck.fat` 4.2 can damage unrelated files.
+- **hadris-storage:** On macOS, `FileDevice` can flush a disk device such as
+  `/dev/disk4`. Every flush failed with `Inappropriate ioctl for device`, so
+  no filesystem could be written to one.
 - **hadris-cli:** `fat create` can write to a block device. It fills the
   device, so `--size` is rejected there.
 

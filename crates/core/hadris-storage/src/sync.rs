@@ -805,4 +805,33 @@ mod device_tests {
         file.read_blocks(BlockIndex::new(file.block_count() - 1), &mut block)
             .unwrap();
     }
+
+    /// Overwrites the last block of the disk device at
+    /// `HADRIS_TEST_WRITABLE_DISK`. Skips when unset, unless
+    /// `HADRIS_REQUIRE_TEST_DISK` is set on Linux or macOS.
+    #[test]
+    fn attached_disk_device_is_written_and_flushed() {
+        let Some(disk) = std::env::var_os("HADRIS_TEST_WRITABLE_DISK") else {
+            assert!(
+                !cfg!(any(target_os = "linux", target_os = "macos"))
+                    || std::env::var_os("HADRIS_REQUIRE_TEST_DISK").is_none(),
+                "HADRIS_TEST_WRITABLE_DISK is not set"
+            );
+            std::eprintln!("skipped: HADRIS_TEST_WRITABLE_DISK is not set");
+            return;
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(disk)
+            .unwrap();
+        let mut dev = FileDevice::new(file).unwrap();
+        let last = BlockIndex::new(dev.block_count() - 1);
+        let block = std::vec![0x5A; dev.block_size().get() as usize];
+        dev.write_blocks(last, &block).unwrap();
+        dev.flush().unwrap();
+        let mut read = std::vec![0; block.len()];
+        dev.read_blocks(last, &mut read).unwrap();
+        assert_eq!(read, block);
+    }
 }
