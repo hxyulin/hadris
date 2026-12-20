@@ -703,8 +703,7 @@ fn directory_index_discards_names_before_cancelled_rename_writes() {
 
 #[cfg(feature = "async")]
 #[test]
-#[ignore = "pre-existing cancelled rename can leave cross-linked entries; directory indexing is disabled"]
-fn cancelled_nonempty_rename_can_leave_a_cross_link_without_directory_indexing() {
+fn cancelled_nonempty_rename_leaves_no_cross_link_without_directory_indexing() {
     use hadris_fat::async_::FatFs;
     let case = CASES[2];
     let mut original = hadris_fat::sync::FatFs::mount(
