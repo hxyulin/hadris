@@ -357,13 +357,17 @@ jobs:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.rust == 'true'
-      - name: Attach a loop device for the disk size tests
+      - name: Attach loop devices for the disk tests
         if: needs.changes.outputs.rust == 'true' && runner.os == 'Linux'
         run: |
           truncate -s 4M "$RUNNER_TEMP/disk.img"
           dev=$(sudo losetup --find --show --sector-size 4096 "$RUNNER_TEMP/disk.img")
           sudo chmod a+r "$dev"
+          truncate -s 32M "$RUNNER_TEMP/writable.img"
+          writable=$(sudo losetup --find --show "$RUNNER_TEMP/writable.img")
+          sudo chmod a+rw "$writable"
           {
+            echo "HADRIS_TEST_WRITABLE_DISK=$writable"
             echo "HADRIS_TEST_DISK=$dev"
             echo "HADRIS_TEST_DISK_LEN=4194304"
             echo "HADRIS_TEST_DISK_BLOCK_SIZE=4096"

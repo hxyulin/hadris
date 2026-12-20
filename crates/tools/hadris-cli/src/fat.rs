@@ -17,7 +17,7 @@ use hadris_storage::sync::BlockDevice;
 
 use hadris_fs::TreeEntry;
 use hadris_fs::sync::{FileSystem, copy_tree};
-use hadris_fs::{FileType, Finding, Metadata, MountError, MountOptions, SystemClock};
+use hadris_fs::{FileType, Finding, Metadata, MountError, MountOptions, Severity, SystemClock};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -451,12 +451,12 @@ fn walk_volume(fs: &mut Volume, mut visit: impl FnMut(&str, &Metadata)) -> Resul
 
 /// Checks the image with the checker of its kind, and returns each finding
 /// as text.
-fn check_image(image: &Image, volume: &Volume, clusters: u64) -> Result<Vec<String>> {
+fn check_image(image: &Image, volume: &Volume, clusters: u64) -> Result<Vec<(Severity, String)>> {
     let mut dev = image.device()?;
     let mut scratch = vec![0u8; 1024 + (clusters.div_ceil(8) as usize).max(512)];
     let mut findings = Vec::new();
     let mut note = |finding: &Finding<'_>| {
-        findings.push(format!("{finding} [{:?}]", finding.severity()));
+        findings.push((finding.severity(), finding.to_string()));
     };
     if volume.image_format() == ImageFormat::ExFat {
         exfat::sync::check(&mut dev, &mut scratch, &mut note)?;
@@ -643,17 +643,26 @@ fn cmd_verify(image: &Image, verbose: bool) -> Result<()> {
     }
     println!();
 
-    if findings.is_empty() {
+    let (notices, issues): (Vec<_>, Vec<_>) = findings
+        .into_iter()
+        .partition(|(severity, _)| *severity == Severity::Notice);
+    if issues.is_empty() {
         println!("Result: PASS - No issues found");
+    } else {
+        println!("Result: FAIL - {} issue(s) found", issues.len());
+    }
+    for (title, findings) in [("Issues", &issues), ("Notices", &notices)] {
+        if !findings.is_empty() {
+            println!("\n{title}:");
+            for (severity, finding) in findings {
+                println!("  - {finding} [{severity:?}]");
+            }
+        }
+    }
+    if issues.is_empty() {
         Ok(())
     } else {
-        println!("Result: FAIL - {} issue(s) found", findings.len());
-        println!();
-        println!("Issues:");
-        for finding in &findings {
-            println!("  - {finding}");
-        }
-        Err(Negative(format!("{} issue(s) found", findings.len())).into())
+        Err(Negative(format!("{} issue(s) found", issues.len())).into())
     }
 }
 
@@ -785,16 +794,23 @@ fn cmd_create(
     let (mut bytes, mut entries) = (0, 0);
     inventory(tree.root(), "", &mut bytes, &mut entries)?;
 
-    let image_size =
-        requested_size.unwrap_or_else(|| estimate_image_size(bytes, entries, fat_type));
     let (file, pending) = target.create()?;
-    file.set_len(image_size)
-        .with_context(|| format!("Failed to size image to {image_size} bytes"))?;
+    if pending.is_regular() {
+        let size = requested_size.unwrap_or_else(|| estimate_image_size(bytes, entries, fat_type));
+        file.set_len(size)
+            .with_context(|| format!("Failed to size image to {size} bytes"))?;
+    } else if requested_size.is_some() {
+        bail!(
+            "--size applies to image files; {} keeps its own size",
+            output.display()
+        );
+    }
 
     let handle = file
         .try_clone()
         .and_then(FileDevice::new)
         .with_context(|| format!("Failed to create image: {}", output.display()))?;
+    let image_size = handle.block_count() * u64::from(handle.block_size().get());
     let mut volume = format_image(handle, fat_type, volume_label).with_context(|| {
         format!(
             "Failed to format {image_size}-byte image; choose a compatible type or increase --size"
