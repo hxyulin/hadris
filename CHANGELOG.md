@@ -136,6 +136,8 @@ Each published package owns its version and may be released independently.
   `Corrupt` error as `open` for a file whose system use area or
   continuation areas are malformed, such as a continuation area that loops.
   `readdir` still lists the file.
+- **hadris-iso:** `VolumeInfo::id` drops trailing NULs as well as spaces, which
+  macOS `hdiutil` pads identifiers with.
 
 ## [3.0.0-rc.4] - 2026-11-22
 

@@ -58,7 +58,7 @@ impl IsoDate {
 /// What the primary volume descriptor records, as `IsoFs::info` returns
 /// it.
 ///
-/// Identifiers are the stored bytes without their trailing spaces, since
+/// Identifiers are the stored bytes without their trailing padding, since
 /// many producers store bytes that are not ASCII.
 #[derive(Clone, Copy)]
 pub struct VolumeInfo {
@@ -109,7 +109,7 @@ impl VolumeInfo {
         self.volume_space_size
     }
 
-    /// The identifier `id` as stored, without trailing spaces.
+    /// The identifier `id` as stored, without trailing spaces and NULs.
     pub fn id(&self, id: IsoId) -> &[u8] {
         let bytes: &[u8] = match id {
             IsoId::System => &self.system,
@@ -124,7 +124,7 @@ impl VolumeInfo {
         };
         let end = bytes
             .iter()
-            .rposition(|&byte| byte != b' ')
+            .rposition(|&byte| byte != b' ' && byte != 0)
             .map_or(0, |pos| pos + 1);
         &bytes[..end]
     }
@@ -142,5 +142,30 @@ impl core::fmt::Debug for VolumeInfo {
             .field("volume_space_size", &self.volume_space_size)
             .field("volume", &core::str::from_utf8(self.id(IsoId::Volume)))
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hadris_iso_raw::VolumeDescriptor;
+
+    #[test]
+    fn identifiers_drop_space_and_nul_padding() {
+        for (stored, expected) in [
+            (*b"DISC\0\0\0\0", &b"DISC"[..]),
+            (*b"DISC    ", b"DISC"),
+            (*b"A\0B \0 \0 ", b"A\0B"),
+            ([0; 8], b""),
+        ] {
+            let mut sector = [0; 2048];
+            sector[..7].copy_from_slice(b"\x01CD001\x01");
+            sector[40..48].copy_from_slice(&stored);
+            sector[48..72].fill(stored[7]);
+            let VolumeDescriptor::Primary(pvd) = VolumeDescriptor::from_bytes(sector) else {
+                panic!("not a primary descriptor");
+            };
+            assert_eq!(VolumeInfo::new(&pvd).id(IsoId::Volume), expected);
+        }
     }
 }
