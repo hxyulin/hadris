@@ -140,6 +140,12 @@ fn formatted_containers_of_every_shape_pass() {
     ] {
         if let Some(complaint) = Image::create(name, size, ApfsOptions::new()).complaint() {
             let apple = apple_complaint(name, size);
+            // macOS 26 cannot open containers of 1 or 2 MiB, its own included.
+            let unreadable = |log: &str| log.contains("failed to open with error");
+            if unreadable(&complaint) && apple.as_deref().is_some_and(unreadable) {
+                eprintln!("{name}: skipped, this fsck_apfs cannot open the size");
+                continue;
+            }
             failures.push(format!("{name}: {complaint}\nmade by macOS: {apple:?}"));
         }
     }

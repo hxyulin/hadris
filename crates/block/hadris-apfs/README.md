@@ -221,9 +221,10 @@ and superseded blocks are reclaimed across subsequent mutations.
 
 On macOS the tests run Apple's `fsck_apfs -n` on containers from 1 MiB to
 130 GiB, empty and populated, in both key layouts, and it reports no errors or
-warnings. Other tests cover the layout, interrupted formats and byte-identical
-sync and async output. Mounting a formatted container with macOS itself has not
-been qualified.
+warnings. The macOS 26 `fsck_apfs` cannot open containers of 1 or 2 MiB,
+including those macOS makes, so the tests skip these sizes there. Other tests
+cover the layout, interrupted formats and byte-identical sync and async output.
+Mounting a formatted container with macOS itself has not been qualified.
 
 ## Limitations
 
