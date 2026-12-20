@@ -418,11 +418,18 @@ macro_rules! damaged_regressions {
                 use hadris_iso::$mode::IsoFs;
                 use hadris_storage::MemDevice;
 
-                for bad in [b"PX\x04\x01".to_vec(), ce(u32::MAX, 0, 4), ce(30, 0, 0)] {
+                // The last one continues at block 30, which continues at itself.
+                for bad in [
+                    b"PX\x04\x01".to_vec(),
+                    ce(u32::MAX, 0, 4),
+                    ce(30, 0, 0),
+                    ce(30, 0, 28),
+                ] {
                     let mut good = nm(b"good");
                     good.extend(px(0o100_644, 2, 7));
-                    let (bytes, nodes) =
+                    let (mut bytes, nodes) =
                         files(&[(b"FILE;1", bad.clone(), 5), (b"GOOD;1", good, 5)]);
+                    bytes[30 * 2048..30 * 2048 + 28].copy_from_slice(&ce(30, 0, 28));
                     let mut fs =
                         IsoFs::mount(MemDevice::new(bytes, common::SECTOR), MountOptions::new())
                             .await
@@ -443,7 +450,14 @@ macro_rules! damaged_regressions {
                     assert_eq!(Detail::of(&err), Some(Detail::SystemUse));
                     let err = fs.open(first.node(), OpenMode::Read).await.unwrap_err();
                     assert_eq!(err.kind(), ErrorKind::Corrupt);
+                    assert_eq!(Detail::of(&err), Some(Detail::SystemUse));
                     let mut buf = [0u8; 64];
+                    // Twice: a failed read leaves no checkpoint to resume from.
+                    for _ in 0..2 {
+                        let err = fs.read(first.node(), 0, &mut buf).await.unwrap_err();
+                        assert_eq!(err.kind(), ErrorKind::Corrupt);
+                        assert_eq!(Detail::of(&err), Some(Detail::SystemUse));
+                    }
                     let err = fs.readlink(first.node(), &mut buf).await.unwrap_err();
                     assert_eq!(err.kind(), ErrorKind::Corrupt);
 

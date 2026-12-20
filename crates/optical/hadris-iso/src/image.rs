@@ -1032,6 +1032,11 @@ impl View {
             chain
         } else {
             let record = self.record_at(dev, node.get()).await.map_err(|err| handle(err, node, self))?;
+            // A damaged system use area fails `read` as it fails `open`. A
+            // checkpoint is kept only after a read got past this check.
+            if let Some(skip) = self.rock_ridge() {
+                self.scan(dev, &record, skip, &mut Scan::new()).await?;
+            }
             if record.header().is_directory() {
                 return Err(ErrorKind::IsADirectory.into());
             }
@@ -1523,10 +1528,10 @@ impl<D: BlockDevice> FileSystem for IsoFs<D> {
     /// continuation areas are malformed is still listed, under its ISO 9660
     /// identifier, with the type its record gives, no permissions and
     /// length 0, so the rest of the directory stays readable and
-    /// `lookup` finds it by that name; `stat`, `open` and `readlink` on a
-    /// file listed this way fail with [`ErrorKind::Corrupt`]. A damaged
-    /// directory record ends the listing with that error, since the next
-    /// one cannot be found.
+    /// `lookup` finds it by that name; `stat`, `open`, `read` and
+    /// `readlink` on a file listed this way fail with
+    /// [`ErrorKind::Corrupt`]. A damaged directory record ends the listing
+    /// with that error, since the next one cannot be found.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::iso", level = "trace", skip_all, fields(dir = ?dir)))]
     async fn readdir(&mut self, dir: NodeId, from: DirCursor) -> FsResult<Option<DirEntry>, D::Error> {
         self.view.readdir(&mut self.dev, dir, from).await
@@ -1560,6 +1565,8 @@ impl<D: BlockDevice> FileSystem for IsoFs<D> {
     }
 
     /// Follows multi-extent records; a call reads from one extent at most.
+    /// In the Rock Ridge tree, a file whose system use area or continuation
+    /// areas are malformed fails with [`ErrorKind::Corrupt`], as `open` does.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::iso", level = "trace", skip_all, fields(node = ?node, offset = offset, bytes = buf.len())))]
     async fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
         self.view.read(&mut self.dev, node, offset, buf).await
