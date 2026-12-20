@@ -19,7 +19,7 @@ are optional. Turn off the umbrella defaults to select only the required formats
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 default-features = false
 features = ["std", "sync", "fat"]
 ```
@@ -133,9 +133,9 @@ is available through separate dependencies:
 
 ```toml
 [dependencies]
-hadris-fat = { version = "3.0.0-rc.4" }
-hadris-fs = { version = "3.0.0-rc.4" }
-hadris-storage = { version = "3.0.0-rc.4" }
+hadris-fat = { version = "3.0.0-rc.5" }
+hadris-fs = { version = "3.0.0-rc.5" }
+hadris-storage = { version = "3.0.0-rc.5" }
 ```
 
 The paths correspond directly: `hadris::fat` is `hadris_fat`, `hadris::fs` is
@@ -197,7 +197,7 @@ Allocation-free ISO reader, for a bootloader:
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 default-features = false
 features = ["sync", "iso"]
 ```
@@ -206,7 +206,7 @@ FAT or exFAT driver without `std`, with an allocator:
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 default-features = false
 features = ["alloc", "sync", "fat"]
 ```
@@ -215,7 +215,7 @@ Firmware without an allocator, using the embedded FAT/exFAT API:
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 default-features = false
 features = ["sync", "write", "fat"]
 ```
@@ -830,7 +830,7 @@ The five CLI packages are replaced by one binary, `hadris`, in the
 
 ```bash
 cargo uninstall hadris-fat-cli hadris-iso-cli hadris-udf-cli hadris-cpio-cli hadris-cd-cli
-cargo install hadris-cli --version 3.0.0-rc.4 --locked
+cargo install hadris-cli --version 3.0.0-rc.5 --locked
 ```
 
 The 2.x binaries (`hadris-fat`, `fatutil`, `hadris-iso`, `hadris-iso-cli`,
@@ -1391,7 +1391,7 @@ Writing:
     `close` not flushing the device.
 13. Replace CLI invocations with `hadris <format> <command>` (see
     [Command-line tools](#command-line-tools)) and install
-    `cargo install hadris-cli --version 3.0.0-rc.4 --locked`.
+    `cargo install hadris-cli --version 3.0.0-rc.5 --locked`.
 
 ## Additions after the initial V3 migration
 

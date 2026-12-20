@@ -8,6 +8,18 @@ Each published package owns its version and may be released independently.
 
 ## [Unreleased]
 
+## [3.0.0-rc.5] - 2026-12-20
+
+The fifth release candidate of the 3.0 API. The 3.x packages move to
+`3.0.0-rc.5`. The raw crates `hadris-fat-raw` and `hadris-udf-raw` advance to
+`0.3.2` and `0.1.2`.
+
+### Breaking
+
+- **hadris-cli:** A failed command exits with status 3 instead of 1. Status 1
+  now means that `verify` found a problem, `udf compare` found a difference or
+  `detect` recognized nothing. Invalid arguments still exit with 2.
+
 ### Added
 
 - **hadris-apfs:** With the `write` feature, `sync::format` and
@@ -18,9 +30,11 @@ Each published package owns its version and may be released independently.
   for 512- to 4096-byte device blocks. Block 0 and the checkpoint areas are
   overwritten first so no older checkpoint survives, and the new checkpoint is
   published before block 0 is written last, so an interrupted format never
-  leaves a mix of the old and new containers. The result passes Apple's `fsck_apfs -n` from
-  1 MiB to 130 GiB and can be changed through `mount_writable`.
-
+  leaves a mix of the old and new containers. The result passes Apple's
+  `fsck_apfs -n` from 1 MiB to 130 GiB and can be changed through
+  `mount_writable`.
+  Contributed by Theo Paris (@theoparis) in
+  [#369](https://github.com/hxyulin/hadris/pull/369).
 - **hadris-apfs:** `ApfsOptions::with_root` takes an `ApfsNode` tree of
   directories, regular files and symbolic links (modes, owners, BSD flags and
   names checked as they are added) and `format` writes it in one pass, with each
@@ -29,7 +43,8 @@ Each published package owns its version and may be released independently.
   fit in memory. A populated container can be filled to capacity, fails with
   `NoSpace` before writing when the tree does not fit, and stays writable
   through `mount_writable`.
-
+  Contributed by Theo Paris (@theoparis) in
+  [#369](https://github.com/hxyulin/hadris/pull/369).
 - **hadris-apfs:** The opt-in `write` feature adds `ApfsFs::mount_writable`
   and `mount_volume_writable` for experimental existing-volume writes:
   create, mkdir, write/grow, truncate, unlink, rmdir, rename, inode attribute
@@ -37,13 +52,15 @@ Each published package owns its version and may be released independently.
   accepts a restricted 4096-byte, single-volume, unencrypted case-sensitive
   layout, as created by `format` or by macOS. Changed data and metadata are
   copied to free blocks; checkpoint maps and data are flushed before the new
-  container superblock is published and flushed. Interrupted writes require reopening before further mutations.
-  Superseded data, metadata, bitmap, and chunk-info blocks are reclaimed once
-  the new checkpoint is committed. Snapshots, clones, compression,
-  encryption, sealing, Fusion, hard links, resource forks, extended attributes
+  container superblock is published and flushed. Interrupted writes require
+  reopening before further mutations. Superseded data, metadata, bitmap, and
+  chunk-info blocks are reclaimed once the new checkpoint is committed.
+  Snapshots, clones, compression, encryption, sealing, Fusion, hard links, resource forks, extended attributes
   in their own streams and space managers without an internal pool are rejected
   before writes. Modified images pass Apple's `fsck_apfs -n`; mounting them
   with macOS is not qualified.
+  Contributed by Theo Paris (@theoparis) in
+  [#369](https://github.com/hxyulin/hadris/pull/369).
 - **hadris-storage:** `BlockCache` provides a bounded LRU cache of whole blocks
   for callers that handle device reads and writes themselves.
 - **hadris-cli:** `udf info --recording-space` can query a Linux optical drive
@@ -54,9 +71,6 @@ Each published package owns its version and may be released independently.
 - **hadris-apfs:** `BTreeNode::fixed_entries` returns an empty value for an
   entry stored without one in a tree that allows it, instead of failing with
   `InputTooSmall`.
-- **hadris-cli:** A failed command exits with status 3 instead of 1. Status 1
-  now means that `verify` found a problem, `udf compare` found a difference or
-  `detect` recognized nothing. Invalid arguments still exit with 2.
 - **hadris-cli:** On Windows, CPIO extraction refuses absolute and
   drive-prefixed symlink targets.
 - The minimum supported Rust version is 1.89.0.
@@ -77,7 +91,6 @@ Each published package owns its version and may be released independently.
   deleted slots, the largest deleted run, and the unused allocated tail.
 - **hadris-ntfs:** With `alloc`, listings reuse validated index blocks and open
   files retain recent unnamed-data extension records.
-
 - **hadris-apfs:** Adjacent file extents with compatible mappings share a device
   read, including encrypted extents with consecutive tweaks.
 - **hadris-fat:** Mounted FAT volumes use bounded append planning for dense
@@ -132,13 +145,19 @@ Each published package owns its version and may be released independently.
   a directory repeat: names cut to the same suffixed candidates share one
   search, so 20,000 names that share a long prefix plan in a tenth of a
   second instead of a minute. The suffixes are unchanged.
+  Contributed by Josh Close (@JoshClose) in
+  [#377](https://github.com/hxyulin/hadris/pull/377).
 - **hadris-iso:** Rock Ridge symlink targets keep the `/` of empty
   components and of roots in the middle of a target, as Linux and
   libarchive read them: `.///file` no longer reads as `./file`.
+  Contributed by Josh Close (@JoshClose) in
+  [#380](https://github.com/hxyulin/hadris/pull/380).
 - **hadris-iso:** In the Rock Ridge tree, `read` fails with the same
   `Corrupt` error as `open` for a file whose system use area or
   continuation areas are malformed, such as a continuation area that loops.
   `readdir` still lists the file.
+  Contributed by Josh Close (@JoshClose) in
+  [#381](https://github.com/hxyulin/hadris/pull/381).
 - **hadris-iso:** `VolumeInfo::id` drops trailing NULs as well as spaces, which
   macOS `hdiutil` pads identifiers with.
 
@@ -2862,7 +2881,8 @@ under Semantic Versioning.
 - **Build:** Disabled `thiserror` default features so the workspace builds as
   `no_std`. ([@aruiz](https://github.com/aruiz))
 
-[Unreleased]: https://github.com/hxyulin/hadris/compare/v3.0.0-rc.4...HEAD
+[Unreleased]: https://github.com/hxyulin/hadris/compare/v3.0.0-rc.5...HEAD
+[3.0.0-rc.5]: https://github.com/hxyulin/hadris/compare/v3.0.0-rc.4...v3.0.0-rc.5
 [3.0.0-rc.4]: https://github.com/hxyulin/hadris/compare/v3.0.0-rc.3...v3.0.0-rc.4
 [3.0.0-rc.3]: https://github.com/hxyulin/hadris/compare/v3.0.0-rc.2...v3.0.0-rc.3
 [3.0.0-rc.2]: https://github.com/hxyulin/hadris/compare/v3.0.0-rc.1...v3.0.0-rc.2

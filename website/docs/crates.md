@@ -41,7 +41,7 @@ Examples include `hadris-fat`, `hadris-part`, `hadris-iso`, `hadris-udf`, and
 
 ```toml
 [dependencies]
-hadris-fat = { version = "3.0.0-rc.4" }
+hadris-fat = { version = "3.0.0-rc.5" }
 ```
 
 ## The umbrella crate
@@ -51,7 +51,7 @@ open unknown images, or benefits from a single dependency declaration.
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 default-features = false
 features = ["std", "sync", "detect", "part"]
 ```
