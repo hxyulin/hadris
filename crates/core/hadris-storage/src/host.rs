@@ -356,9 +356,7 @@ impl FileDevice {
         if !self.writable {
             return Ok(());
         }
-        self.file
-            .sync_data()
-            .map_err(|err| write_error(err, "syncing the file failed"))
+        sync_file(&self.file).map_err(|err| write_error(err, "syncing the file failed"))
     }
 }
 
@@ -392,8 +390,9 @@ impl crate::sync::BlockDevice for FileDevice {
         self.write_file_blocks(first, buf)
     }
 
-    /// Calls `sync_data`, so a flush reaches stable storage. A read-only
-    /// device has nothing to write and succeeds without syncing.
+    /// Flushes to stable storage with `sync_data`, or on an Apple disk device
+    /// with `fsync` and a cache flush request. A read-only device has nothing
+    /// to write and succeeds without syncing.
     fn flush(&mut self) -> Result<(), Error<io::Error>> {
         self.flush_file()
     }
@@ -443,8 +442,9 @@ impl crate::async_::BlockDevice for FileDevice {
         Poll::Ready(self.write_file_blocks(first, buf))
     }
 
-    /// Calls `sync_data`, so a flush reaches stable storage. A read-only
-    /// device has nothing to write and succeeds without syncing.
+    /// Flushes to stable storage with `sync_data`, or on an Apple disk device
+    /// with `fsync` and a cache flush request. A read-only device has nothing
+    /// to write and succeeds without syncing.
     fn poll_flush(
         &mut self,
         _: &mut (),
@@ -504,6 +504,34 @@ fn is_device(meta: Option<&Metadata>) -> bool {
         let kind = meta.file_type();
         kind.is_block_device() || kind.is_char_device()
     })
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_data()
+}
+
+/// `sync_data` uses `F_FULLFSYNC`, which disk devices refuse with `ENOTTY`.
+#[cfg(target_vendor = "apple")]
+fn sync_file(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    const DKIOCSYNCHRONIZECACHE: libc::c_ulong = libc::_IO(b'd' as libc::c_ulong, 22);
+
+    if !is_device(Some(&file.metadata()?)) {
+        return file.sync_data();
+    }
+    rustix::fs::fsync(file)?;
+    // SAFETY: The descriptor remains open, and the request takes no argument.
+    if unsafe { libc::ioctl(file.as_raw_fd(), DKIOCSYNCHRONIZECACHE) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        // The disk has no write cache to flush.
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(()),
+        _ => Err(err),
+    }
 }
 
 #[cfg(target_vendor = "apple")]

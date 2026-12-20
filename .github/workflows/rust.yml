@@ -373,6 +373,17 @@ jobs:
             echo "HADRIS_TEST_DISK_BLOCK_SIZE=4096"
             echo "HADRIS_REQUIRE_TEST_DISK=1"
           } >> "$GITHUB_ENV"
+      - name: Attach a disk image for the disk tests
+        if: needs.changes.outputs.rust == 'true' && runner.os == 'macOS'
+        run: |
+          mkfile -n 32m "$RUNNER_TEMP/disk.img"
+          dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/disk.img" | awk 'NR==1 {print $1}')
+          {
+            echo "HADRIS_TEST_DISK=$dev"
+            echo "HADRIS_TEST_DISK_LEN=33554432"
+            echo "HADRIS_TEST_WRITABLE_DISK=$dev"
+            echo "HADRIS_REQUIRE_TEST_DISK=1"
+          } >> "$GITHUB_ENV"
       - name: Run all-feature tests
         if: needs.changes.outputs.rust == 'true' && runner.os != 'Windows'
         run: cargo test --workspace --all-features --tests
