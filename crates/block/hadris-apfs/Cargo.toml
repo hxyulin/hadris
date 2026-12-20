@@ -1,6 +1,6 @@
 [package]
 name = "hadris-apfs"
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 description = "An experimental APFS container reader and filesystem driver"
 readme = "README.md"
 keywords = ["apfs", "filesystem", "apple", "disk"]

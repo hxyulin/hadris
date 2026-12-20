@@ -6,7 +6,7 @@ title: Read a partition table
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 default-features = false
 features = ["std", "sync", "part"]
 ```
