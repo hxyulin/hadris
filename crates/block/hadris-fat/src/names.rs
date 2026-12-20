@@ -87,6 +87,12 @@ impl<'a> NewName<'a> {
         u8::from(self.candidates[CANDIDATES - 1][0] == 0) << (CANDIDATES - 1)
     }
 
+    /// Whether the new name is `alias` up to case, so an entry holding that
+    /// alias must hand it over instead of getting a distinct one.
+    pub(crate) fn is_short_form(&self, alias: [u8; 11]) -> bool {
+        self.lossless && self.candidates[0] == alias
+    }
+
     pub(crate) fn occupied(&self, name: [u8; 11]) -> u8 {
         self.candidates
             .iter()

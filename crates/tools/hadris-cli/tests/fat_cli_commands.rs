@@ -213,6 +213,60 @@ fn verify_fails_on_a_damaged_image() {
     assert!(stdout.contains("Result: FAIL"), "{stdout}");
 }
 
+#[test]
+fn verify_passes_with_a_notice() {
+    let fx = Fixture::exfat();
+    let mut bytes = std::fs::read(&fx.image).unwrap();
+    const PERCENT_IN_USE: usize = 112;
+    bytes[PERCENT_IN_USE] = 99;
+    std::fs::write(&fx.image, bytes).unwrap();
+    let stdout = stdout_of(&["verify", fx.image()]);
+    assert!(stdout.contains("Result: PASS"), "{stdout}");
+    assert!(stdout.contains("Notices:"), "{stdout}");
+    assert!(!stdout.contains("Issues:"), "{stdout}");
+}
+
+/// Fills the block device at `HADRIS_TEST_WRITABLE_DISK`, whose contents are
+/// lost. Skips when unset, unless `HADRIS_REQUIRE_TEST_DISK` is set on Linux.
+#[test]
+fn create_fills_a_block_device() {
+    let Some(disk) = std::env::var_os("HADRIS_TEST_WRITABLE_DISK") else {
+        assert!(
+            !cfg!(target_os = "linux") || std::env::var_os("HADRIS_REQUIRE_TEST_DISK").is_none(),
+            "HADRIS_TEST_WRITABLE_DISK is not set"
+        );
+        eprintln!("skipped: HADRIS_TEST_WRITABLE_DISK is not set");
+        return;
+    };
+    let disk = disk.to_str().unwrap();
+    let fx = Fixture::new();
+    let source = fx.temp.path().join("source");
+    let sized = run(&[
+        "create",
+        text(&source),
+        "--output",
+        disk,
+        "--force",
+        "--size",
+        "1048576",
+    ]);
+    assert_eq!(sized.status.code(), Some(3), "{sized:?}");
+    for kind in ["fat16", "exfat"] {
+        let args = [
+            "create",
+            text(&source),
+            "--output",
+            disk,
+            "--force",
+            "--fat-type",
+            kind,
+        ];
+        stdout_of(&args);
+        assert_eq!(stdout_of(&["cat", disk, "/sub/inner.txt"]), "inner");
+        stdout_of(&["verify", disk]);
+    }
+}
+
 /// The `hadris` binary with the format subcommand `format`.
 fn hadris(format: &str) -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_hadris"));

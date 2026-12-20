@@ -607,6 +607,24 @@ fn directory_rules() {
 }
 
 #[test]
+fn rename_in_one_directory_does_not_reuse_the_short_name() {
+    let case = CASES[1];
+    let mut token = MountToken::new();
+    let mut fat = mount(&mut token, case, common::blank(case));
+    let root = fat.root();
+    write_file(&mut fat, root, "long name one.txt", b"one");
+    fat.rename(root, "long name one.txt", root, "long name two.txt")
+        .unwrap();
+    assert_eq!(read_file(&mut fat, root, "LONGNA~2.TXT"), b"one");
+    fat.rename(root, "long name two.txt", root, "LONGNA~2.TXT")
+        .unwrap();
+    fat.rename(root, "LONGNA~2.TXT", root, "longna~2.txt")
+        .unwrap();
+    assert_eq!(names(&mut fat, root), ["longna~2.txt"]);
+    common::fsck(&image(fat), "embedded rename within a directory");
+}
+
+#[test]
 fn rename_replaces_an_existing_target() {
     let case = CASES[1];
     let mut token = MountToken::new();
