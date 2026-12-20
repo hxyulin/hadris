@@ -19,7 +19,7 @@ Each published package owns its version and may be released independently.
   overwritten first so no older checkpoint survives, and the new checkpoint is
   published before block 0 is written last, so an interrupted format never
   leaves a mix of the old and new containers. The result passes Apple's `fsck_apfs -n` from
-  460 KiB to 130 GiB and can be changed through `mount_writable`.
+  1 MiB to 130 GiB and can be changed through `mount_writable`.
 
 - **hadris-apfs:** `ApfsOptions::with_root` takes an `ApfsNode` tree of
   directories, regular files and symbolic links (modes, owners, BSD flags and

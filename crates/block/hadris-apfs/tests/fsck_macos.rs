@@ -10,7 +10,6 @@ use hadris_apfs::{ApfsNode, ApfsOptions};
 use hadris_fs::{MountOptions, Name, NodeId, Permissions, RenameMode, SetAttr};
 use hadris_storage::host::FileDevice;
 
-const BLOCK: u64 = 4096;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
@@ -97,7 +96,7 @@ fn populated() -> ApfsNode {
 #[test]
 fn formatted_containers_of_every_shape_pass() {
     for (name, size) in [
-        ("smallest", 115 * BLOCK),
+        ("smallest", MIB),
         ("small", 8 * MIB),
         ("one-chunk", 128 * MIB),
         ("two-chunks", 129 * MIB),

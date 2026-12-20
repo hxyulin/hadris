@@ -60,14 +60,15 @@ async fn zero<D: BlockDevice>(dev: &mut D, zeros: &[u8], first: u64, count: u64)
 ///
 /// A format that fails validation writes nothing, so an older container stays
 /// intact. One that fails or is interrupted later leaves the old container if
-/// nothing reached the device, the complete new container if only the last
-/// write or flush was affected, and otherwise a device that does not mount.
+/// nothing reached the device, or a device that does not mount. If the last
+/// write or flush fails, the complete new container may mount instead.
 ///
 /// # Errors
 ///
 /// Fails with [`ErrorKind::InvalidInput`] for a label or time that is out of
 /// range or a size that is not a multiple of 4096, with
-/// [`ErrorKind::NoSpace`] when the device is too small for the container,
+/// [`ErrorKind::NoSpace`] when the container is smaller than 1 MiB or does not
+/// fit on the device,
 /// with [`ErrorKind::LimitExceeded`] when the container is larger than the
 /// space manager layout holds (about 2.8 TiB), with [`ErrorKind::Unsupported`]
 /// when the device's blocks are not 512, 1024, 2048 or 4096 bytes or its

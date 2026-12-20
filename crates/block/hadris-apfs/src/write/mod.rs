@@ -432,7 +432,7 @@ impl Records {
                     .ok_or_else(|| Error::from(ErrorKind::Corrupt))?
                     .parent_id;
             }
-            rooted.append(&mut path);
+            rooted.extend(path);
             if i.mode & 0o170000 == 0o040000 {
                 if usize::try_from(i.link_or_child_count).ok()
                     != Some(children.get(&i.id).copied().unwrap_or(0))

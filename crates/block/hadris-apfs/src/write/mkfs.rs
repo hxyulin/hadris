@@ -68,9 +68,8 @@ fn ip_fq_node_limit(chunks: u64) -> u16 {
     if limit == 2 { 3 } else { limit as u16 }
 }
 
-/// The fewest blocks a container can have: the fixed areas and the internal
-/// pool, plus room for the trees and a few blocks to write into.
-pub(crate) const MIN_BLOCKS: u64 = FIRST_FREE + IP_BITMAP_COPIES + IP_COPIES * 2 + 32;
+/// The fewest blocks a container can have: APFS sets a minimum of 1 MiB.
+pub(crate) const MIN_BLOCKS: u64 = (1 << 20) / BLOCK as u64;
 
 /// The internal pool, which holds the chunk-info blocks and chunk bitmaps, and
 /// where the space manager keeps the arrays that describe it.
@@ -155,7 +154,7 @@ impl ApfsOptions {
     }
 
     /// Sets the container size in bytes instead of filling the device. It
-    /// must be a multiple of 4096. A device that cannot hold it fails the
+    /// must be a multiple of 4096 and at least 1 MiB. A device that cannot hold it fails the
     /// format with `ErrorKind::NoSpace`, unless it grows when written past
     /// its end.
     pub const fn with_size(mut self, bytes: u64) -> Self {

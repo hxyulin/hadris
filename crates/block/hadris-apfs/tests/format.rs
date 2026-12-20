@@ -154,7 +154,10 @@ mod sync {
                 ApfsOptions::new().with_size(SIZE as u64 * 2),
                 ErrorKind::NoSpace,
             ),
-            (ApfsOptions::new().with_size(4096 * 10), ErrorKind::NoSpace),
+            (
+                ApfsOptions::new().with_size((1 << 20) - 4096),
+                ErrorKind::NoSpace,
+            ),
         ];
         for (options, kind) in cases {
             let mut dev = device(untouched.clone(), 4096);

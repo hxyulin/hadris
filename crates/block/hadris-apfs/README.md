@@ -172,7 +172,7 @@ written, such as a host file, is grown to fit. The device's blocks may be 512,
 checkpoint descriptor area, a 52-block checkpoint data area, the internal pool
 with its ring of bitmap slots, then file data, trees and object maps, with the
 root directory and the private directory APFS keeps beside it. A container
-holds at least 115 blocks (460 KiB) and can be about 2.8 TiB at most.
+is at least 1 MiB, the minimum APFS sets, and can be about 2.8 TiB at most.
 
 The label, time and UUIDs are options. Without a seed or explicit UUIDs, the
 UUIDs derive from the time, label and size, so two formats with the same
@@ -186,9 +186,9 @@ Block 0 and the checkpoint areas are overwritten first, so no older container
 or checkpoint on the device survives. The new checkpoint is published after the
 metadata is flushed and block 0 is written last, so an interrupted format never
 leaves a mix of the two containers. It leaves the old container if nothing
-reached the device, the complete new one if only the last write or flush was
-affected, and otherwise a device that does not mount. Nothing is written when
-an option or the device is invalid.
+reached the device, or a device that does not mount. If the last write or flush
+fails, the complete new container may mount instead. Nothing is written when an
+option or the device is invalid.
 
 To fill the volume at format time, build an `ApfsNode` tree and pass it to
 `ApfsOptions::with_root`. Directories, regular files and symbolic links are
@@ -219,7 +219,7 @@ fit (`NoSpace`), a directory holds two names the volume compares equal
 a NUL (`InvalidInput`). Such a container stays writable through `mount_writable`,
 and superseded blocks are reclaimed across subsequent mutations.
 
-On macOS the tests run Apple's `fsck_apfs -n` on containers from 460 KiB to
+On macOS the tests run Apple's `fsck_apfs -n` on containers from 1 MiB to
 130 GiB, empty and populated, in both key layouts, and it reports no errors or
 warnings. Other tests cover the layout, interrupted formats and byte-identical
 sync and async output. Mounting a formatted container with macOS itself has not
