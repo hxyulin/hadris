@@ -62,6 +62,10 @@ name = "durability"
 required-features = ["std", "sync", "async", "write"]
 
 [[test]]
+name = "power_loss"
+required-features = ["std", "sync", "write"]
+
+[[test]]
 name = "fatfs_read"
 required-features = ["std", "sync", "write"]
 

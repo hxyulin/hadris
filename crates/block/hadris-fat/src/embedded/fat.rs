@@ -805,7 +805,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         }
         let skip = Skip {
             entries: [
-                if from_start == to_start { src.offset } else { 0 },
+                if from_start == to_start && new.is_short_form(src.entry.name()) { src.offset } else { 0 },
                 replaced.offset,
             ],
             label: false,

@@ -520,6 +520,43 @@ fn replace_in_a_full_root_reuses_the_target_slots() {
 }
 
 #[test]
+fn rename_in_one_directory_does_not_reuse_the_short_name() {
+    for case in CASES {
+        let mut fs = open(case, common::blank(case));
+        let root = fs.root();
+        create(&mut fs, root, "long name one.txt", FileType::File);
+        create(&mut fs, root, "long target.txt", FileType::File);
+        let mut rename = |from, to| {
+            fs.rename(root, name(from), root, name(to), RenameMode::Replace)
+                .unwrap()
+        };
+        rename("long name one.txt", "long name two.txt");
+        rename("long name two.txt", "long target.txt");
+        rename("long target.txt", "LONGNA~3.TXT");
+        rename("LONGNA~3.TXT", "longna~3.txt");
+        fs.sync().unwrap();
+        let image = image(fs);
+        assert_eq!(&short_of(&image, "longna~3.txt"), b"LONGNA~3TXT");
+        fsck(&image, "rename within a directory");
+
+        let mut fs = open(case, common::blank(case));
+        let root = fs.root();
+        create(&mut fs, root, "long name one.txt", FileType::File);
+        fs.rename(
+            root,
+            name("long name one.txt"),
+            root,
+            name("long name two.txt"),
+            RenameMode::Replace,
+        )
+        .unwrap();
+        fs.sync().unwrap();
+        let image = self::image(fs);
+        assert_eq!(&short_of(&image, "long name two.txt"), b"LONGNA~2TXT");
+    }
+}
+
+#[test]
 fn rename_keeps_the_id_and_moves_directories() {
     for case in CASES {
         let mut fs = open(case, populate(case));

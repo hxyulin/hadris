@@ -94,6 +94,14 @@ writing call or `sync`. A reset loses that recovery state. Interrupted
 multi-block updates can require external repair, and devices must honor
 `BlockDevice::flush` for the ordering guarantees to hold.
 
+A reset during a rename leaves the file under its old name, its new name or
+both. A file the rename was replacing may already be gone.
+
+An exFAT entry set can span two sectors. A reset while such a set is rewritten
+breaks its checksum, which hides that file until a repair. A directory's set
+is rewritten when the directory grows, so a reset then can hide the directory
+and everything in it. FAT entries never span sectors.
+
 See [Modify FAT safely](https://hxyulin.github.io/hadris/guides/modify-fat)
 for a writable mount and sync example.
 

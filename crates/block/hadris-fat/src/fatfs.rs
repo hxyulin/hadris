@@ -1190,6 +1190,7 @@ impl<D: BlockDevice> FatFs<D> {
                 self.set_dot_dot(dir, parent).await?;
             }
             let source = self.rename.as_ref().unwrap().source;
+            mutation::fat_barrier(&mut self.dev, &self.fat, &mut self.read_only).await?;
             self.clear_slots(source.dir, source.first, source.short + 1).await?;
             let rename = self.rename.as_ref().unwrap();
             let source_id = self.pinned_at(source_offset);
@@ -1933,7 +1934,7 @@ impl<D: BlockDevice> FatFs<D> {
             return Err(ErrorKind::DirectoryNotEmpty.into());
         }
         let skip = Skip {
-            entry: (from == to).then_some(src.offset),
+            entry: (from == to && new.is_short_form(src.entry.name())).then_some(src.offset),
             run: Some((target.first, target.slot)),
             label: false,
         };
@@ -2870,7 +2871,7 @@ impl<D: BlockDevice> FatFs<D> {
             }
             _ => {
                 let skip = Skip {
-                    entry: (from_start == to_start).then_some(src.offset),
+                    entry: (from_start == to_start && new.is_short_form(src.entry.name())).then_some(src.offset),
                     run: None,
                     label: false,
                 };
