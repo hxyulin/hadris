@@ -2,7 +2,7 @@ use crate::{ApfsError, Result};
 
 pub(crate) const ATTRIBUTE: &str = "com.apple.decmpfs";
 pub(crate) const HEADER_SIZE: usize = 16;
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression", feature = "write"))]
 pub(crate) const RESOURCE_FORK: &str = "com.apple.ResourceFork";
 #[cfg(feature = "compression")]
 pub(crate) const CHUNK_SIZE: usize = 65536;

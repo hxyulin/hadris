@@ -1,5 +1,4 @@
 use crate::common::BLOCK;
-use crate::common::write::image;
 use hadris_io::{Error, ErrorKind};
 use hadris_storage::{BlockIndex, BlockSize};
 
@@ -17,11 +16,6 @@ pub struct FaultDevice {
 }
 
 impl FaultDevice {
-    #[allow(dead_code)]
-    pub fn new() -> Self {
-        Self::from_bytes(image())
-    }
-
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
             flushed: bytes.clone(),

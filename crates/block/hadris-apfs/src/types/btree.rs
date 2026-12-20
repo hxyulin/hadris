@@ -3,6 +3,13 @@
 use crate::types::object::{ObjectHeader, ObjectType};
 use crate::types::{le_u32, le_u64};
 
+/// Tree flag: a key can be stored without its value.
+#[cfg(feature = "alloc")]
+pub(crate) const BTREE_ALLOW_GHOSTS: u32 = 0x4;
+/// Value offset of an entry stored without its value.
+#[cfg(feature = "alloc")]
+const NO_VALUE: usize = u16::MAX as usize;
+
 /// Parsed B-tree fixed info (`btree_info_fixed_t`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -293,6 +300,9 @@ impl<'a> BTreeNode<'a> {
 
     /// Iterates fixed-size entries using the supplied root tree info.
     ///
+    /// In a tree that allows ghosts, a leaf entry stored without a value has an
+    /// empty one.
+    ///
     /// # Errors
     ///
     /// Returns an error if the node or supplied info does not describe fixed-size
@@ -310,7 +320,8 @@ impl<'a> BTreeNode<'a> {
         } else {
             8
         };
-        self.entries(Some((info.fixed.key_size as usize, value_size)))
+        let ghosts = self.is_leaf() && info.fixed.flags & BTREE_ALLOW_GHOSTS != 0;
+        self.entries(Some((info.fixed.key_size as usize, value_size)), ghosts)
     }
 
     /// Iterates variable-size entries from this node.
@@ -321,13 +332,14 @@ impl<'a> BTreeNode<'a> {
     /// an offset overflows.
     #[cfg(feature = "alloc")]
     pub fn variable_entries(&self) -> crate::Result<alloc::vec::Vec<FixedEntry<'a>>> {
-        self.entries(None)
+        self.entries(None, false)
     }
 
     #[cfg(feature = "alloc")]
     fn entries(
         &self,
         fixed: Option<(usize, usize)>,
+        ghosts: bool,
     ) -> crate::Result<alloc::vec::Vec<FixedEntry<'a>>> {
         use crate::ApfsError::{AddressOverflow, InputTooSmall};
 
@@ -356,6 +368,11 @@ impl<'a> BTreeNode<'a> {
             };
             let key_start = toc_end.checked_add(key_off).ok_or(AddressOverflow)?;
             let key_end = key_start.checked_add(key_len).ok_or(AddressOverflow)?;
+            let key = self.data.get(key_start..key_end).ok_or(InputTooSmall)?;
+            if ghosts && value_off == NO_VALUE {
+                entries.push(FixedEntry { key, value: &[] });
+                continue;
+            }
             let value_start = self
                 .data
                 .len()
@@ -364,7 +381,7 @@ impl<'a> BTreeNode<'a> {
                 .ok_or(InputTooSmall)?;
             let value_end = value_start.checked_add(value_len).ok_or(AddressOverflow)?;
             entries.push(FixedEntry {
-                key: self.data.get(key_start..key_end).ok_or(InputTooSmall)?,
+                key,
                 value: self.data.get(value_start..value_end).ok_or(InputTooSmall)?,
             });
         }
@@ -407,6 +424,34 @@ mod tests {
         };
         let block = node(4, u32::MAX, 8, 4096);
         let parsed = BTreeNode::parse(&block).unwrap();
+        assert_eq!(
+            parsed.fixed_entries(info).unwrap_err(),
+            crate::ApfsError::InputTooSmall
+        );
+    }
+
+    #[test]
+    fn a_ghost_entry_has_no_value() {
+        let mut block = node(6, 1, 4, 4096);
+        block[56..60].copy_from_slice(&[0, 0, 0xff, 0xff]);
+        block[60..76].copy_from_slice(&[1; 16]);
+        let parsed = BTreeNode::parse(&block).unwrap();
+        let mut info = BTreeInfo {
+            fixed: BTreeInfoFixed {
+                flags: BTREE_ALLOW_GHOSTS,
+                node_size: 4096,
+                key_size: 16,
+                value_size: 8,
+            },
+            longest_key: 16,
+            longest_value: 8,
+            key_count: 1,
+            node_count: 2,
+        };
+        let entries = parsed.fixed_entries(info).unwrap();
+        assert_eq!(entries[0].key, [1; 16]);
+        assert!(entries[0].value.is_empty());
+        info.fixed.flags = 0;
         assert_eq!(
             parsed.fixed_entries(info).unwrap_err(),
             crate::ApfsError::InputTooSmall

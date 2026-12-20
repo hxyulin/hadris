@@ -35,15 +35,15 @@ Each published package owns its version and may be released independently.
   create, mkdir, write/grow, truncate, unlink, rmdir, rename, inode attribute
   changes, fsync and sync. Ordinary mounts remain read-only. The writer
   accepts a restricted 4096-byte, single-volume, unencrypted case-sensitive
-  layout, which is the one `format` creates. Changed data and metadata are
+  layout, as created by `format` or by macOS. Changed data and metadata are
   copied to free blocks; checkpoint maps and data are flushed before the new
   container superblock is published and flushed. Interrupted writes require reopening before further mutations.
   Superseded data, metadata, bitmap, and chunk-info blocks are reclaimed once
   the new checkpoint is committed. Snapshots, clones, compression,
-  encryption, sealing, Fusion, hard links, additional extended attributes,
-  queued free blocks and space managers without an internal pool are rejected
-  before writes, and so are volumes made by macOS. Modified images pass Apple's
-  `fsck_apfs -n`; mounting them with macOS is not qualified.
+  encryption, sealing, Fusion, hard links, resource forks, extended attributes
+  in their own streams and space managers without an internal pool are rejected
+  before writes. Modified images pass Apple's `fsck_apfs -n`; mounting them
+  with macOS is not qualified.
 - **hadris-storage:** `BlockCache` provides a bounded LRU cache of whole blocks
   for callers that handle device reads and writes themselves.
 - **hadris-cli:** `udf info --recording-space` can query a Linux optical drive
@@ -51,6 +51,9 @@ Each published package owns its version and may be released independently.
 
 ### Changed
 
+- **hadris-apfs:** `BTreeNode::fixed_entries` returns an empty value for an
+  entry stored without one in a tree that allows it, instead of failing with
+  `InputTooSmall`.
 - **hadris-cli:** On Windows, CPIO extraction refuses absolute and
   drive-prefixed symlink targets.
 - The minimum supported Rust version is 1.89.0.

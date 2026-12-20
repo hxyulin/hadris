@@ -1,14 +1,18 @@
 //! Checks written containers with Apple's `fsck_apfs`, which reads an image
-//! file directly, so nothing is attached or mounted.
+//! file directly, so no container is attached or mounted once it is written to.
 #![cfg(target_os = "macos")]
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use hadris_apfs::sync::{ApfsFs, format};
 use hadris_apfs::{ApfsNode, ApfsOptions};
-use hadris_fs::{MountOptions, Name, NodeId, Permissions, RenameMode, SetAttr};
+use hadris_fs::{ErrorKind, MountOptions, Name, NodeId, Permissions, RenameMode, SetAttr};
 use hadris_storage::host::FileDevice;
+
+#[path = "common/hdiutil.rs"]
+mod hdiutil;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -45,13 +49,29 @@ impl Image {
         image
     }
 
-    fn mount(&self) -> ApfsFs<FileDevice> {
-        let file = std::fs::OpenOptions::new()
+    /// Copies a volume that macOS makes and `populate` fills.
+    fn from_macos(name: &str, populate: impl FnOnce(&Path)) -> Self {
+        let made = hdiutil::build(name, "Case-sensitive APFS", |root, _| populate(root));
+        let path = std::env::temp_dir().join(format!(
+            "hadris-apfs-fsck-{name}-{}.img",
+            std::process::id()
+        ));
+        let image = Self(path);
+        fs::copy(&made.path, &image.0).unwrap();
+        image
+    }
+
+    fn device(&self) -> FileDevice {
+        let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&self.0)
             .unwrap();
-        ApfsFs::mount_writable(FileDevice::new(file).unwrap(), MountOptions::new()).unwrap()
+        FileDevice::new(file).unwrap()
+    }
+
+    fn mount(&self) -> ApfsFs<FileDevice> {
+        ApfsFs::mount_writable(self.device(), MountOptions::new()).unwrap()
     }
 
     fn check(&self, step: &str) {
@@ -304,4 +324,106 @@ fn writing_into_untouched_chunks_passes() {
     fs.truncate(file, 1).unwrap();
     fs.unmount().unwrap();
     image.check("shrunk");
+}
+
+fn run(program: &str, args: &[&str], path: &Path) {
+    let status = Command::new(program).args(args).arg(path).status().unwrap();
+    assert!(status.success(), "{program} {args:?} failed");
+}
+
+#[test]
+fn changing_a_volume_made_by_macos_passes() {
+    let names: Vec<_> = (0..400).map(|index| format!("n{index}")).collect();
+    let image = Image::from_macos("macos", |root| {
+        fs::create_dir_all(root.join("docs/deep")).unwrap();
+        fs::write(root.join("docs/deep/file"), pattern(300_000, 1)).unwrap();
+        fs::write(root.join("emptied"), b"gone").unwrap();
+        fs::write(root.join("emptied"), b"").unwrap();
+        std::os::unix::fs::symlink("docs/deep/file", root.join("link")).unwrap();
+        fs::File::create(root.join("hollow"))
+            .and_then(|file| file.set_len(3 * MIB))
+            .unwrap();
+        fs::write(root.join("tagged"), pattern(5000, 2)).unwrap();
+        run("xattr", &["-w", "user.note", "kept"], &root.join("tagged"));
+        run(
+            "chmod",
+            &["+a", "everyone deny delete"],
+            &root.join("tagged"),
+        );
+        for name in &names {
+            fs::write(root.join("docs").join(name), name).unwrap();
+        }
+        run("sync", &[], Path::new("/"));
+        for name in names.iter().step_by(2) {
+            fs::remove_file(root.join("docs").join(name)).unwrap();
+        }
+    });
+    image.check("made by macOS");
+    let mut fs = image.mount();
+    let root = fs.root();
+    let docs = fs.lookup(root, Name::new("docs")).unwrap();
+    let file = fs.create(docs, Name::new("new"), &SetAttr::new()).unwrap();
+    image.check("created");
+    fs.write(file, 3 * MIB, &pattern(50_000, 3)).unwrap();
+    image.check("written");
+    for (name, offset) in [("emptied", 0), ("hollow", MIB), ("tagged", 4000)] {
+        let node = fs.lookup(root, Name::new(name)).unwrap();
+        fs.write(node, offset, &pattern(6000, 4)).unwrap();
+        image.check(name);
+    }
+    let replace = RenameMode::Replace;
+    fs.rename(root, Name::new("hollow"), docs, Name::new("n1"), replace)
+        .unwrap();
+    image.check("replaced");
+    fs.unlink(root, Name::new("link")).unwrap();
+    image.check("unlinked");
+    fs.unmount().unwrap();
+
+    let mut fs = image.mount();
+    let docs = fs.lookup(root, Name::new("docs")).unwrap();
+    for name in names.iter().skip(3).step_by(2) {
+        let node = fs.lookup(docs, Name::new(name)).unwrap();
+        let mut data = [0; 8];
+        let len = fs.read(node, 0, &mut data).unwrap();
+        assert_eq!(&data[..len], name.as_bytes());
+        fs.forget(node, u64::MAX);
+        fs.unlink(docs, Name::new(name)).unwrap();
+    }
+    image.check("emptied the directory");
+    let deep = fs.lookup(docs, Name::new("deep")).unwrap();
+    let file = fs.lookup(deep, Name::new("file")).unwrap();
+    let mut data = vec![0; 300_000];
+    assert_eq!(fs.read(file, 0, &mut data).unwrap(), data.len());
+    assert!(data == pattern(300_000, 1));
+    let tagged = fs.lookup(root, Name::new("tagged")).unwrap();
+    let mut note = [0; 4];
+    fs.read_xattr(tagged, "user.note", 0, &mut note).unwrap();
+    assert_eq!(&note, b"kept");
+    fs.forget(tagged, u64::MAX);
+    fs.unlink(root, Name::new("tagged")).unwrap();
+    fs.unmount().unwrap();
+    image.check("unlinked with attributes");
+}
+
+#[test]
+fn macos_volumes_with_unsupported_files_are_refused_untouched() {
+    for (name, program, args) in [
+        ("linked", "ln", &["{file}"][..]),
+        ("cloned", "cp", &["-c", "{file}"]),
+    ] {
+        let image = Image::from_macos(name, |root| {
+            let file = root.join("file");
+            fs::write(&file, pattern(9000, 1)).unwrap();
+            let file = file.to_str().unwrap();
+            let args: Vec<_> = args
+                .iter()
+                .map(|arg| if *arg == "{file}" { file } else { arg })
+                .collect();
+            run(program, &args, &root.join("other"));
+        });
+        let before = fs::read(&image.0).unwrap();
+        let error = ApfsFs::mount_writable(image.device(), MountOptions::new()).unwrap_err();
+        assert_eq!(error.into_parts().0.kind(), ErrorKind::Unsupported);
+        assert!(fs::read(&image.0).unwrap() == before, "{name}");
+    }
 }

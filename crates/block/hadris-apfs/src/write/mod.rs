@@ -1,7 +1,11 @@
+use crate::types::btree::BTREE_ALLOW_GHOSTS;
 use crate::types::filesystem::{
     DirectoryEntryRecord, FS_TYPE_DIRECTORY_RECORD, FS_TYPE_FILE_EXTENT, FS_TYPE_INODE,
 };
-use crate::types::{FileExtentRecord, FileSystemKey, InodeRecord, OwnedEntry, VolumeSuperblock};
+use crate::types::{
+    CheckpointMapping, FileExtentRecord, FileSystemKey, InodeRecord, OwnedEntry, VirtualObjectMap,
+    VolumeSuperblock,
+};
 use crate::types::{le_u16, le_u32, le_u64};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -25,6 +29,8 @@ pub(crate) const WRITER: &[u8] = b"hadris";
 pub(crate) const MAX_FILE_SIZE: u64 = (1 << 56) - BLOCK as u64;
 pub(crate) const INODE_NO_RESOURCE_FORK: u64 = 0x8000;
 const INODE_IS_PRIVATE: u64 = 1;
+const INODE_HAS_SECURITY_ATTRIBUTE: u64 = 0x40;
+const INODE_HAS_FINDER_INFO: u64 = 0x100;
 const INODE_IS_SPARSE: u64 = 0x200;
 const XFIELD_NAME: u8 = 4;
 const XFIELD_STREAM: u8 = 8;
@@ -103,6 +109,25 @@ pub(crate) fn omap_entry(oid: u64, block: u64, xid: u64) -> OwnedEntry {
     w32(&mut v, 4, BLOCK as u32);
     w64(&mut v, 8, block);
     entry(k, v)
+}
+/// One record per physical run with a single owner, so adjacent runs that
+/// macOS records together compare equal to runs recorded apart.
+pub(crate) fn merge_extent_refs(
+    runs: impl IntoIterator<Item = (u64, u64, u64)>,
+) -> Vec<OwnedEntry> {
+    let mut merged: Vec<(u64, u64, u64)> = Vec::new();
+    for (block, count, owner) in runs {
+        match merged.last_mut() {
+            Some(last) if last.0.checked_add(last.1) == Some(block) && last.2 == owner => {
+                last.1 += count;
+            }
+            _ => merged.push((block, count, owner)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(block, count, owner)| extent_ref(block, count, owner))
+        .collect()
 }
 pub(crate) fn extent_ref(block: u64, count: u64, owner: u64) -> OwnedEntry {
     let mut v = vec![0; 20];
@@ -267,7 +292,8 @@ impl Records {
         let mut names: BTreeMap<(u64, u32), Vec<&str>> = BTreeMap::new();
         let mut children: BTreeMap<u64, usize> = BTreeMap::new();
         let mut plain_names = BTreeSet::new();
-        let mut xattrs = BTreeSet::new();
+        let mut attributed = BTreeSet::new();
+        let mut symlinks = BTreeSet::new();
         for e in &self.entries {
             let k = FileSystemKey::parse(&e.key)?;
             match k.record_type {
@@ -283,6 +309,8 @@ impl Records {
                         || (i.mode & 0o170000 != 0o040000 && i.link_or_child_count != 1)
                         || raw64(&e.value, 48)
                             & !(INODE_NO_RESOURCE_FORK
+                                | INODE_HAS_SECURITY_ATTRIBUTE
+                                | INODE_HAS_FINDER_INFO
                                 | INODE_IS_SPARSE
                                 | if i.id == 3 { INODE_IS_PRIVATE } else { 0 })
                             != 0
@@ -298,13 +326,20 @@ impl Records {
                 }
                 4 => {
                     let x = crate::types::XattrRecord::parse(&e.key, &e.value)?;
-                    if x.name != crate::types::filesystem::SYMLINK_XATTR_NAME
-                        || x.flags & !XATTR_FILE_SYSTEM_OWNED
-                            != crate::types::filesystem::XATTR_DATA_EMBEDDED
+                    if matches!(
+                        x.name,
+                        crate::decmpfs::ATTRIBUTE | crate::decmpfs::RESOURCE_FORK
+                    ) || x.flags & !XATTR_FILE_SYSTEM_OWNED
+                        != crate::types::filesystem::XATTR_DATA_EMBEDDED
                     {
-                        return Err(unsupported("APFS write extended attributes"));
+                        return Err(unsupported(
+                            "APFS write compression, resource fork or extended attribute stream",
+                        ));
                     }
-                    if !xattrs.insert(k.id) {
+                    attributed.insert(k.id);
+                    if x.name == crate::types::filesystem::SYMLINK_XATTR_NAME
+                        && !symlinks.insert(k.id)
+                    {
                         return Err(ErrorKind::Corrupt.into());
                     }
                 }
@@ -379,12 +414,13 @@ impl Records {
             || inodes
                 .get(&3)
                 .is_some_and(|i| i.mode & 0o170000 != 0o040000 || i.parent_id != 1)
-            || xattrs
+            || attributed.iter().any(|id| !inodes.contains_key(id))
+            || symlinks
                 .iter()
                 .any(|id| inodes.get(id).is_none_or(|i| i.mode & 0o170000 != 0o120000))
             || inodes
                 .values()
-                .any(|i| i.mode & 0o170000 == 0o120000 && !xattrs.contains(&i.id))
+                .any(|i| i.mode & 0o170000 == 0o120000 && !symlinks.contains(&i.id))
         {
             return Err(ErrorKind::Corrupt.into());
         }
@@ -466,7 +502,7 @@ impl Records {
                             .push((x.physical_block, x.physical_block + x.length / BLOCK as u64));
                     }
                 }
-                if prev_end != rounded || (size > 0) != streams.contains(&i.id) {
+                if prev_end != rounded || i.data_stream_size.is_some() != streams.contains(&i.id) {
                     return Err(unsupported("APFS file stream layout"));
                 }
             } else if !owned.is_empty() || streams.contains(&i.id) {
@@ -894,6 +930,55 @@ impl Records {
         Ok(())
     }
 }
+/// How a tree's object identifiers name its nodes.
+pub(crate) enum TreeObjects<'a> {
+    Physical,
+    Virtual(&'a VirtualObjectMap),
+    /// The mappings of the checkpoint.
+    Ephemeral(&'a [CheckpointMapping]),
+}
+
+impl TreeObjects<'_> {
+    /// The storage bits of a node's object type.
+    pub fn storage(&self) -> u32 {
+        match self {
+            Self::Physical => 0x4000_0000,
+            Self::Virtual(_) => 0,
+            Self::Ephemeral(_) => 0x8000_0000,
+        }
+    }
+
+    /// The storage bits of the tree's flags.
+    pub fn tree_flags(&self) -> u32 {
+        match self {
+            Self::Physical => 0x10,
+            Self::Virtual(_) => 0,
+            Self::Ephemeral(_) => btree::BTREE_EPHEMERAL | BTREE_ALLOW_GHOSTS,
+        }
+    }
+
+    /// The block holding node `oid`.
+    pub fn resolve<E>(&self, oid: u64) -> FsResult<u64, E> {
+        match self {
+            Self::Physical => Ok(oid),
+            Self::Virtual(map) => {
+                let value = map
+                    .resolve(oid)
+                    .ok_or(crate::ApfsError::InvalidValue("APFS write node mapping"))?;
+                if value.flags != 0 || value.size != BLOCK as u32 {
+                    return Err(unsupported("APFS write object map flags"));
+                }
+                Ok(value.address)
+            }
+            Self::Ephemeral(mappings) => Ok(mappings
+                .iter()
+                .find(|m| m.container_identifier == oid)
+                .ok_or(crate::ApfsError::InvalidValue("APFS write node mapping"))?
+                .address),
+        }
+    }
+}
+
 pub(crate) fn unsupported<E>(message: &'static str) -> Error<E> {
     Error::new(ErrorKind::Unsupported, message)
 }
@@ -1265,6 +1350,11 @@ impl Pool {
         self.slots_start + u64::from(self.bitmaps[index].slot)
     }
 
+    pub fn allocated(&self, block: u64) -> bool {
+        self.locate(block)
+            .is_some_and(|(index, byte, mask)| self.bitmaps[index].bytes[byte] & mask != 0)
+    }
+
     fn locate(&self, block: u64) -> Option<(usize, usize, u8)> {
         let bit = block.checked_sub(self.start).filter(|b| *b < self.count)? as usize;
         Some((bit / (BLOCK * 8), bit / 8 % BLOCK, 1 << (bit % 8)))
@@ -1278,11 +1368,7 @@ impl Pool {
             .flat_map(|bitmap| &bitmap.bytes)
             .map(|byte| u64::from(byte.count_ones()))
             .sum();
-        set == live.len() as u64
-            && live.iter().all(|&block| {
-                self.locate(block)
-                    .is_some_and(|(index, byte, mask)| self.bitmaps[index].bytes[byte] & mask != 0)
-            })
+        set == live.len() as u64 && live.iter().all(|&block| self.allocated(block))
     }
 
     pub fn allocate(&mut self) -> crate::Result<u64> {
@@ -1343,6 +1429,9 @@ pub(crate) struct WriteState {
     pub volume: Vec<u8>,
     pub sm: Vec<u8>,
     pub reaper: Vec<u8>,
+    /// Object identifiers and root blocks of the free-queue trees, which hold
+    /// nothing: their blocks are released when the state is loaded.
+    pub free_queues: Vec<(u64, Vec<u8>)>,
     pub allocation: Allocation,
     pub pool: Pool,
     pub records: Records,

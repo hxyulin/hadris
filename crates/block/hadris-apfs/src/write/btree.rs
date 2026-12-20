@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use super::{BLOCK, object, seal, w16, w32, w64};
 use crate::types::OwnedEntry;
+use crate::types::btree::BTREE_ALLOW_GHOSTS;
 use crate::{ApfsError, Result};
 
 const NODE_HEADER: usize = 56;
@@ -16,6 +17,9 @@ const ROOT: u16 = 1;
 const LEAF: u16 = 2;
 const FIXED: u16 = 4;
 const INVALID_OFFSET: u16 = 0xffff;
+pub(crate) const BTREE_EPHEMERAL: u32 = 0x8;
+/// Key and value sizes of a free-queue record.
+pub(crate) const FREE_QUEUE_RECORD: (usize, usize) = (16, 8);
 
 /// Encoded blocks and the object-to-block mappings for every emitted node.
 #[derive(Debug)]
@@ -316,6 +320,23 @@ pub(crate) fn build(
         children = next;
         height = height.checked_add(1).ok_or(ApfsError::AddressOverflow)?;
     }
+}
+
+/// Encodes the tree of a space manager free queue that holds nothing.
+pub(crate) fn empty_free_queue(oid: u64, xid: u64) -> Result<Vec<u8>> {
+    let (key, value) = FREE_QUEUE_RECORD;
+    let mut tree = build(&[], xid, 9, false, Some((key, value)), &mut || Ok((oid, 0)))?;
+    let (_, mut block) = tree
+        .nodes
+        .pop()
+        .ok_or(ApfsError::InvalidValue("B-tree root"))?;
+    let info = BLOCK - INFO_SIZE;
+    w32(&mut block, 24, 0x8000_0002);
+    w32(&mut block, info, BTREE_EPHEMERAL | BTREE_ALLOW_GHOSTS);
+    w32(&mut block, info + 16, u32_len(key)?);
+    w32(&mut block, info + 20, u32_len(value)?);
+    seal(&mut block);
+    Ok(block)
 }
 
 fn pack<T: Record>(entries: &[T], fixed_table: Option<usize>) -> Result<Layout> {

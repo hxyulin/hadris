@@ -194,3 +194,204 @@ pub fn image() -> Vec<u8> {
     store(0, nx);
     image
 }
+
+/// Object identifiers of the free-queue trees in [`macos_image`].
+pub const QUEUES: [u64; 2] = [1028, 1029];
+/// A free block that the main free queue of [`macos_image`] holds.
+pub const QUEUED: usize = 200;
+/// The leaf of the main free queue that holds [`QUEUED`].
+pub const QUEUE_LEAF: usize = 14;
+pub const FINDER_INFO: [u8; 32] = [7; 32];
+
+/// Changes `block` of `image` and updates its checksum.
+pub fn edit(image: &mut [u8], block: usize, change: impl FnOnce(&mut Vec<u8>)) {
+    let range = block * BLOCK..(block + 1) * BLOCK;
+    let mut bytes = image[range.clone()].to_vec();
+    change(&mut bytes);
+    image[range].copy_from_slice(&seal(bytes));
+}
+
+/// [`image`] with what macOS adds to a volume: a feature flag, newer volume
+/// fields, embedded attributes, an emptied file that keeps its stream, adjacent
+/// extents sharing a reference, blocks in both free queues, one of them two
+/// levels deep, and a checkpoint map that takes two blocks.
+pub fn macos_image() -> Vec<u8> {
+    let mut image = image();
+    let w32 = |b: &mut [u8], at, n: u32| put(b, at, &n.to_le_bytes());
+    let w64 = |b: &mut [u8], at, n: u64| put(b, at, &n.to_le_bytes());
+    let ephemeral = 0x8000_0000;
+
+    let mut root = inode_entry(2, 2, 0o040755, 0);
+    root.1.truncate(92);
+    w64(&mut root.1, 0, 1);
+    w32(&mut root.1, 56, 3);
+    let file = |id, size: u64| {
+        let mut file = inode_entry(id, id, 0o100644, size);
+        put(&mut file.1, 94, &40_u16.to_le_bytes());
+        file.1[97] = 0x20;
+        w64(&mut file.1, 108, size.next_multiple_of(BLOCK as u64));
+        file
+    };
+    let mut tagged = file(16, ORIGINAL.len() as u64);
+    w64(&mut tagged.1, 48, 0x8100);
+    let mut finder_info = fs_key(16, 4);
+    finder_info.extend_from_slice(&21_u16.to_le_bytes());
+    finder_info.extend_from_slice(b"com.apple.FinderInfo\0");
+    let stream = |id| (fs_key(id, 6), 1_u32.to_le_bytes().to_vec());
+    let mut root_name = drec_entry_bytes(1, b"root", 2, false);
+    put(&mut root_name.1, 16, &4_u16.to_le_bytes());
+    let mut second = extent_entry(17, BLOCK as u64, 94);
+    w64(&mut second.0, 8, BLOCK as u64);
+    let records = [
+        root_name,
+        root,
+        drec_entry_bytes(2, b"emptied", 18, false),
+        drec_entry_bytes(2, b"existing", 16, false),
+        drec_entry_bytes(2, b"swapped", 17, false),
+        tagged,
+        (finder_info, [&[2, 0, 32, 0][..], &FINDER_INFO].concat()),
+        stream(16),
+        extent_entry(16, BLOCK as u64, 61),
+        file(17, 2 * BLOCK as u64),
+        stream(17),
+        extent_entry(17, BLOCK as u64, 95),
+        second,
+        file(18, 0),
+        stream(18),
+    ];
+    edit(&mut image, 66, |b| {
+        *b = btree_node(1027, true, true, 0, None, 0x42, false, &records);
+        w32(b, 28, 14);
+    });
+    let reference = |block, count: u64, owner: u64| {
+        let mut value = (count | (1 << 60)).to_le_bytes().to_vec();
+        value.extend_from_slice(&owner.to_le_bytes());
+        value.extend_from_slice(&1_u32.to_le_bytes());
+        (fs_key(block, 2), value)
+    };
+    edit(&mut image, 64, |b| {
+        let references = [reference(61, 1, 16), reference(94, 2, 17)];
+        *b = btree_node(64, true, true, 0, None, 0x52, false, &references);
+        w32(b, 24, 0x4000_0002);
+        w32(b, 28, 15);
+    });
+    image[94 * BLOCK..95 * BLOCK].fill(b'2');
+    image[95 * BLOCK..96 * BLOCK].fill(b'1');
+
+    edit(&mut image, 69, |b| {
+        for (at, value) in [
+            (40, 2),
+            (88, 8),
+            (176, 19),
+            (184, 3),
+            (984, 16),
+            (992, 1),
+            (1040, 0x4000_0002_4000_0002),
+            (1056, 1),
+            (1064, 0x2_0000_0010),
+            (1104, 2),
+            (1120, 1),
+            (1128, 12),
+        ] {
+            w64(b, at, value);
+        }
+    });
+
+    let queued = |block: u64, count: Option<u64>| {
+        let key = [1_u64.to_le_bytes(), block.to_le_bytes()].concat();
+        (key, count.map_or(Vec::new(), |n| n.to_le_bytes().to_vec()))
+    };
+    let child = |entry: &Entry, oid: u64| (entry.0.clone(), oid.to_le_bytes().to_vec());
+    let pair = queued(62, Some(2));
+    let ghost = queued(QUEUED as u64, None);
+    let index = [child(&pair, 1030), child(&ghost, 1031)];
+    for (block, oid, root, leaf, records) in [
+        (11, QUEUES[0], true, true, &[queued(90, Some(2))][..]),
+        (12, QUEUES[1], true, false, &index),
+        (13, 1030, false, true, &[pair]),
+        (QUEUE_LEAF, 1031, false, true, &[ghost]),
+    ] {
+        edit(&mut image, block, |b| {
+            let fixed = Some((16, 8));
+            *b = btree_node(
+                oid,
+                root,
+                leaf,
+                u16::from(!leaf),
+                fixed,
+                0xe,
+                false,
+                records,
+            );
+            w32(b, 24, ephemeral | if root { 2 } else { 3 });
+            w32(b, 28, 9);
+            if block == QUEUE_LEAF {
+                put(b, 58, &u16::MAX.to_le_bytes());
+            }
+        });
+    }
+    image[POOL_BITMAP * BLOCK] = 0b1111;
+    for block in [62, 63, 94, 95, QUEUED] {
+        image[BITMAP * BLOCK + block / 8] |= 1 << (block % 8);
+    }
+    let free = (BLOCK_COUNT - USED - 5) as u64;
+    edit(&mut image, CIB, |b| w32(b, 60, free as u32));
+    edit(&mut image, 9, |b| {
+        for (at, value) in [
+            (72, free),
+            (200, 2),
+            (208, QUEUES[0]),
+            (216, 1),
+            (224, 1),
+            (240, 3),
+            (248, QUEUES[1]),
+            (256, 1),
+            (264, 4),
+        ] {
+            w64(b, at, value);
+        }
+    });
+
+    let superblock = image[2 * BLOCK..3 * BLOCK].to_vec();
+    let map = |block: u64, last, objects: [(u32, u32, u64, u64); 3]| {
+        let mut b = object(block, 1, 0x4000_000c);
+        w32(&mut b, 32, last);
+        w32(&mut b, 36, 3);
+        for (at, (kind, subtype, oid, address)) in (40..).step_by(40).zip(objects) {
+            w32(&mut b, at, ephemeral | kind);
+            w32(&mut b, at + 4, subtype);
+            w32(&mut b, at + 8, BLOCK as u32);
+            w64(&mut b, at + 24, oid);
+            w64(&mut b, at + 32, address);
+        }
+        b
+    };
+    edit(&mut image, 1, |b| {
+        *b = map(
+            1,
+            0,
+            [(5, 0, 1024, 9), (17, 0, 1025, 10), (2, 9, QUEUES[0], 11)],
+        );
+    });
+    edit(&mut image, 2, |b| {
+        *b = map(
+            2,
+            1,
+            [
+                (2, 9, QUEUES[1], 12),
+                (3, 9, 1030, 13),
+                (3, 9, 1031, QUEUE_LEAF as u64),
+            ],
+        );
+    });
+    for block in [0, 3] {
+        edit(&mut image, block, |b| {
+            b.copy_from_slice(&superblock);
+            w64(b, 88, 1032);
+            for (at, value) in [(128, 3), (132, 6), (140, 3), (148, 6)] {
+                w32(b, at, value);
+            }
+        });
+    }
+    image
+}

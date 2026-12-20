@@ -127,7 +127,7 @@ mod sync {
     }
     #[test]
     fn unsupported_volume_features_are_rejected_without_writes() {
-        for (offset, value) in [(56, 1_u64), (216, 1), (264, 0)] {
+        for (offset, value) in [(40, 1_u64), (56, 1), (216, 1), (264, 0), (1072, 1)] {
             let mut image = fixture::image();
             let volume = &mut image[69 * BLOCK..70 * BLOCK];
             volume[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
@@ -178,7 +178,9 @@ mod sync {
             (spaceman + 2528, 1, ErrorKind::Unsupported),
             (spaceman + 2538, 1, ErrorKind::Unsupported),
             (spaceman + 144, 2, ErrorKind::Unsupported),
-            (spaceman + 200, 1, ErrorKind::Unsupported),
+            (spaceman + 200, 1, ErrorKind::Corrupt),
+            (spaceman + 240, 1, ErrorKind::Corrupt),
+            (spaceman + 280, 1, ErrorKind::Unsupported),
         ] {
             let mut image = fixture::image();
             image[at] = value;
@@ -189,6 +191,141 @@ mod sync {
                     .into_parts();
             assert_eq!(error.kind(), kind, "byte {at} set to {value}");
             assert_eq!(device.into_inner(), image);
+        }
+    }
+
+    fn contents(fs: &mut ApfsFs<MemDevice<Vec<u8>>>, name: &str) -> Vec<u8> {
+        let node = fs.lookup(fs.root(), Name::new(name)).unwrap();
+        let mut data = vec![0; fs.stat(node).unwrap().len() as usize];
+        let len = data.len();
+        assert_eq!(fs.read(node, 0, &mut data).unwrap(), len);
+        data
+    }
+
+    #[test]
+    fn a_volume_laid_out_by_macos_stays_writable() {
+        let image = fixture::macos_image();
+        let swapped = [[b'1'; BLOCK], [b'2'; BLOCK]].concat();
+        let mut fs = ApfsFs::mount_writable(device(image.clone()), MountOptions::new()).unwrap();
+        assert_eq!(
+            fs.lookup(fs.root(), Name::new("emptied")).unwrap().get(),
+            18
+        );
+        fs = ApfsFs::mount_writable(fs.into_inner(), MountOptions::new()).unwrap();
+        assert_eq!(contents(&mut fs, "swapped"), swapped);
+        let disk = fs.into_inner().into_inner();
+        assert!(disk == image, "mounting changed the container");
+
+        let mut fs = ApfsFs::mount_writable(device(disk), MountOptions::new()).unwrap();
+        for round in 0..12 {
+            let root = fs.root();
+            let emptied = fs.lookup(root, Name::new("emptied")).unwrap();
+            fs.write(emptied, round * 5000, &[round as u8; 5000])
+                .unwrap();
+            fs = reopen(fs);
+            assert_eq!(contents(&mut fs, "existing"), fixture::ORIGINAL);
+            assert_eq!(contents(&mut fs, "swapped"), swapped);
+            let written = contents(&mut fs, "emptied");
+            assert_eq!(written.len() as u64, (round + 1) * 5000);
+            assert!(written.ends_with(&[round as u8; 5000]));
+        }
+        let existing = fs.lookup(fs.root(), Name::new("existing")).unwrap();
+        let mut info = [0; 32];
+        fs.read_xattr(existing, "com.apple.FinderInfo", 0, &mut info)
+            .unwrap();
+        assert_eq!(info, fixture::FINDER_INFO);
+
+        let mut container = fs.into_container();
+        let checkpoint = container.latest_superblock().unwrap();
+        let mappings = container.checkpoint_mappings(&checkpoint).unwrap();
+        let objects: Vec<_> = mappings
+            .iter()
+            .map(|m| (m.object_type, m.object_subtype, m.container_identifier))
+            .collect();
+        assert_eq!(
+            objects,
+            [
+                (0x8000_0005, 0, 1024),
+                (0x8000_0011, 0, 1025),
+                (0x8000_0002, 9, fixture::QUEUES[0]),
+                (0x8000_0002, 9, fixture::QUEUES[1]),
+            ]
+        );
+        let disk = container.into_inner().into_inner();
+        let spaceman = &disk[mappings[0].address as usize * BLOCK..][..BLOCK];
+        assert_eq!((u64_at(spaceman, 200), u64_at(spaceman, 240)), (0, 0));
+        for queue in &mappings[2..] {
+            let root = &disk[queue.address as usize * BLOCK..][..BLOCK];
+            assert_eq!(&root[36..40], &[0; 4], "records left in the queue");
+        }
+
+        let mut fs = ApfsFs::mount_writable(device(disk), MountOptions::new()).unwrap();
+        for name in ["emptied", "existing", "swapped"] {
+            fs.unlink(fs.root(), Name::new(name)).unwrap();
+        }
+        reopen(fs);
+    }
+
+    #[test]
+    fn queued_blocks_are_free_for_the_next_transaction() {
+        let mut image = fixture::macos_image();
+        let bitmap = fixture::BITMAP * BLOCK;
+        image[bitmap..bitmap + fixture::BLOCK_COUNT / 8].fill(0xff);
+        // The transaction needs nine blocks, and three of them are queued.
+        let spare: Vec<usize> = (300..306).collect();
+        for block in &spare {
+            image[bitmap + block / 8] &= !(1 << (block % 8));
+        }
+        fixture::edit(&mut image, fixture::CIB, |b| {
+            b[60..64].copy_from_slice(&6_u32.to_le_bytes())
+        });
+        fixture::edit(&mut image, 9, |b| {
+            b[72..80].copy_from_slice(&6_u64.to_le_bytes())
+        });
+        let mut fs = ApfsFs::mount_writable(device(image), MountOptions::new()).unwrap();
+        let node = fs.lookup(fs.root(), Name::new("existing")).unwrap();
+        fs.write(node, 0, &[b'x'; 2 * BLOCK]).unwrap();
+        let mut fs = reopen(fs);
+        assert_eq!(contents(&mut fs, "existing"), [b'x'; 2 * BLOCK]);
+    }
+
+    #[test]
+    fn a_damaged_free_queue_is_rejected_before_writing() {
+        type Damage = fn(&mut Vec<u8>);
+        let cases: [(&str, usize, Damage); 6] = [
+            ("a queued block is in use", fixture::QUEUE_LEAF, |b| {
+                let at = b
+                    .windows(8)
+                    .position(|w| w == (fixture::QUEUED as u64).to_le_bytes());
+                b[at.unwrap()] = 61;
+            }),
+            ("a queued block is free", fixture::QUEUE_LEAF, |b| {
+                let at = b
+                    .windows(8)
+                    .position(|w| w == (fixture::QUEUED as u64).to_le_bytes());
+                b[at.unwrap()] = 201;
+            }),
+            (
+                "the record is from a later checkpoint",
+                fixture::QUEUE_LEAF,
+                |b| b[60] = 9,
+            ),
+            ("the count is wrong", 9, |b| b[240] = 4),
+            ("a tree is missing", 9, |b| b[248] = 99),
+            ("a tree is not in the queues", 9, |b| b[200..224].fill(0)),
+        ];
+        for (name, block, damage) in cases {
+            let mut image = fixture::macos_image();
+            fixture::edit(&mut image, block, damage);
+            let (error, device) =
+                ApfsFs::mount_writable(device(image.clone()), MountOptions::new())
+                    .unwrap_err()
+                    .into_parts();
+            assert!(
+                matches!(error.kind(), ErrorKind::Corrupt | ErrorKind::Unsupported),
+                "{name}: {error:?}"
+            );
+            assert!(device.into_inner() == image, "{name}");
         }
     }
 
@@ -227,56 +364,59 @@ mod sync {
     #[test]
     fn interrupted_checkpoint_reopens_as_one_complete_version() {
         use crate::write_fault::FaultDevice;
-        let replacement = vec![0x5a; BLOCK * 2 + 31];
-        let mount_events = ApfsFs::mount_writable(FaultDevice::new(), MountOptions::new())
-            .unwrap()
-            .into_inner()
-            .events;
-        assert!(mount_events > 0);
-        let mut baseline = ApfsFs::mount_writable(FaultDevice::new(), MountOptions::new()).unwrap();
-        let node = baseline
-            .lookup(baseline.root(), Name::new("existing"))
-            .unwrap();
-        baseline.write(node, 0, &replacement).unwrap();
-        let events = baseline.into_inner().events;
-        // The last two events are the superblock write and its flush.
-        let publish = events - 2;
-        for (fail_at, torn) in
-            (mount_events..events).flat_map(|event| [(event, false), (event, true)])
-        {
-            let mut disk = FaultDevice::new();
-            disk.fail_at = Some(fail_at);
-            disk.torn = torn;
-            let mut fs = ApfsFs::mount_writable(disk, MountOptions::new()).unwrap();
-            let node = fs.lookup(fs.root(), Name::new("existing")).unwrap();
-            assert_eq!(
-                fs.write(node, 0, &replacement).unwrap_err().kind(),
-                ErrorKind::Io,
-                "event {fail_at}"
-            );
-            assert_eq!(
-                fs.write(node, 0, b"retry").unwrap_err().kind(),
-                ErrorKind::ReadOnly
-            );
-            let disk = fs.into_inner();
-            if fail_at == publish && !torn {
-                assert!(disk.pending.is_empty(), "published before the flush");
-            }
-            for (index, image) in disk.crash_images().into_iter().enumerate() {
-                let mut fs = ApfsFs::mount(device(image), MountOptions::new()).unwrap();
+        for image in [fixture::image(), fixture::macos_image()] {
+            let replacement = vec![0x5a; BLOCK * 2 + 31];
+            let new_disk = || FaultDevice::from_bytes(image.clone());
+            let mount_events = ApfsFs::mount_writable(new_disk(), MountOptions::new())
+                .unwrap()
+                .into_inner()
+                .events;
+            assert!(mount_events > 0);
+            let mut baseline = ApfsFs::mount_writable(new_disk(), MountOptions::new()).unwrap();
+            let node = baseline
+                .lookup(baseline.root(), Name::new("existing"))
+                .unwrap();
+            baseline.write(node, 0, &replacement).unwrap();
+            let events = baseline.into_inner().events;
+            // The last two events are the superblock write and its flush.
+            let publish = events - 2;
+            for (fail_at, torn) in
+                (mount_events..events).flat_map(|event| [(event, false), (event, true)])
+            {
+                let mut disk = new_disk();
+                disk.fail_at = Some(fail_at);
+                disk.torn = torn;
+                let mut fs = ApfsFs::mount_writable(disk, MountOptions::new()).unwrap();
                 let node = fs.lookup(fs.root(), Name::new("existing")).unwrap();
-                let len = fs.stat(node).unwrap().len() as usize;
-                let mut bytes = vec![0; len];
-                assert_eq!(fs.read(node, 0, &mut bytes).unwrap(), len);
-                if fail_at < publish || index == 0 {
-                    assert_eq!(bytes, fixture::ORIGINAL, "event {fail_at}, image {index}");
-                } else if fail_at > publish {
-                    assert!(bytes == replacement, "event {fail_at}, image {index}");
-                } else {
-                    assert!(
-                        bytes == fixture::ORIGINAL || bytes == replacement,
-                        "mixed transaction at event {fail_at}"
-                    );
+                assert_eq!(
+                    fs.write(node, 0, &replacement).unwrap_err().kind(),
+                    ErrorKind::Io,
+                    "event {fail_at}"
+                );
+                assert_eq!(
+                    fs.write(node, 0, b"retry").unwrap_err().kind(),
+                    ErrorKind::ReadOnly
+                );
+                let disk = fs.into_inner();
+                if fail_at == publish && !torn {
+                    assert!(disk.pending.is_empty(), "published before the flush");
+                }
+                for (index, image) in disk.crash_images().into_iter().enumerate() {
+                    let mut fs = ApfsFs::mount(device(image), MountOptions::new()).unwrap();
+                    let node = fs.lookup(fs.root(), Name::new("existing")).unwrap();
+                    let len = fs.stat(node).unwrap().len() as usize;
+                    let mut bytes = vec![0; len];
+                    assert_eq!(fs.read(node, 0, &mut bytes).unwrap(), len);
+                    if fail_at < publish || index == 0 {
+                        assert_eq!(bytes, fixture::ORIGINAL, "event {fail_at}, image {index}");
+                    } else if fail_at > publish {
+                        assert!(bytes == replacement, "event {fail_at}, image {index}");
+                    } else {
+                        assert!(
+                            bytes == fixture::ORIGINAL || bytes == replacement,
+                            "mixed transaction at event {fail_at}"
+                        );
+                    }
                 }
             }
         }
@@ -688,9 +828,10 @@ mod asynchronous {
     #[test]
     fn asynchronous_write_growth_and_reopen() {
         block_on(async {
-            let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new())
-                .await
-                .unwrap();
+            let mut fs =
+                ApfsFs::mount_writable(device(fixture::macos_image()), MountOptions::new())
+                    .await
+                    .unwrap();
             let root = fs.root();
             let node = fs
                 .create(root, Name::new("async"), &SetAttr::new())
