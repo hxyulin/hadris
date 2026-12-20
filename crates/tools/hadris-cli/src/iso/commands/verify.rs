@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use hadris_fs::sync::FileSystem;
 use hadris_fs::{FileType, NodeId};
 use hadris_iso::Namespace;
@@ -7,6 +7,7 @@ use hadris_iso_raw::{PathTableHeader, VolumeDescriptor};
 use super::super::args::VerifyArgs;
 
 use super::{View, list_dir, view};
+use crate::common::Negative;
 use crate::vfs::{WalkEvent, lossy_entries, walk_listed};
 
 struct Issues {
@@ -444,7 +445,7 @@ pub fn verify(args: VerifyArgs) -> Result<()> {
     if issues.errors.is_empty() {
         Ok(())
     } else {
-        Err(anyhow!("{} error(s) found", issues.errors.len()))
+        Err(Negative(format!("{} error(s) found", issues.errors.len())).into())
     }
 }
 

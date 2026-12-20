@@ -44,5 +44,5 @@ fn detect_lists_a_bridge_and_refuses_unknown_bytes() {
     let blank = temp.path().join("blank.img");
     std::fs::write(&blank, vec![0u8; 64 * 1024]).unwrap();
     let output = hadris().arg("detect").arg(&blank).output().unwrap();
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
 }

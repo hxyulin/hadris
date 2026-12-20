@@ -54,6 +54,19 @@ impl Target {
     }
 }
 
+/// The error of a command that ran to the end and found what it looks for
+/// missing or wrong, which exits with status 1 instead of 3.
+#[derive(Debug)]
+pub struct Negative(pub String);
+
+impl std::fmt::Display for Negative {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Negative {}
+
 /// The window of an image file a read command mounts.
 pub type Device = Partition<FileDevice>;
 

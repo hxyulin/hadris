@@ -54,6 +54,9 @@ Each published package owns its version and may be released independently.
 - **hadris-apfs:** `BTreeNode::fixed_entries` returns an empty value for an
   entry stored without one in a tree that allows it, instead of failing with
   `InputTooSmall`.
+- **hadris-cli:** A failed command exits with status 3 instead of 1. Status 1
+  now means that `verify` found a problem, `udf compare` found a difference or
+  `detect` recognized nothing. Invalid arguments still exit with 2.
 - **hadris-cli:** On Windows, CPIO extraction refuses absolute and
   drive-prefixed symlink targets.
 - The minimum supported Rust version is 1.89.0.

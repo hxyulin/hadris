@@ -45,6 +45,30 @@ fn bridge_compares_and_extracts() {
 }
 
 #[test]
+fn compare_exits_with_status_1_when_the_trees_differ() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("a.txt"), b"a").unwrap();
+    let image = temp.path().join("bridge.iso");
+    let created = hadris("udf")
+        .args(["bridge", "--rock-ridge", "-o"])
+        .arg(&image)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+
+    let mut bytes = std::fs::read(&image).unwrap();
+    let name = b"NM\x0a\x01\0a.txt";
+    let at = bytes.windows(name.len()).position(|w| w == name).unwrap();
+    bytes[at + 5] = b'b';
+    std::fs::write(&image, bytes).unwrap();
+    let output = hadris("udf").arg("compare").arg(&image).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+#[test]
 fn bridge_and_compare_a_wide_deep_unicode_tree() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");

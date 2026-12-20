@@ -66,7 +66,7 @@ fn main() {
     };
     if let Err(err) = result {
         eprintln!("Error: {err:#}");
-        std::process::exit(1);
+        std::process::exit(if err.is::<common::Negative>() { 1 } else { 3 });
     }
 }
 

@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use hadris::ImageFormat;
 use hadris::host::FileDevice;
+
+use crate::common::Negative;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -20,7 +22,7 @@ pub fn run(args: Args) -> Result<()> {
     let found = hadris::sync::detect(&mut dev)
         .with_context(|| format!("cannot read {}", args.image.display()))?;
     if found.first().is_none() {
-        bail!("no known format in {}", args.image.display());
+        return Err(Negative(format!("no known format in {}", args.image.display())).into());
     }
     for candidate in found.iter() {
         let name = name(candidate.format());

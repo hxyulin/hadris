@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::hash::Hasher;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use hadris_fs::sync::FileSystem;
 use hadris_fs::{DirCursor, FileType, MountError, MountOptions, NodeId, OpenMode, Resolve};
 use hadris_iso::Namespace;
@@ -15,7 +15,7 @@ use hadris_udf::sync::UdfFs;
 use hadris_udf::{UdfId, UdfOptions};
 
 use super::args::BridgeArgs;
-use crate::common::{Ancestors, build_time, print_warnings, read_source};
+use crate::common::{Ancestors, Negative, build_time, print_warnings, read_source};
 use crate::vfs::{read_open_file, with_node};
 
 /// Writes a bridge image of the host directory `args.source`: ISO 9660
@@ -80,7 +80,7 @@ pub fn compare(path: &Path) -> Result<()> {
         iso_contents.sort();
         udf_contents.sort();
         if iso_contents != udf_contents {
-            bail!("ISO and UDF namespaces differ");
+            return Err(Negative("ISO and UDF namespaces differ".into()).into());
         }
         iso_contents.len()
     } else {
@@ -90,7 +90,7 @@ pub fn compare(path: &Path) -> Result<()> {
                     eprintln!("  mismatch: {key}");
                 }
             }
-            bail!("ISO and UDF namespaces differ");
+            return Err(Negative("ISO and UDF namespaces differ".into()).into());
         }
         iso_nodes.len()
     };
