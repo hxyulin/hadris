@@ -132,6 +132,10 @@ Each published package owns its version and may be released independently.
 - **hadris-iso:** Rock Ridge symlink targets keep the `/` of empty
   components and of roots in the middle of a target, as Linux and
   libarchive read them: `.///file` no longer reads as `./file`.
+- **hadris-iso:** In the Rock Ridge tree, `read` fails with the same
+  `Corrupt` error as `open` for a file whose system use area or
+  continuation areas are malformed, such as a continuation area that loops.
+  `readdir` still lists the file.
 
 ## [3.0.0-rc.4] - 2026-11-22
 
