@@ -340,7 +340,6 @@ impl<D: BlockDevice> Container<D> {
             ));
         }
         if volume.flags != 1
-            || volume.optional_features != 0
             || volume.readonly_compatible_features != 0
             || volume.incompatible_features & !8 != 0
             || volume.number_snapshots != 0
@@ -349,6 +348,9 @@ impl<D: BlockDevice> Container<D> {
             return Err(unsupported(
                 "APFS write encrypted, sealed, snapshot or case-insensitive volume",
             ));
+        }
+        if volume.optional_features != 0 {
+            return Err(unsupported("APFS write volume optional features"));
         }
         let dc = nx.checkpoint_descriptor_area_block_count;
         let db = nx.checkpoint_data_area_block_count;

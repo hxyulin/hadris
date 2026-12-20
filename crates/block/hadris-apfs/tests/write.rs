@@ -413,6 +413,32 @@ mod sync {
     }
 
     #[test]
+    fn a_hole_larger_than_the_container_stays_writable() {
+        let largest = (1_u64 << 56) - BLOCK as u64;
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        let file = fs.create(root, Name::new("huge"), &SetAttr::new()).unwrap();
+        assert_eq!(
+            fs.truncate(file, largest + 1).unwrap_err().kind(),
+            ErrorKind::FileTooLarge
+        );
+        for len in [(fixture::BLOCK_COUNT as u64 + 1) * BLOCK as u64, largest] {
+            fs.truncate(file, len).unwrap();
+            fs = reopen(fs);
+            assert_eq!(fs.stat(file).unwrap().len(), len);
+            assert_eq!(fs.stat(file).unwrap().allocated(), 0);
+        }
+        fs.write(file, largest - 3, b"end").unwrap();
+        fs = reopen(fs);
+        let mut end = [0; 8];
+        assert_eq!(fs.read(file, largest - 3, &mut end).unwrap(), 3);
+        assert_eq!(&end[..3], b"end");
+        fs.truncate(file, 1).unwrap();
+        fs = reopen(fs);
+        fs.unlink(root, Name::new("huge")).unwrap();
+    }
+
+    #[test]
     fn inode_counters_follow_the_changes_made() {
         let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
         let root = fs.root();

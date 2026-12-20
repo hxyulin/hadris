@@ -205,9 +205,8 @@ impl ApfsOptions {
     /// Fills the volume with the files, directories and symbolic links of
     /// `root`, which must be a directory and becomes the volume's root
     /// directory, with its own mode, owner and flags. The container is built
-    /// in one pass, with every file stored in a single contiguous extent, so
-    /// it is not subject to the small mutation budget of a container that is
-    /// written to afterwards, and it can be as full as the container allows.
+    /// in one pass, with every file stored in a single contiguous extent, and
+    /// it can be as full as the container allows.
     /// A file built with [`ApfsNode::file_from`] is read from its source as
     /// the format writes it, so the tree holds no file's bytes.
     /// A format fails with `NoSpace` when the tree does not fit,
@@ -846,6 +845,41 @@ mod tests {
             let live = (plan.pool_start..plan.bitmap_start() + plan.used_chunks()).collect();
             assert!(parsed.holds_exactly(&live), "{size} blocks");
             assert_eq!(plan.pool.blocks, 3 * (plan.chunk_count + plan.pool.cibs));
+        }
+    }
+
+    #[test]
+    fn rotating_the_pool_never_reuses_a_current_slot() {
+        use crate::write::Pool as ParsedPool;
+        let options = ApfsOptions::new();
+        let size = 12_000 * BLOCKS_PER_CHUNK;
+        let plan = plan(&options, size);
+        assert_eq!(plan.pool.bitmap_size, 2);
+        let with_slots = |slots: u16| {
+            let mut spaceman = plan.spaceman();
+            w32(&mut spaceman, 164, u32::from(slots));
+            w16(&mut spaceman, 322, slots - 1);
+            let last = plan.pool.next_offset + usize::from(slots - 1) * 2;
+            w16(&mut spaceman, last, FREE_SLOT_END);
+            let pool = ParsedPool::parse::<()>(&spaceman, size);
+            (spaceman, pool)
+        };
+        assert!(with_slots(3).1.is_err());
+        let (mut spaceman, pool) = with_slots(4);
+        let mut pool = pool.unwrap();
+        for bitmap in &mut pool.bitmaps {
+            bitmap.bytes = vec![0; BLOCK];
+        }
+        let blocks = pool.blocks();
+        for _ in 0..5 {
+            let current = [pool.bitmap_block(0), pool.bitmap_block(1)];
+            pool.free(blocks.start);
+            pool.free(blocks.end - 1);
+            let mut writes = Vec::new();
+            pool.rotate(&mut spaceman, 2, &mut writes);
+            assert_eq!(writes.len(), 2);
+            assert!(writes.iter().all(|(block, _)| !current.contains(block)));
+            ParsedPool::parse::<()>(&spaceman, size).unwrap();
         }
     }
 

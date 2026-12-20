@@ -42,7 +42,7 @@ pub(crate) fn take<const N: usize>(data: &[u8], offset: usize) -> crate::Result<
     Ok(slice.try_into().expect("fixed-size slice"))
 }
 
-#[cfg(feature = "write")]
+#[cfg(all(feature = "write", any(feature = "sync", feature = "async")))]
 pub(crate) fn le_u16(data: &[u8], offset: usize) -> crate::Result<u16> {
     Ok(u16::from_le_bytes(take(data, offset)?))
 }

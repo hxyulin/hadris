@@ -147,6 +147,11 @@ fn every_kind_of_mutation_passes() {
         image.check("hollow");
         fs.write(hollow, 4 * GIB, b"far").unwrap();
         image.check("far write");
+        fs.unmount().unwrap();
+        fs = image.mount();
+        for name in ["file", "hollow"] {
+            fs.lookup(dir, Name::new(name)).unwrap();
+        }
         fs.truncate(file, 0).unwrap();
         image.check("emptied");
         let mode = SetAttr::new().with_permissions(Permissions::new(0o600));

@@ -326,9 +326,7 @@ impl Records {
                         || x.length == 0
                         || x.length % BLOCK as u64 != 0
                         || x.logical_address % BLOCK as u64 != 0
-                        || x.physical_block
-                            .checked_add(x.length / BLOCK as u64)
-                            .is_none_or(|end| end > blocks)
+                        || !x.fits_container(BLOCK as u64, blocks)
                     {
                         return Err(unsupported("APFS write encrypted or malformed extents"));
                     }
@@ -1178,7 +1176,7 @@ impl Pool {
             .is_none_or(|n| n != count)
             || count == 0
             || size != count.div_ceil(BLOCK as u64 * 8)
-            || slots <= size
+            || slots < size * 2
             || slots >= u64::from(FREE_SLOT_END)
             || start.checked_add(count).is_none_or(|end| end > block_count)
             || slots_start
@@ -1312,7 +1310,8 @@ impl Pool {
     }
 
     /// Moves every changed bitmap block to the oldest free slot, queues its
-    /// write and updates the space manager.
+    /// write and updates the space manager. There are at least twice as many
+    /// slots as bitmap blocks, so no slot released here is taken again.
     pub fn rotate(&mut self, sm: &mut [u8], xid: u64, writes: &mut Vec<(u64, Vec<u8>)>) {
         for index in 0..self.bitmaps.len() {
             if !self.bitmaps[index].dirty {
