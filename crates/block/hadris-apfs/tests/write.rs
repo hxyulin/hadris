@@ -150,17 +150,46 @@ mod sync {
     #[test]
     fn live_extent_marked_free_is_rejected_before_writing() {
         let mut image = fixture::image();
-        image[63 * BLOCK + 61 / 8] &= !(1 << (61 % 8));
-        let free = (fixture::BLOCK_COUNT - 72 + 1) as u64;
-        image[62 * BLOCK + 60..62 * BLOCK + 64].copy_from_slice(&(free as u32).to_le_bytes());
+        image[fixture::BITMAP * BLOCK + 61 / 8] &= !(1 << (61 % 8));
+        let free = (fixture::BLOCK_COUNT - fixture::USED + 1) as u64;
+        let cib = fixture::CIB * BLOCK;
+        image[cib + 60..cib + 64].copy_from_slice(&(free as u32).to_le_bytes());
         image[9 * BLOCK + 72..9 * BLOCK + 80].copy_from_slice(&free.to_le_bytes());
-        seal_block(&mut image, 62);
+        seal_block(&mut image, fixture::CIB);
         seal_block(&mut image, 9);
         let (error, device) = ApfsFs::mount_writable(device(image.clone()), MountOptions::new())
             .unwrap_err()
             .into_parts();
         assert_eq!(error.kind(), ErrorKind::Corrupt);
         assert_eq!(device.into_inner(), image);
+    }
+
+    #[test]
+    fn a_damaged_internal_pool_is_rejected_before_writing() {
+        let pool_bitmap = fixture::POOL_BITMAP * BLOCK;
+        let spaceman = 9 * BLOCK;
+        for (at, value, kind) in [
+            (pool_bitmap, 0b001, ErrorKind::Corrupt),
+            (pool_bitmap, 0b111, ErrorKind::Corrupt),
+            (spaceman + 152, 5, ErrorKind::Unsupported),
+            (spaceman + 320, 0, ErrorKind::Unsupported),
+            (spaceman + 322, 14, ErrorKind::Unsupported),
+            (spaceman + 328, 0xd0, ErrorKind::Unsupported),
+            (spaceman + 2528, 1, ErrorKind::Unsupported),
+            (spaceman + 2538, 1, ErrorKind::Unsupported),
+            (spaceman + 144, 2, ErrorKind::Unsupported),
+            (spaceman + 200, 1, ErrorKind::Unsupported),
+        ] {
+            let mut image = fixture::image();
+            image[at] = value;
+            seal_block(&mut image, 9);
+            let (error, device) =
+                ApfsFs::mount_writable(device(image.clone()), MountOptions::new())
+                    .unwrap_err()
+                    .into_parts();
+            assert_eq!(error.kind(), kind, "byte {at} set to {value}");
+            assert_eq!(device.into_inner(), image);
+        }
     }
 
     #[test]
@@ -180,10 +209,11 @@ mod sync {
     #[test]
     fn exhausted_allocation_leaves_the_current_checkpoint_unchanged() {
         let mut image = fixture::image();
-        image[63 * BLOCK..63 * BLOCK + fixture::BLOCK_COUNT / 8].fill(0xff);
-        image[62 * BLOCK + 60..62 * BLOCK + 64].fill(0);
+        let bitmap = fixture::BITMAP * BLOCK;
+        image[bitmap..bitmap + fixture::BLOCK_COUNT / 8].fill(0xff);
+        image[fixture::CIB * BLOCK + 60..fixture::CIB * BLOCK + 64].fill(0);
         image[9 * BLOCK + 72..9 * BLOCK + 80].fill(0);
-        seal_block(&mut image, 62);
+        seal_block(&mut image, fixture::CIB);
         seal_block(&mut image, 9);
         let mut fs = ApfsFs::mount_writable(device(image.clone()), MountOptions::new()).unwrap();
         let node = fs.lookup(fs.root(), Name::new("existing")).unwrap();
@@ -209,6 +239,8 @@ mod sync {
             .unwrap();
         baseline.write(node, 0, &replacement).unwrap();
         let events = baseline.into_inner().events;
+        // The last two events are the superblock write and its flush.
+        let publish = events - 2;
         for (fail_at, torn) in
             (mount_events..events).flat_map(|event| [(event, false), (event, true)])
         {
@@ -226,17 +258,27 @@ mod sync {
                 fs.write(node, 0, b"retry").unwrap_err().kind(),
                 ErrorKind::ReadOnly
             );
-            let mut disk = fs.into_inner();
-            disk.fail_at = None;
-            let mut fs = ApfsFs::mount(device(disk.bytes), MountOptions::new()).unwrap();
-            let node = fs.lookup(fs.root(), Name::new("existing")).unwrap();
-            let len = fs.stat(node).unwrap().len() as usize;
-            let mut bytes = vec![0; len];
-            assert_eq!(fs.read(node, 0, &mut bytes).unwrap(), len);
-            assert!(
-                bytes == fixture::ORIGINAL || bytes == replacement,
-                "mixed transaction at event {fail_at}"
-            );
+            let disk = fs.into_inner();
+            if fail_at == publish && !torn {
+                assert!(disk.pending.is_empty(), "published before the flush");
+            }
+            for (index, image) in disk.crash_images().into_iter().enumerate() {
+                let mut fs = ApfsFs::mount(device(image), MountOptions::new()).unwrap();
+                let node = fs.lookup(fs.root(), Name::new("existing")).unwrap();
+                let len = fs.stat(node).unwrap().len() as usize;
+                let mut bytes = vec![0; len];
+                assert_eq!(fs.read(node, 0, &mut bytes).unwrap(), len);
+                if fail_at < publish || index == 0 {
+                    assert_eq!(bytes, fixture::ORIGINAL, "event {fail_at}, image {index}");
+                } else if fail_at > publish {
+                    assert!(bytes == replacement, "event {fail_at}, image {index}");
+                } else {
+                    assert!(
+                        bytes == fixture::ORIGINAL || bytes == replacement,
+                        "mixed transaction at event {fail_at}"
+                    );
+                }
+            }
         }
     }
 
@@ -300,6 +342,177 @@ mod sync {
 
         fs.truncate(file, 0).unwrap();
         assert_eq!(fs.stat(file).unwrap().allocated(), 0);
+    }
+
+    /// The raw records of one kind that `id` owns.
+    fn raw_records(
+        fs: ApfsFs<MemDevice<Vec<u8>>>,
+        id: u64,
+        kind: u8,
+    ) -> (ApfsFs<MemDevice<Vec<u8>>>, Vec<Vec<u8>>) {
+        let mut container = fs.into_container();
+        let checkpoint = container.latest_superblock().unwrap();
+        let volume = container.volume_superblocks(&checkpoint).unwrap().remove(0);
+        let records = container
+            .filesystem_records(&volume, id, kind)
+            .unwrap()
+            .into_iter()
+            .map(|record| [record.key, record.value].concat())
+            .collect();
+        let fs = ApfsFs::mount_writable(container.into_inner(), MountOptions::new()).unwrap();
+        (fs, records)
+    }
+
+    fn u64_at(data: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn holes_are_recorded_as_unallocated_extents() {
+        let block = BLOCK as u64;
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        let file = fs
+            .create(root, Name::new("holes"), &SetAttr::new())
+            .unwrap();
+        fs.write(file, block * 2, b"middle").unwrap();
+        fs.truncate(file, block * 5 + 1).unwrap();
+        let (fs, extents) = raw_records(fs, file.get(), 8);
+        let layout: Vec<_> = extents
+            .iter()
+            .map(|e| (u64_at(e, 8), u64_at(e, 16), u64_at(e, 24) != 0))
+            .collect();
+        assert_eq!(
+            layout,
+            [
+                (0, block * 2, false),
+                (block * 2, block, true),
+                (block * 3, block * 3, false)
+            ]
+        );
+        let (mut fs, inode) = raw_records(fs, file.get(), 3);
+        let inode = &inode[0][8..];
+        assert_eq!(u64_at(inode, 48), 0x8200);
+        assert_eq!(u64_at(inode, inode.len() - 8), block * 5);
+        assert_eq!(&inode[104..108], &[13, 0x28, 8, 0]);
+
+        // Filling the holes makes the file ordinary again.
+        fs.write(file, 0, &vec![1; BLOCK * 6]).unwrap();
+        let (mut fs, inode) = raw_records(fs, file.get(), 3);
+        assert_eq!(u64_at(&inode[0][8..], 48), 0x8000);
+        fs.truncate(file, 0).unwrap();
+        fs.truncate(file, block * 3).unwrap();
+        let (fs, extents) = raw_records(fs, file.get(), 8);
+        assert_eq!(extents.len(), 1);
+        assert_eq!(u64_at(&extents[0], 24), 0);
+        let mut fs = reopen(fs);
+        assert_eq!(fs.stat(file).unwrap().allocated(), 0);
+        fs.forget(file, u64::MAX);
+        fs.unlink(root, Name::new("holes")).unwrap();
+        reopen(fs);
+    }
+
+    #[test]
+    fn a_hole_larger_than_the_container_stays_writable() {
+        let largest = (1_u64 << 56) - BLOCK as u64;
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        let file = fs.create(root, Name::new("huge"), &SetAttr::new()).unwrap();
+        assert_eq!(
+            fs.truncate(file, largest + 1).unwrap_err().kind(),
+            ErrorKind::FileTooLarge
+        );
+        for len in [(fixture::BLOCK_COUNT as u64 + 1) * BLOCK as u64, largest] {
+            fs.truncate(file, len).unwrap();
+            fs = reopen(fs);
+            assert_eq!(fs.stat(file).unwrap().len(), len);
+            assert_eq!(fs.stat(file).unwrap().allocated(), 0);
+        }
+        fs.write(file, largest - 3, b"end").unwrap();
+        fs = reopen(fs);
+        let mut end = [0; 8];
+        assert_eq!(fs.read(file, largest - 3, &mut end).unwrap(), 3);
+        assert_eq!(&end[..3], b"end");
+        fs.truncate(file, 1).unwrap();
+        fs = reopen(fs);
+        fs.unlink(root, Name::new("huge")).unwrap();
+    }
+
+    #[test]
+    fn inode_counters_follow_the_changes_made() {
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        let file = fs
+            .create(root, Name::new("counted"), &SetAttr::new())
+            .unwrap();
+        fs.write(file, 0, &[7; 100]).unwrap();
+        fs.write(file, 0, b"x").unwrap();
+        fs.truncate(file, 5000).unwrap();
+        fs.setattr(
+            file,
+            &SetAttr::new().with_permissions(Permissions::new(0o600)),
+        )
+        .unwrap();
+        fs.rename(
+            root,
+            Name::new("counted"),
+            root,
+            Name::new("count"),
+            RenameMode::Replace,
+        )
+        .unwrap();
+        let (fs, inode) = raw_records(fs, file.get(), 3);
+        let inode = &inode[0][8..];
+        let generation = u32::from_le_bytes(inode[64..68].try_into().unwrap());
+        assert_eq!(generation, 6);
+        // The stream follows three descriptors and the eight-byte name.
+        let stream = 96 + 3 * 4 + 8;
+        assert_eq!(u64_at(inode, stream), 5000);
+        assert_eq!(u64_at(inode, stream + 24), 101);
+        assert_eq!(u64_at(inode, stream + 32), 0);
+        drop(fs);
+    }
+
+    #[test]
+    fn unsupported_attributes_are_ignored_on_create_only() {
+        use hadris_fs::Attributes;
+        let hidden = SetAttr::new().with_attributes(Attributes::HIDDEN);
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        let file = fs.create(root, Name::new("f"), &hidden).unwrap();
+        fs.mkdir(root, Name::new("d"), &hidden).unwrap();
+        assert_eq!(
+            fs.setattr(file, &hidden).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        fs.setattr(file, &SetAttr::new()).unwrap();
+    }
+
+    #[test]
+    fn a_created_node_keeps_its_place_under_the_node_limit() {
+        let options = MountOptions::new().with_node_limit(2);
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), options).unwrap();
+        let root = fs.root();
+        let new = fs.create(root, Name::new("new"), &SetAttr::new()).unwrap();
+        assert_eq!(
+            fs.lookup(root, Name::new("existing")).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(fs.stat(new).unwrap().len(), 0);
+        fs.forget(new, 1);
+        fs.lookup(root, Name::new("existing")).unwrap();
+    }
+
+    #[test]
+    fn fsync_on_a_read_only_mount_ignores_the_node() {
+        let mut fs = ApfsFs::mount(device(fixture::image()), MountOptions::new()).unwrap();
+        let stale = hadris_fs::NodeId::new(9999).unwrap();
+        fs.fsync(stale).unwrap();
+        let mut fs = ApfsFs::mount_writable(fs.into_inner(), MountOptions::new()).unwrap();
+        assert_eq!(
+            fs.fsync(stale).unwrap_err().kind(),
+            ErrorKind::InvalidHandle
+        );
     }
 
     #[test]

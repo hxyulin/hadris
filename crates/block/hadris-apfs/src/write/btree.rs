@@ -423,11 +423,12 @@ mod tests {
     use crate::types::{BTreeInfo, BTreeNode};
     use alloc::vec;
 
-    fn allocator() -> impl FnMut() -> Result<(u64, u64)> {
+    fn allocator(physical: bool) -> impl FnMut() -> Result<(u64, u64)> {
         let mut oid = 10u64;
         move || {
             oid += 1;
-            Ok((oid, oid + 1000))
+            let block = oid + 1000;
+            Ok((if physical { block } else { oid }, block))
         }
     }
 
@@ -436,7 +437,12 @@ mod tests {
     }
 
     fn walk(tree: &BuiltTree, oid: u64, info: BTreeInfo, out: &mut Vec<OwnedEntry>) {
-        let block = tree.mappings.iter().find(|entry| entry.0 == oid).unwrap().1;
+        let physical = info.fixed.flags & 0x10 != 0;
+        let block = if physical {
+            oid
+        } else {
+            tree.mappings.iter().find(|entry| entry.0 == oid).unwrap().1
+        };
         let data = &tree.nodes.iter().find(|entry| entry.0 == block).unwrap().1;
         let node = BTreeNode::parse(data).unwrap();
         let records = if node.has_fixed_kv() {
@@ -462,7 +468,7 @@ mod tests {
         fixed: Option<(usize, usize)>,
         physical: bool,
     ) -> BuiltTree {
-        let tree = build(entries, 7, 14, physical, fixed, &mut allocator()).unwrap();
+        let tree = build(entries, 7, 14, physical, fixed, &mut allocator(physical)).unwrap();
         let node = root(&tree);
         let info = node.tree_info().unwrap();
         assert_eq!(info.key_count, entries.len() as u64);
@@ -553,11 +559,11 @@ mod tests {
             value: vec![2; 16],
         };
         assert_eq!(
-            build(&[], 1, 0, false, Some((0, 8)), &mut allocator()).unwrap_err(),
+            build(&[], 1, 0, false, Some((0, 8)), &mut allocator(false)).unwrap_err(),
             ApfsError::InvalidValue("B-tree fixed record size")
         );
         assert_eq!(
-            build(&[entry], 1, 0, false, Some((8, 8)), &mut allocator()).unwrap_err(),
+            build(&[entry], 1, 0, false, Some((8, 8)), &mut allocator(false)).unwrap_err(),
             ApfsError::InvalidValue("B-tree fixed record length")
         );
         let entry = OwnedEntry {
@@ -565,7 +571,7 @@ mod tests {
             value: Vec::new(),
         };
         assert_eq!(
-            build(&[entry], 1, 0, false, None, &mut allocator()).unwrap_err(),
+            build(&[entry], 1, 0, false, None, &mut allocator(false)).unwrap_err(),
             ApfsError::InvalidValue("B-tree record too large")
         );
         assert!(matches!(
@@ -583,7 +589,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            build(&entries, 1, 0, false, None, &mut allocator()).unwrap_err(),
+            build(&entries, 1, 0, false, None, &mut allocator(false)).unwrap_err(),
             ApfsError::InvalidValue("B-tree index keys prevent branching")
         );
         let mut fail = || Err(ApfsError::Unsupported("allocator failure"));

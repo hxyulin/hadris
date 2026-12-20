@@ -1,7 +1,7 @@
 io_transform! {
 use super::storage::BlockDevice;
 use crate::write::BLOCK;
-use crate::write::mkfs::{ApfsOptions, Formatted, Plan};
+use crate::write::mkfs::{ApfsOptions, FileData, Formatted, Plan};
 use crate::write::tree::Content;
 use alloc::vec;
 use hadris_fs::{ErrorKind, FsResult};
@@ -43,29 +43,34 @@ async fn zero<D: BlockDevice>(dev: &mut D, zeros: &[u8], first: u64, count: u64)
     Ok(())
 }
 
-/// Formats `dev` as an APFS container holding one empty, unencrypted,
-/// case-sensitive volume, and returns what it created.
+/// Formats `dev` as an APFS container holding one unencrypted, case-sensitive
+/// volume, and returns what it created.
 ///
 /// The container fills the device, rounded down to whole 4096-byte blocks,
 /// unless [`ApfsOptions::with_size`] asks for another size; a growable
 /// device is grown to the container's end. Pass a `hadris_storage`
-/// `Partition` to format a partition. The volume holds the root directory
-/// and the private directory APFS keeps beside it, and nothing else. Mount it
-/// with `ApfsFs::mount`, or with `ApfsFs::mount_writable` to add files.
+/// `Partition` to format a partition. The volume holds the files given to
+/// [`ApfsOptions::with_root`], or only an empty root directory. Mount it with
+/// `ApfsFs::mount`, or with `ApfsFs::mount_writable` to change it.
 ///
 /// Block 0 and the checkpoint areas are overwritten first, so no older
 /// container on the device survives, and the device is flushed before the new
 /// checkpoint is published and again after block 0 is written last. Space
-/// beyond the metadata is left as it is. A format that fails or is
-/// interrupted leaves a device that does not mount.
+/// beyond the metadata and file data is left as it is.
+///
+/// A format that fails validation writes nothing, so an older container stays
+/// intact. One that fails or is interrupted later leaves the old container if
+/// nothing reached the device, or a device that does not mount. If the last
+/// write or flush fails, the complete new container may mount instead.
 ///
 /// # Errors
 ///
 /// Fails with [`ErrorKind::InvalidInput`] for a label or time that is out of
 /// range or a size that is not a multiple of 4096, with
-/// [`ErrorKind::NoSpace`] when the device is too small for the container,
+/// [`ErrorKind::NoSpace`] when the container is smaller than 1 MiB or does not
+/// fit on the device,
 /// with [`ErrorKind::LimitExceeded`] when the container is larger than the
-/// space manager layout holds (about 3 TiB), with [`ErrorKind::Unsupported`]
+/// space manager layout holds (about 2.8 TiB), with [`ErrorKind::Unsupported`]
 /// when the device's blocks are not 512, 1024, 2048 or 4096 bytes or its
 /// physical blocks are larger than 4096 bytes, and with
 /// [`ErrorKind::ReadOnly`] when it refuses writes. Nothing is written unless
@@ -109,7 +114,7 @@ pub async fn format<D: BlockDevice>(dev: &mut D, options: &ApfsOptions) -> FsRes
     for (block, data) in &blocks {
         put(dev, *block, data).await?;
     }
-    for (block, len, content) in plan.data(options) {
+    for &FileData { block, len, content } in plan.files() {
         if content.len() != len {
             return Err(ErrorKind::Corrupt.into());
         }
@@ -131,11 +136,6 @@ pub async fn format<D: BlockDevice>(dev: &mut D, options: &ApfsOptions) -> FsRes
             at += want.div_ceil(BLOCK) as u64;
         }
     }
-    let live = plan.used_chunks();
-    for chunk in 0..live {
-        put(dev, plan.bitmap_start + chunk, &plan.bitmap(chunk)).await?;
-    }
-    zero(dev, &zeros, plan.bitmap_start + live, plan.chunk_count - live).await?;
     dev.flush().await?;
 
     let superblock = plan.superblock();

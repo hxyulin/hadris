@@ -196,17 +196,26 @@ impl Nodes {
         Error::new(ErrorKind::Corrupt, reason)
     }
 
+    fn cached(&self, node: u64) -> bool {
+        self.inodes.contains_key(&node) || self.damaged.contains_key(&node)
+    }
+
+    /// How many nodes count against `limit`: those with records held and
+    /// those only pinned.
+    fn held(&self) -> usize {
+        let pinned = self.pins.keys().filter(|id| !self.cached(**id)).count();
+        self.inodes.len() + self.damaged.len() + pinned
+    }
+
     /// Fails with `LimitExceeded` when reading a node's records would hold
-    /// more nodes than `limit` allows.
+    /// more nodes than `limit` allows. A pinned node already has its place.
     fn reserve<E>(&mut self, node: u64) -> FsResult<(), E> {
         self.touch(node);
-        if self.inodes.contains_key(&node) || self.damaged.contains_key(&node) {
+        if self.cached(node) || self.pins.contains_key(&node) {
             return Ok(());
         }
         match self.limit {
-            Some(limit) if self.inodes.len() + self.damaged.len() >= limit => {
-                Err(ErrorKind::LimitExceeded.into())
-            }
+            Some(limit) if self.held() >= limit => Err(ErrorKind::LimitExceeded.into()),
             _ => Ok(()),
         }
     }
@@ -1201,19 +1210,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         let Some(limit) = self.nodes.limit else {
             return Ok(());
         };
-        let cached = |node: &u64| {
-            self.nodes.inodes.contains_key(node) || self.nodes.damaged.contains_key(node)
-        };
-        let active = self.nodes.pins.iter()
-            .filter(|(node, pins)| (pins.lookups != 0 || pins.opens != 0) && !cached(node))
-            .count();
-        let root = self.root().get();
-        let root_missing = usize::from(!cached(&root));
-        let held = self.nodes.inodes.len()
-            .checked_add(self.nodes.damaged.len())
-            .and_then(|count| count.checked_add(active))
-            .and_then(|count| count.checked_add(root_missing))
-            .ok_or(ErrorKind::LimitExceeded)?;
+        let held = self.nodes.held() + usize::from(!self.nodes.cached(self.root().get()));
         if held >= limit {
             return Err(ErrorKind::LimitExceeded.into());
         }
@@ -1321,12 +1318,16 @@ impl<D: BlockDevice> ApfsFs<D> {
         Ok(())
     }
 
-    /// Flushes a node's already-published checkpoint and the device.
+    /// Flushes a node's already-published checkpoint and the device. A
+    /// read-only mount has nothing to flush and does not look at the node.
     ///
     /// # Errors
     ///
     /// Returns any inode lookup or device flush error.
     pub async fn fsync(&mut self, node: NodeId) -> FsResult<(), D::Error> {
+        if !self.writable {
+            return Ok(());
+        }
         self.inode(node).await?;
         self.sync().await
     }
@@ -1346,7 +1347,8 @@ impl<D: BlockDevice> ApfsFs<D> {
         Ok(node)
     }
 
-    /// Creates and pins an empty file.
+    /// Creates and pins an empty file. Attributes APFS cannot store are
+    /// ignored.
     ///
     /// # Errors
     ///

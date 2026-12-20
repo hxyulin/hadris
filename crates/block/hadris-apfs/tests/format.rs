@@ -154,7 +154,10 @@ mod sync {
                 ApfsOptions::new().with_size(SIZE as u64 * 2),
                 ErrorKind::NoSpace,
             ),
-            (ApfsOptions::new().with_size(4096 * 10), ErrorKind::NoSpace),
+            (
+                ApfsOptions::new().with_size((1 << 20) - 4096),
+                ErrorKind::NoSpace,
+            ),
         ];
         for (options, kind) in cases {
             let mut dev = device(untouched.clone(), 4096);
@@ -181,28 +184,37 @@ mod sync {
     fn an_interrupted_format_never_leaves_a_hybrid_container() {
         use crate::write_fault::FaultDevice;
         let old = fixture::image();
+        let payload = pattern(BLOCK * 3 + 5);
+        let mut root = ApfsNode::directory();
+        root.add("fresh", ApfsNode::file(payload.clone())).unwrap();
+        let options = ApfsOptions::new()
+            .with_volume_uuid([0x42; 16])
+            .with_root(root);
         let mut probe = FaultDevice::from_bytes(old.clone());
-        format(&mut probe, &ApfsOptions::new()).unwrap();
+        let formatted = format(&mut probe, &options).unwrap();
         let (mut untouched, mut unmountable, mut complete) = (0, 0, 0);
         for (fail_at, torn) in (0..probe.events).flat_map(|event| [(event, false), (event, true)]) {
             let mut disk = FaultDevice::from_bytes(old.clone());
             disk.fail_at = Some(fail_at);
             disk.torn = torn;
-            let error = format(&mut disk, &ApfsOptions::new()).unwrap_err();
+            let error = format(&mut disk, &options).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Io, "event {fail_at}");
-            let bytes = disk.bytes;
-            if bytes == old {
-                untouched += 1;
-                continue;
-            }
-            match ApfsFs::mount(device(bytes, 4096), MountOptions::new()) {
-                Err(_) => unmountable += 1,
-                Ok(mut fs) => {
-                    assert!(
-                        names(&mut fs).is_empty(),
-                        "hybrid container at event {fail_at}, torn {torn}"
-                    );
-                    complete += 1;
+            for bytes in [disk.bytes, disk.flushed] {
+                if bytes == old {
+                    untouched += 1;
+                    continue;
+                }
+                match ApfsFs::mount(device(bytes, 4096), MountOptions::new()) {
+                    Err(_) => unmountable += 1,
+                    Ok(mut fs) => {
+                        assert_eq!(fs.volume_superblock().volume_id, formatted.volume_uuid);
+                        assert_eq!(names(&mut fs), vec![b"fresh".to_vec()]);
+                        assert!(
+                            read_all(&mut fs, &["fresh"]) == payload,
+                            "hybrid container at event {fail_at}, torn {torn}"
+                        );
+                        complete += 1;
+                    }
                 }
             }
         }
@@ -232,14 +244,13 @@ mod sync {
         }
         let path =
             std::env::temp_dir().join(format!("hadris-apfs-format-{}.img", std::process::id()));
-        let _cleanup = Cleanup(path.clone());
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&path)
             .unwrap();
+        let _cleanup = Cleanup(path.clone());
         let mut dev = FileDevice::new(file).unwrap();
         let formatted = format(&mut dev, &ApfsOptions::new().with_size(8 << 20)).unwrap();
         drop(dev);

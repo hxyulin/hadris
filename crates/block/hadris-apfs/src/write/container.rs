@@ -2,7 +2,7 @@ io_transform! {
 use super::Container;
 use super::super::storage::BlockDevice;
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     vec,
     vec::Vec,
 };
@@ -13,8 +13,9 @@ use crate::types::{
 };
 use crate::types::{le_u32, le_u64};
 use crate::write::{
-    self, Allocation, AllocationChunk, BLOCK, CibBlock, Records, WriteOperation, WriteState,
-    extent_ref, object, omap, omap_entry, seal, unsupported, w32, w64,
+    self, Allocation, AllocationChunk, BLOCK, CibBlock, MAX_FILE_SIZE, Pool, Records,
+    WriteOperation, WriteState, extent_ref, object, omap, omap_entry, record_writer, seal,
+    unsupported, w32, w64,
 };
 use hadris_fs::{Error, ErrorKind, FsResult};
 use hadris_storage::BlockIndex;
@@ -339,7 +340,6 @@ impl<D: BlockDevice> Container<D> {
             ));
         }
         if volume.flags != 1
-            || volume.optional_features != 0
             || volume.readonly_compatible_features != 0
             || volume.incompatible_features & !8 != 0
             || volume.number_snapshots != 0
@@ -348,6 +348,9 @@ impl<D: BlockDevice> Container<D> {
             return Err(unsupported(
                 "APFS write encrypted, sealed, snapshot or case-insensitive volume",
             ));
+        }
+        if volume.optional_features != 0 {
+            return Err(unsupported("APFS write volume optional features"));
         }
         let dc = nx.checkpoint_descriptor_area_block_count;
         let db = nx.checkpoint_data_area_block_count;
@@ -432,6 +435,7 @@ impl<D: BlockDevice> Container<D> {
             .find(|m| m.container_identifier == nx.reaper_oid && m.object_type == 0x8000_0011)
             .ok_or_else(|| unsupported("APFS write reaper checkpoint mapping"))?;
         let mut live = BTreeSet::new();
+        let mut pool_live = BTreeSet::new();
         let sm = self
             .checked_object(
                 sm_mapping.address,
@@ -450,8 +454,12 @@ impl<D: BlockDevice> Container<D> {
                 &mut live,
             )
             .await?;
-        if !zero(&sm[96..264])
-            || !zero(&sm[266..336])
+        if !zero(&sm[96..128])
+            || !zero(&sm[132..144])
+            || le_u32(&sm, 144)? & !1 != 0
+            || !zero(&sm[184..224])
+            || !zero(&sm[226..264])
+            || !zero(&sm[266..320])
             || !zero(&sm[344..2520])
             || le_u32(&sm, 336)? != 1
             || le_u32(&sm, 340)? != 2520
@@ -461,13 +469,13 @@ impl<D: BlockDevice> Container<D> {
             || le_u32(&sm, 44)? != (BLOCK as u32 - 40) / 8
         {
             return Err(unsupported(
-                "APFS write spaceman internal pool, free queues or allocation zones",
+                "APFS write spaceman free queues, reserves or allocation zones",
             ));
         }
         if !zero(&reaper[48..64])
             || !zero(&reaper[68..108])
             || !zero(&reaper[112..])
-            || le_u64(&reaper, 32)? != le_u64(&reaper, 40)?
+            || le_u64(&reaper, 40)?.checked_add(1) != Some(le_u64(&reaper, 32)?)
             || le_u32(&reaper, 64)? & !1 != 0
         {
             return Err(unsupported("APFS write pending reaper work"));
@@ -478,6 +486,11 @@ impl<D: BlockDevice> Container<D> {
             || summary.main_device.address_offset < 2520
         {
             return Err(unsupported("APFS write spaceman device layout"));
+        }
+        let mut pool = Pool::parse(&sm, nx.block_count)?;
+        for index in 0..pool.bitmaps.len() {
+            let block = pool.bitmap_block(index);
+            pool.bitmaps[index].bytes = self.read_apfs_block_vec(block).await?;
         }
         let mut cibs = Vec::new();
         let mut chunks = Vec::new();
@@ -490,7 +503,7 @@ impl<D: BlockDevice> Container<D> {
                     address,
                     0x4000_0007,
                     nx.object.transaction_identifier,
-                    &mut live,
+                    &mut pool_live,
                 )
                 .await?;
             let cib_index = cibs.len();
@@ -498,9 +511,7 @@ impl<D: BlockDevice> Container<D> {
                 return Err(ErrorKind::Corrupt.into());
             }
             let first_chunk = chunks.len();
-            let parsed_chunks = crate::types::parse_chunk_info_block(&b)?;
-            let chunk_count = parsed_chunks.len();
-            for ci in parsed_chunks.into_iter() {
+            for ci in crate::types::parse_chunk_info_block(&b)? {
                 if ci.address != start
                     || ci.block_count == 0
                     || ci.block_count > BLOCK as u32 * 8
@@ -517,7 +528,7 @@ impl<D: BlockDevice> Container<D> {
                     }
                     vec![0; BLOCK]
                 } else {
-                    if !live.insert(ci.bitmap_address) {
+                    if !pool_live.insert(ci.bitmap_address) {
                         return Err(ErrorKind::Corrupt.into());
                     }
                     self.read_apfs_block_vec(ci.bitmap_address).await?
@@ -546,7 +557,6 @@ impl<D: BlockDevice> Container<D> {
                 block: address,
                 bytes: b,
                 first_chunk,
-                chunk_count,
             });
         }
         if start != nx.block_count
@@ -554,6 +564,12 @@ impl<D: BlockDevice> Container<D> {
             || le_u64(&sm, 56)? != chunks.len() as u64
         {
             return Err(ErrorKind::Corrupt.into());
+        }
+        if !pool.holds_exactly(&pool_live) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "APFS internal pool bitmap does not match its blocks",
+            ));
         }
         let allocation = Allocation {
             chunks,
@@ -593,7 +609,10 @@ impl<D: BlockDevice> Container<D> {
             return Err(ErrorKind::Busy.into());
         }
         if !zero(&vb[72..88])
-            || !zero(&vb[96..116])
+            || !(zero(&vb[96..116])
+                || (le_u32(&vb, 96)? == 5
+                    && le_u32(&vb, 100)? == 0
+                    && le_u32(&vb, 104)? == 6))
             || !zero(&vb[160..176])
             || le_u64(&vb, 208)? != 0
             || !zero(&vb[964..1064])
@@ -605,7 +624,8 @@ impl<D: BlockDevice> Container<D> {
                 "APFS write volume extensions, roles or reserves",
             ));
         }
-        let mut volume_meta_blocks = vec![v.address];
+        container_meta_blocks.push(v.address);
+        let mut volume_meta_blocks = Vec::new();
         let (_, ventries) = self
             .write_map(
                 volume.object_map_oid,
@@ -687,44 +707,54 @@ impl<D: BlockDevice> Container<D> {
         {
             return Err(unsupported("APFS write snapshot metadata"));
         }
-        for &block in &live {
-            if block != sm_mapping.address
-                && block != reap_mapping.address
-                && (block == 0
-                    || (base..base + u64::from(dc)).contains(&block)
-                    || (data..data + u64::from(db)).contains(&block))
+        let reserved = [
+            0..1,
+            base..base + u64::from(dc),
+            data..data + u64::from(db),
+            pool.slots(),
+            pool.blocks(),
+        ];
+        let is_reserved = |block: u64| reserved.iter().any(|range| range.contains(&block));
+        for (index, range) in reserved.iter().enumerate() {
+            if reserved[..index]
+                .iter()
+                .any(|other| range.start < other.end && other.start < range.end)
             {
                 return Err(Error::new(
                     ErrorKind::Corrupt,
-                    "APFS metadata overlaps checkpoint rings",
+                    "APFS reserved areas overlap",
                 ));
             }
         }
-        for block in core::iter::once(0)
-            .chain(base..base + u64::from(dc))
-            .chain(data..data + u64::from(db))
+        live.remove(&sm_mapping.address);
+        live.remove(&reap_mapping.address);
+        if live.iter().copied().any(is_reserved) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "APFS metadata overlaps a reserved area",
+            ));
+        }
+        if reserved
+            .iter()
+            .cloned()
+            .flatten()
             .chain(live.iter().copied())
+            .any(|block| !allocation.allocated(block))
         {
-            if !allocation.allocated(block) {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "APFS live metadata marked free",
-                ));
-            }
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "APFS live metadata marked free",
+            ));
         }
         for e in &extents {
-            for block in e.physical_block..e.physical_block + e.length / BLOCK as u64 {
-                if !allocation.allocated(block)
-                    || live.contains(&block)
-                    || block == 0
-                    || (base..base + u64::from(dc)).contains(&block)
-                    || (data..data + u64::from(db)).contains(&block)
-                {
-                    return Err(Error::new(
-                        ErrorKind::Corrupt,
-                        "APFS file extent allocation overlaps metadata",
-                    ));
-                }
+            let end = e.physical_block + e.length / BLOCK as u64;
+            if (e.physical_block..end)
+                .any(|block| !allocation.allocated(block) || live.contains(&block) || is_reserved(block))
+            {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "APFS file extent allocation overlaps metadata",
+                ));
             }
         }
         let (mut files, mut directories, mut symlinks) = (0u64, 0u64, 0u64);
@@ -748,6 +778,7 @@ impl<D: BlockDevice> Container<D> {
             sm,
             reaper,
             allocation,
+            pool,
             records,
             cibs,
             extents,
@@ -783,7 +814,7 @@ impl<D: BlockDevice> Container<D> {
             }
             .into());
         }
-        if new_len > 0x00ff_ffff_ffff_ffff {
+        if new_len > MAX_FILE_SIZE {
             return Err(ErrorKind::FileTooLarge.into());
         }
         let old_len = inode.data_stream_size.unwrap_or(0);
@@ -918,7 +949,10 @@ impl<D: BlockDevice> Container<D> {
                 merged.push(e);
             }
         }
-        state.records.replace_extents::<D::Error>(node, new_len, &merged)?;
+        let written = write.map_or(0, |(_, data)| data.len() as u64);
+        state
+            .records
+            .replace_extents::<D::Error>(node, new_len, written, &merged)?;
         state.records.touch_inode::<D::Error>(node, now)?;
         state.extents.splice(first..end, merged);
         Ok(StagedFile { allocated, freed })
@@ -1044,9 +1078,8 @@ impl<D: BlockDevice> Container<D> {
         let vb = state.allocation.allocate().map_err(write_error)?;
 
         let mut new_volume_meta = Vec::with_capacity(
-            fst.nodes.len() + ext.nodes.len() + vm_tree.nodes.len() + 2,
+            fst.nodes.len() + ext.nodes.len() + vm_tree.nodes.len() + 1,
         );
-        new_volume_meta.push(vb);
         new_volume_meta.push(vm);
         new_volume_meta.extend(fst.nodes.iter().map(|(b, _)| *b));
         new_volume_meta.extend(ext.nodes.iter().map(|(b, _)| *b));
@@ -1087,8 +1120,7 @@ impl<D: BlockDevice> Container<D> {
         w64(&mut state.volume, 224, total_alloced);
         w64(&mut state.volume, 232, total_freed);
         w64(&mut state.volume, 256, now);
-        w64(&mut state.volume, 352, now);
-        w64(&mut state.volume, 360, xid);
+        record_writer(&mut state.volume, now, xid);
         seal(&mut state.volume);
         let new_volume = VolumeSuperblock::parse(&state.volume)?;
         writes.push((vb, state.volume.clone()));
@@ -1103,7 +1135,8 @@ impl<D: BlockDevice> Container<D> {
         )
         .map_err(write_error)?;
         let cm = state.allocation.allocate().map_err(write_error)?;
-        let mut new_container_meta = Vec::with_capacity(cm_tree.nodes.len() + 1);
+        let mut new_container_meta = Vec::with_capacity(cm_tree.nodes.len() + 2);
+        new_container_meta.push(vb);
         new_container_meta.push(cm);
         new_container_meta.extend(cm_tree.nodes.iter().map(|(b, _)| *b));
         writes.extend(cm_tree.nodes);
@@ -1117,87 +1150,48 @@ impl<D: BlockDevice> Container<D> {
             to_free.push((b, 1));
         }
 
-        let mut dirty_chunks = core::mem::take(&mut state.allocation.dirty_chunks);
-        for &(start, count) in &to_free {
-            state
-                .allocation
-                .mark_dirty_range(start, count, &mut dirty_chunks);
-        }
-
-        let mut new_bitmaps: BTreeMap<usize, u64> = BTreeMap::new();
-        let mut new_cibs: BTreeMap<usize, u64> = BTreeMap::new();
-        let mut dirty_cibs: BTreeSet<usize> = BTreeSet::new();
-
-        loop {
-            let pending_chunks: Vec<usize> = dirty_chunks
-                .iter()
-                .copied()
-                .filter(|idx| !new_bitmaps.contains_key(idx))
-                .collect();
-            let pending_cibs: Vec<usize> = dirty_cibs
-                .iter()
-                .copied()
-                .filter(|idx| !new_cibs.contains_key(idx))
-                .collect();
-            if pending_chunks.is_empty() && pending_cibs.is_empty() {
-                break;
-            }
-            for chunk_idx in pending_chunks {
-                let b = state.allocation.allocate().map_err(write_error)?;
-                new_bitmaps.insert(chunk_idx, b);
-                dirty_cibs.insert(state.allocation.chunks[chunk_idx].cib_index);
-                let old_bm = state.allocation.chunks[chunk_idx].bitmap_block;
-                if old_bm != 0 {
-                    to_free.push((old_bm, 1));
-                    if let Some(c) = state.allocation.chunk_for(old_bm) {
-                        dirty_chunks.insert(c);
-                    }
-                }
-                dirty_chunks.extend(state.allocation.dirty_chunks.iter().copied());
-            }
-            for cib_idx in pending_cibs {
-                let b = state.allocation.allocate().map_err(write_error)?;
-                new_cibs.insert(cib_idx, b);
-                let old_cib = state.cibs[cib_idx].block;
-                to_free.push((old_cib, 1));
-                if let Some(c) = state.allocation.chunk_for(old_cib) {
-                    dirty_chunks.insert(c);
-                }
-                dirty_chunks.extend(state.allocation.dirty_chunks.iter().copied());
-            }
-        }
-
         for (start, count) in to_free {
             state.allocation.free_range(start, count);
         }
-        state.allocation.dirty_chunks.clear();
 
-        for (&chunk_idx, &new_bm) in &new_bitmaps {
-            state.allocation.chunks[chunk_idx].bitmap_block = new_bm;
-            writes.push((new_bm, state.allocation.chunks[chunk_idx].bitmap.clone()));
+        // Bitmaps and chunk-info blocks live in the internal pool, so moving
+        // them does not change the bitmaps being written.
+        let dirty_chunks = core::mem::take(&mut state.allocation.dirty_chunks);
+        let dirty_cibs: BTreeSet<usize> = dirty_chunks
+            .iter()
+            .map(|&chunk| state.allocation.chunks[chunk].cib_index)
+            .collect();
+        let mut old_pool_blocks = Vec::with_capacity(dirty_chunks.len() + dirty_cibs.len());
+        for &index in &dirty_chunks {
+            let block = state.pool.allocate().map_err(write_error)?;
+            let chunk = &mut state.allocation.chunks[index];
+            old_pool_blocks.push(chunk.bitmap_block);
+            chunk.bitmap_block = block;
+            writes.push((block, chunk.bitmap.clone()));
+            let cib = &mut state.cibs[chunk.cib_index];
+            let at = 40 + (index - cib.first_chunk) * 32;
+            w64(&mut cib.bytes, at, xid);
+            w32(&mut cib.bytes, at + 20, chunk.free_count);
+            w64(&mut cib.bytes, at + 24, block);
         }
-
-        let sm_cib_addr = le_u32(&state.sm, 80)? as usize;
-        for (&cib_idx, &new_cib) in &new_cibs {
-            let cib = &mut state.cibs[cib_idx];
-            cib.block = new_cib;
-            w64(&mut cib.bytes, 8, new_cib);
+        let cib_addresses = le_u32(&state.sm, 80)? as usize;
+        for &index in &dirty_cibs {
+            let block = state.pool.allocate().map_err(write_error)?;
+            let cib = &mut state.cibs[index];
+            old_pool_blocks.push(cib.block);
+            cib.block = block;
+            w64(&mut cib.bytes, 8, block);
             w64(&mut cib.bytes, 16, xid);
-            for slot in 0..cib.chunk_count {
-                let chunk_idx = cib.first_chunk + slot;
-                if !dirty_chunks.contains(&chunk_idx) {
-                    continue;
-                }
-                let c = &state.allocation.chunks[chunk_idx];
-                let at = 40 + slot * 32;
-                w64(&mut cib.bytes, at, xid);
-                w32(&mut cib.bytes, at + 20, c.free_count);
-                w64(&mut cib.bytes, at + 24, c.bitmap_block);
-            }
             seal(&mut cib.bytes);
-            writes.push((new_cib, cib.bytes.clone()));
-            w64(&mut state.sm, sm_cib_addr + cib_idx * 8, new_cib);
+            writes.push((block, cib.bytes.clone()));
+            w64(&mut state.sm, cib_addresses + index * 8, block);
         }
+        for block in old_pool_blocks {
+            if block != 0 {
+                state.pool.free(block);
+            }
+        }
+        state.pool.rotate(&mut state.sm, xid, &mut writes);
 
         w64(&mut state.sm, 16, xid);
         w64(&mut state.sm, 72, state.allocation.free);

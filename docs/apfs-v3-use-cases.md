@@ -44,7 +44,7 @@ can write. Mutations and writable opens are refused before reaching the device.
 With `write`, `mount_writable` and `mount_volume_writable` explicitly enable
 experimental mutations of supported single-volume, unencrypted images.
 See the [write scope](../crates/block/hadris-apfs/README.md#experimental-writes)
-for allocation retention, checkpoint publication and unsupported features.
+for space reclamation, checkpoint publication and unsupported features.
 Directory listings do not expose `.` or `..`; generic path helpers implement
 those components. Directory cursors advance deterministically, hard links refer
 to the same inode, metadata reflects on-disk types and times, and reads at or past

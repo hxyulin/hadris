@@ -115,12 +115,13 @@ writable mounts of the same image will overwrite each other's checkpoints).
 The supported layout is deliberately narrow: one unencrypted, case-sensitive
 volume with 4096-byte APFS blocks, plain or normalization-hashed directory
 keys, ordinary files (including sparse files), directories, BSD inode flags, and
-embedded symlink targets. Images made by the out-of-tree XNU `tools/mkapfs`
-implementation are supported. Existing snapshots, clones/shared streams, hard
+embedded symlink targets. Containers made by `format` are supported. Existing snapshots, clones/shared streams, hard
 links, compressed files, encryption/sealing, Fusion, additional extended
-attributes, volume roles or reserves, and active space-manager internal pools,
-free queues or allocation zones are rejected before writing. This is not a
-general macOS-volume writer.
+attributes, volume roles or reserves, and space managers without an internal
+pool or with queued free blocks or allocation zones are rejected before
+writing. This is not a general macOS-volume writer: volumes made by macOS are
+rejected, because they set a volume feature flag (`0x2`) and queue freed
+blocks.
 
 Supported mutations are `create`, `mkdir`, `write` (with sparse growth),
 `truncate`, `unlink`, `rmdir`, `rename`, and `setattr` for permissions,
@@ -132,9 +133,10 @@ and no longer than 255 bytes.
 Each mutation caches validated container/volume state at mount time, copies
 changed data blocks (avoiding read-modify-write for full-block overwrites) and
 rebuilds the filesystem, extent-reference and object-map trees on free blocks.
-Only dirty allocation bitmaps and chunk-info blocks are copied and rewritten,
-and superseded blocks from the previous checkpoint are reclaimed in the new
-bitmaps after all allocations for the transaction succeed. Contiguous writes are
+Only dirty allocation bitmaps and chunk-info blocks are rewritten, each to a
+free block of the space manager's internal pool, whose own bitmap moves through
+a ring of slots. Superseded blocks from the previous checkpoint are reclaimed in
+the new bitmaps after all allocations for the transaction succeed. Contiguous writes are
 coalesced, inactive checkpoint-data and descriptor slots are written, the device
 is flushed, a checksummed container superblock is published, and the device is
 flushed again. The previous checkpoint is untouched until publication. An I/O
@@ -144,19 +146,19 @@ can mean the new checkpoint reached disk despite the error. Do not retry a
 mutation blindly.
 
 Persistence, rotating checkpoints, interrupted/torn writes and async
-cancellation are covered by regression tests. A modified `mkapfs` image was
-also mounted with the independent `apfs-fuse` reader, checking file bytes and
-Unicode names. Apple `fsck_apfs` and native macOS write interoperability have
-not been qualified.
+cancellation are covered by regression tests. On macOS the tests also run
+Apple's `fsck_apfs -n` on image files after each kind of mutation and during
+240 mixed transactions with remounts, and it reports no errors or warnings.
+Mounting a written image with macOS itself has not been qualified.
 
 ## Creating a container
 
 With `write`, `sync::format` and `async_::format` turn a writable block device
-into a new APFS container holding one empty, unencrypted, case-sensitive
-volume. Mount the result with `ApfsFs::mount`, or with `ApfsFs::mount_writable`
+into a new APFS container holding one unencrypted, case-sensitive volume,
+empty unless the options give it files. Mount the result with `ApfsFs::mount`, or with `ApfsFs::mount_writable`
 to add files.
 
-```text
+```rust,ignore
 let mut device = FileDevice::new(file)?;
 let options = ApfsOptions::new().with_label("Data").with_size(64 << 20);
 let formatted = format(&mut device, &options)?;
@@ -166,11 +168,11 @@ let fs = ApfsFs::mount_writable(device, MountOptions::new())?;
 The container fills the device, rounded down to whole 4096-byte blocks, unless
 `ApfsOptions::with_size` asks for another size; a device that grows when
 written, such as a host file, is grown to fit. The device's blocks may be 512,
-1024, 2048 or 4096 bytes and give the same container. The layout follows the
-out-of-tree `mkapfs` writer: an 8-block checkpoint descriptor area, a 52-block
-checkpoint data area, then the space manager, object maps and trees, with the
+1024, 2048 or 4096 bytes and give the same container. The layout is an 8-block
+checkpoint descriptor area, a 52-block checkpoint data area, the internal pool
+with its ring of bitmap slots, then file data, trees and object maps, with the
 root directory and the private directory APFS keeps beside it. A container
-can be about 3 TiB at most.
+is at least 1 MiB, the minimum APFS sets, and can be about 2.8 TiB at most.
 
 The label, time and UUIDs are options. Without a seed or explicit UUIDs, the
 UUIDs derive from the time, label and size, so two formats with the same
@@ -182,10 +184,11 @@ volumes are not offered, because the writable driver rejects them.
 
 Block 0 and the checkpoint areas are overwritten first, so no older container
 or checkpoint on the device survives. The new checkpoint is published after the
-metadata is flushed and block 0 is written last, so an interrupted format
-leaves a device that does not mount, or, when its first write fails, the
-untouched old container, and never a mix of the two. Nothing is written when
-an option or the device is invalid.
+metadata is flushed and block 0 is written last, so an interrupted format never
+leaves a mix of the two containers. It leaves the old container if nothing
+reached the device, or a device that does not mount. If the last write or flush
+fails, the complete new container may mount instead. Nothing is written when an
+option or the device is invalid.
 
 To fill the volume at format time, build an `ApfsNode` tree and pass it to
 `ApfsOptions::with_root`. Directories, regular files and symbolic links are
@@ -195,7 +198,7 @@ its bytes in memory until written; one built with `ApfsNode::file_from` takes
 a `FileSource` and is read as the format writes it, so a large tree need not
 fit in memory.
 
-```text
+```rust,ignore
 let mut root = ApfsNode::directory();
 root.add("hello.txt", ApfsNode::file(b"hello\n".to_vec()))?;
 root.add("latest", ApfsNode::symlink("hello.txt"))?;
@@ -203,24 +206,25 @@ root.add("big", ApfsNode::file_from(open_reader("big.bin")?))?;
 format(&mut device, &ApfsOptions::new().with_root(root))?;
 ```
 
-```text
+```rust,ignore
 let mut root = ApfsNode::directory().with_flags(SF_RESTRICTED);
 root.add("sealed", ApfsNode::directory().with_owner(0, 0))?;
 format(&mut device, &ApfsOptions::new().with_root(root))?;
 ```
 
-The container is built in one pass like `mkapfs` does: each file in one
+The container is built in one pass: each file in one
 contiguous extent, then the trees. Nothing is written when the tree does not
 fit (`NoSpace`), a directory holds two names the volume compares equal
 (`AlreadyExists`) or a symbolic link target is empty, over 1024 bytes or holds
 a NUL (`InvalidInput`). Such a container stays writable through `mount_writable`,
 and superseded blocks are reclaimed across subsequent mutations.
 
-Evidence is the independent `apfsutil` and `apfs-fuse` readers, which report
-the label and UUIDs and read both key layouts empty and after writes, plus
-tests of the layout, interrupted formats and byte-identical sync and async
-output. Apple `fsck_apfs` and macOS have not been run against a formatted
-container.
+On macOS the tests run Apple's `fsck_apfs -n` on containers from 1 MiB to
+130 GiB, empty and populated, in both key layouts, and it reports no errors or
+warnings. The macOS 26 `fsck_apfs` cannot open containers of 1 or 2 MiB,
+including those macOS makes, so the tests skip these sizes there. Other tests
+cover the layout, interrupted formats and byte-identical sync and async output.
+Mounting a formatted container with macOS itself has not been qualified.
 
 ## Limitations
 
