@@ -1,10 +1,12 @@
 # hadris-apfs
 
-`hadris-apfs` is an experimental, read-only reader for APFS containers and
-volumes. It supports synchronous and asynchronous I/O and can be used in
-`no_std` environments with an allocator. Its API is outside the Hadris 3.x
-stability promise and may change in a minor release; depend on it with
-`hadris-apfs = "~3.0"` to take only compatible updates.
+`hadris-apfs` is an experimental APFS container reader and filesystem driver.
+Ordinary mounts are read-only; the opt-in `write` feature adds formatting of
+new containers and restricted existing-volume mutations. It supports
+synchronous and asynchronous I/O and can be used in `no_std` environments with
+an allocator. Its API is outside the Hadris 3.x stability promise and may
+change in a minor release; depend on it with `hadris-apfs = "~3.0"` to take
+only compatible updates.
 
 The crate is suitable for inspecting unencrypted APFS images and, with the
 `encryption` feature, password-encrypted single-key APFS volumes made by macOS. It
@@ -101,10 +103,130 @@ is set still enables both, as the on-disk rules require.
 - Symlink targets and hard links.
 - Space manager summaries and chunk-info blocks.
 
+## Experimental writes
+
+Enable `write` (which implies `alloc`) and call `ApfsFs::mount_writable` or
+`mount_volume_writable`. Ordinary and password mount constructors remain
+read-only even when this feature is enabled. Writable constructors require a
+writable device, reject `MountOptions::read_only()`, and require exclusive
+access to the backing storage for the lifetime of the mount (concurrent
+writable mounts of the same image will overwrite each other's checkpoints).
+
+The supported layout is deliberately narrow: one unencrypted, case-sensitive
+volume with 4096-byte APFS blocks, plain or normalization-hashed directory
+keys, ordinary files (including sparse files), directories, BSD inode flags, and
+embedded symlink targets. Images made by the out-of-tree XNU `tools/mkapfs`
+implementation are supported. Existing snapshots, clones/shared streams, hard
+links, compressed files, encryption/sealing, Fusion, additional extended
+attributes, volume roles or reserves, and active space-manager internal pools,
+free queues or allocation zones are rejected before writing. This is not a
+general macOS-volume writer.
+
+Supported mutations are `create`, `mkdir`, `write` (with sparse growth),
+`truncate`, `unlink`, `rmdir`, `rename`, and `setattr` for permissions,
+owner and supported timestamps. `MountOptions::with_clock` supplies timestamps
+for mutations. `fsync`, `sync` and writable unmount flush the device. Removing
+the last name of an open node fails with `Busy`. New names must be valid UTF-8
+and no longer than 255 bytes.
+
+Each mutation caches validated container/volume state at mount time, copies
+changed data blocks (avoiding read-modify-write for full-block overwrites) and
+rebuilds the filesystem, extent-reference and object-map trees on free blocks.
+Only dirty allocation bitmaps and chunk-info blocks are copied and rewritten,
+and superseded blocks from the previous checkpoint are reclaimed in the new
+bitmaps after all allocations for the transaction succeed. Contiguous writes are
+coalesced, inactive checkpoint-data and descriptor slots are written, the device
+is flushed, a checksummed container superblock is published, and the device is
+flushed again. The previous checkpoint is untouched until publication. An I/O
+failure or async cancellation after writes begin disables further mutations on
+that mount; reopen the device to select its valid checkpoint. Publication errors
+can mean the new checkpoint reached disk despite the error. Do not retry a
+mutation blindly.
+
+Persistence, rotating checkpoints, interrupted/torn writes and async
+cancellation are covered by regression tests. A modified `mkapfs` image was
+also mounted with the independent `apfs-fuse` reader, checking file bytes and
+Unicode names. Apple `fsck_apfs` and native macOS write interoperability have
+not been qualified.
+
+## Creating a container
+
+With `write`, `sync::format` and `async_::format` turn a writable block device
+into a new APFS container holding one empty, unencrypted, case-sensitive
+volume. Mount the result with `ApfsFs::mount`, or with `ApfsFs::mount_writable`
+to add files.
+
+```text
+let mut device = FileDevice::new(file)?;
+let options = ApfsOptions::new().with_label("Data").with_size(64 << 20);
+let formatted = format(&mut device, &options)?;
+let fs = ApfsFs::mount_writable(device, MountOptions::new())?;
+```
+
+The container fills the device, rounded down to whole 4096-byte blocks, unless
+`ApfsOptions::with_size` asks for another size; a device that grows when
+written, such as a host file, is grown to fit. The device's blocks may be 512,
+1024, 2048 or 4096 bytes and give the same container. The layout follows the
+out-of-tree `mkapfs` writer: an 8-block checkpoint descriptor area, a 52-block
+checkpoint data area, then the space manager, object maps and trees, with the
+root directory and the private directory APFS keeps beside it. A container
+can be about 3 TiB at most.
+
+The label, time and UUIDs are options. Without a seed or explicit UUIDs, the
+UUIDs derive from the time, label and size, so two formats with the same
+options give the same identifiers; give volumes that must stay distinguishable
+distinct seeds or UUIDs. Directory entries use hashed keys, as a
+normalization-insensitive volume does, by default;
+`with_normalization_insensitive(false)` selects plain keys. Case-insensitive
+volumes are not offered, because the writable driver rejects them.
+
+Block 0 and the checkpoint areas are overwritten first, so no older container
+or checkpoint on the device survives. The new checkpoint is published after the
+metadata is flushed and block 0 is written last, so an interrupted format
+leaves a device that does not mount, or, when its first write fails, the
+untouched old container, and never a mix of the two. Nothing is written when
+an option or the device is invalid.
+
+To fill the volume at format time, build an `ApfsNode` tree and pass it to
+`ApfsOptions::with_root`. Directories, regular files and symbolic links are
+supported, each with its permission bits, owner and BSD flags (`st_flags`);
+names are checked as they are added. A file built with `ApfsNode::file` holds
+its bytes in memory until written; one built with `ApfsNode::file_from` takes
+a `FileSource` and is read as the format writes it, so a large tree need not
+fit in memory.
+
+```text
+let mut root = ApfsNode::directory();
+root.add("hello.txt", ApfsNode::file(b"hello\n".to_vec()))?;
+root.add("latest", ApfsNode::symlink("hello.txt"))?;
+root.add("big", ApfsNode::file_from(open_reader("big.bin")?))?;
+format(&mut device, &ApfsOptions::new().with_root(root))?;
+```
+
+```text
+let mut root = ApfsNode::directory().with_flags(SF_RESTRICTED);
+root.add("sealed", ApfsNode::directory().with_owner(0, 0))?;
+format(&mut device, &ApfsOptions::new().with_root(root))?;
+```
+
+The container is built in one pass like `mkapfs` does: each file in one
+contiguous extent, then the trees. Nothing is written when the tree does not
+fit (`NoSpace`), a directory holds two names the volume compares equal
+(`AlreadyExists`) or a symbolic link target is empty, over 1024 bytes or holds
+a NUL (`InvalidInput`). Such a container stays writable through `mount_writable`,
+and superseded blocks are reclaimed across subsequent mutations.
+
+Evidence is the independent `apfsutil` and `apfs-fuse` readers, which report
+the label and UUIDs and read both key layouts empty and after writes, plus
+tests of the layout, interrupted formats and byte-identical sync and async
+output. Apple `fsck_apfs` and macOS have not been run against a formatted
+container.
+
 ## Limitations
 
-- The reader is read-only. Creating, modifying and repairing volumes are not
-  supported.
+- Ordinary mounts are read-only, and repairing volumes is not supported.
+  Experimental writes and formatting require the `write` feature, and writes
+  the explicit constructors and supported layout described above.
 - The `compression` feature reads zlib and stored `decmpfs` data. The
   `lzfse` feature also reads LZVN and LZFSE. Resource forks are decoded in
   64 KiB chunks. Other methods return `ErrorKind::Unsupported`.

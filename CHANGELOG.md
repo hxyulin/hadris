@@ -10,6 +10,53 @@ Each published package owns its version and may be released independently.
 
 ### Added
 
+- **hadris-apfs:** With the `write` feature, `sync::format` and
+  `async_::format` create a new APFS container holding one empty,
+  unencrypted, case-sensitive volume on a writable device, configured by
+  `ApfsOptions` (label, size, time, seed or explicit UUIDs, and hashed or
+  plain directory keys) and returning `Formatted`. The layout follows the
+  out-of-tree `mkapfs` writer and gives the same container for 512- to
+  4096-byte device blocks. Block 0 and the checkpoint areas are overwritten
+  first so no older checkpoint survives, and the new checkpoint is published
+  before block 0 is written last, so an interrupted format never leaves a mix
+  of the old and new containers. The result mounts, accepts the writable
+  driver's strict validation in both key layouts, and has been read with
+  `apfs-fuse` and `apfsutil`; Apple `fsck_apfs` and macOS are not qualified.
+  Because the writable driver never reclaims blocks, a fresh container allows
+  a limited number of mutations: creating empty files stopped with `NoSpace`
+  after about 20 in 1 MiB, 270 in 16 MiB and 1,600 in 256 MiB.
+
+- **hadris-apfs:** `ApfsOptions::with_root` takes an `ApfsNode` tree of
+  directories, regular files and symbolic links (modes, owners, BSD flags and
+  names checked as they are added) and `format` writes it in one pass, the way
+  `mkapfs` does: file data first, each file in one contiguous extent, then the
+  bookkeeping and the trees. A file built with `ApfsNode::file_from` takes a
+  `FileSource` and is read as the format writes it, so a large tree need not
+  fit in memory; `file` keeps the bytes in memory as before. A populated
+  container is not subject to the
+  small mutation budget of an empty one, can be filled to capacity, fails with
+  `NoSpace` before writing when the tree does not fit, and stays writable
+  through `mount_writable`. It was compared against the source tree through
+  `apfs-fuse` (1,500 files, nesting, Unicode names, a symbolic link, a 3 MB
+  file). The layout of an empty container changed: file data and
+  trees now follow `mkapfs` order, and the block numbers of the space
+  manager's own blocks the writer must not hand out are skipped.
+
+- **hadris-apfs:** The opt-in `write` feature adds `ApfsFs::mount_writable`
+  and `mount_volume_writable` for experimental existing-volume writes:
+  create, mkdir, write/grow, truncate, unlink, rmdir, rename, inode attribute
+  changes, fsync and sync. Ordinary mounts remain read-only. The writer
+  accepts a restricted 4096-byte, single-volume, unencrypted case-sensitive
+  layout, including images made by the out-of-tree `mkapfs` implementation.
+  Changed data and metadata are copied to free blocks; checkpoint maps and
+  data are flushed before the new container superblock is published and
+  flushed. Interrupted writes require reopening before further mutations.
+  Superseded data, metadata, bitmap, and chunk-info blocks are reclaimed once
+  the new checkpoint is committed. Snapshots, clones, compression,
+  encryption, sealing, Fusion, hard links, additional extended attributes,
+  and active space-manager pools/queues are rejected before writes. Modified
+  images have been read independently with `apfs-fuse`; native macOS writes
+  and Apple `fsck_apfs` are not qualified.
 - **hadris-storage:** `BlockCache` provides a bounded LRU cache of whole blocks
   for callers that handle device reads and writes themselves.
 - **hadris-cli:** `udf info --recording-space` can query a Linux optical drive

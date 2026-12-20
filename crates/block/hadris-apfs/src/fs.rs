@@ -10,6 +10,8 @@ use hadris_fs::{
     FileType, FsResult, FsStats, Metadata, MountError, MountOptions, Name, NameError, NodeId,
     OpenMode, Owner, Permissions, Stored,
 };
+#[cfg(feature = "write")]
+use hadris_fs::{RenameMode, SetAttr};
 
 fn file_type<E>(inode: &InodeRecord) -> FsResult<FileType, E> {
     match inode.mode & 0o170000 {
@@ -102,6 +104,8 @@ const RECENT_NODES: usize = 512;
 struct Pins {
     lookups: u64,
     opens: u64,
+    #[cfg(feature = "write")]
+    removed: bool,
 }
 
 /// Node records read on demand and kept for the nodes in use.
@@ -207,6 +211,11 @@ impl Nodes {
         }
     }
 
+    #[cfg(feature = "write")]
+    fn invalidate(&mut self, node: u64) {
+        self.release(node);
+    }
+
     /// Drops everything held for `node`.
     fn release(&mut self, node: u64) {
         self.recent.retain(|&id| id != node);
@@ -262,7 +271,7 @@ fn extent_sizes<E>(inode: &InodeRecord, extents: &[FileExtentRecord]) -> FsResul
 
 io_transform! {
 
-/// Read-only APFS volume driver implementing the shared filesystem contract.
+/// APFS volume driver implementing the shared filesystem contract.
 ///
 /// Node identifiers are stable APFS inode identifiers. The driver owns one
 /// container and selects one volume from its newest checkpoint. It reads a
@@ -279,13 +288,33 @@ io_transform! {
 /// with the type its directory record holds, and `stat`, `open`, `read` and
 /// `readlink` on the node return the error. Names are exposed as their
 /// on-disk bytes, without UTF-8 validation or a 255-byte limit.
-#[derive(Debug)]
+///
+/// The usual mount constructors remain read-only. With `write`, explicit
+/// writable mounts validate the supported single-volume, unencrypted layout.
+/// Each mutation publishes a durable checkpoint before returning.
 #[non_exhaustive]
 pub struct ApfsFs<D> {
     container: Container<D>,
     checkpoint: ContainerSuperblock,
     volume: VolumeSuperblock,
     nodes: Nodes,
+    #[cfg(feature = "write")]
+    writable: bool,
+    #[cfg(feature = "write")]
+    clock: core::panic::AssertUnwindSafe<&'static dyn hadris_fs::Clock>,
+}
+
+impl<D: core::fmt::Debug> core::fmt::Debug for ApfsFs<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut s = f.debug_struct("ApfsFs");
+        s.field("container", &self.container)
+            .field("checkpoint", &self.checkpoint)
+            .field("volume", &self.volume)
+            .field("nodes", &self.nodes);
+        #[cfg(feature = "write")]
+        s.field("writable", &self.writable);
+        s.finish_non_exhaustive()
+    }
 }
 
 impl<D: BlockDevice> ApfsFs<D> {
@@ -307,7 +336,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// return errors. The device is retained in [`MountError`].
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all))]
     pub async fn mount(device: D, options: MountOptions) -> Result<Self, MountError<D, D::Error>> {
-        Self::mount_selected(device, options, None, None, None).await
+        Self::mount_selected(device, options, None, None, None, false).await
     }
 
     /// Mounts exactly one volume selected by index, object identifier, UUID or
@@ -326,7 +355,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         options: MountOptions,
         selector: VolumeSelector<'_>,
     ) -> Result<Self, MountError<D, D::Error>> {
-        Self::mount_selected(device, options, Some(selector), None, None).await
+        Self::mount_selected(device, options, Some(selector), None, None, false).await
     }
 
     /// Mounts a named snapshot or transaction of an unencrypted volume.
@@ -344,7 +373,47 @@ impl<D: BlockDevice> ApfsFs<D> {
     pub async fn mount_snapshot(
         device: D, options: MountOptions, selector: Option<VolumeSelector<'_>>, snapshot: crate::SnapshotSelector<'_>,
     ) -> Result<Self, MountError<D, D::Error>> {
-        Self::mount_selected(device, options, selector, None, Some(snapshot)).await
+        Self::mount_selected(device, options, selector, None, Some(snapshot), false).await
+    }
+
+    /// Mounts the sole supported volume for experimental existing-volume writes.
+    ///
+    /// Unsupported container layouts fail before any writes. `read_only`
+    /// options are rejected rather than silently granting write access.
+    ///
+    /// Callers must ensure exclusive access to the backing storage for the
+    /// lifetime of a writable mount: concurrent writable mounts of the same
+    /// image will hold stale cached checkpoints and corrupt the container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] for `read_only` options or ambiguous
+    /// selection, [`ErrorKind::ReadOnly`] for a read-only device,
+    /// [`ErrorKind::Unsupported`] for unsupported container/volume layouts, or
+    /// any mount/device error. Failures retain the device in [`MountError`].
+    #[cfg(feature = "write")]
+    pub async fn mount_writable(
+        device: D,
+        options: MountOptions,
+    ) -> Result<Self, MountError<D, D::Error>> {
+        Self::mount_selected(device, options, None, None, None, true).await
+    }
+
+    /// Mounts an explicitly selected volume for experimental writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selection errors documented on
+    /// [`mount_volume`](Self::mount_volume) and the writable-mount errors
+    /// documented on [`mount_writable`](Self::mount_writable). All failures
+    /// retain the device in [`MountError`].
+    #[cfg(feature = "write")]
+    pub async fn mount_volume_writable(
+        device: D,
+        options: MountOptions,
+        selector: VolumeSelector<'_>,
+    ) -> Result<Self, MountError<D, D::Error>> {
+        Self::mount_selected(device, options, Some(selector), None, None, true).await
     }
 
     /// Mounts the sole software-encrypted, single-key volume using a password.
@@ -370,7 +439,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         password: &[u8],
         crypto_user: Option<[u8; 16]>,
     ) -> Result<Self, MountError<D, D::Error>> {
-        Self::mount_selected(device, options, None, Some((password, crypto_user)), None).await
+        Self::mount_selected(device, options, None, Some((password, crypto_user)), None, false).await
     }
 
     /// Mounts an explicitly selected software-encrypted volume using a password.
@@ -393,7 +462,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         password: &[u8],
         crypto_user: Option<[u8; 16]>,
     ) -> Result<Self, MountError<D, D::Error>> {
-        Self::mount_selected(device, options, Some(selector), Some((password, crypto_user)), None).await
+        Self::mount_selected(device, options, Some(selector), Some((password, crypto_user)), None, false).await
     }
 
     async fn mount_selected(
@@ -402,7 +471,11 @@ impl<D: BlockDevice> ApfsFs<D> {
         selector: Option<VolumeSelector<'_>>,
         credentials: Option<(&[u8], Option<[u8; 16]>)>,
         snapshot: Option<crate::SnapshotSelector<'_>>,
+        writable: bool,
     ) -> Result<Self, MountError<D, D::Error>> {
+        if writable && options.is_read_only() {
+            return Err(MountError::new(ErrorKind::InvalidInput.into(), device));
+        }
         let mut container = Container::open(device).await?;
         let selected = match Self::select_volume(&mut container, selector, credentials).await {
             Ok(selected) => selected,
@@ -420,7 +493,18 @@ impl<D: BlockDevice> ApfsFs<D> {
             checkpoint,
             volume,
             nodes: Nodes::new(options.node_limit()),
+            #[cfg(feature = "write")]
+            writable,
+            #[cfg(feature = "write")]
+            clock: core::panic::AssertUnwindSafe(options.clock()),
         };
+        let _ = writable;
+        #[cfg(feature = "write")]
+        if fs.writable {
+            if let Err(error) = fs.container.validate_write(&fs.checkpoint, &fs.volume).await {
+                return Err(MountError::new(error, fs.container.into_inner()));
+            }
+        }
         match fs.check_root().await {
             Ok(()) => Ok(fs),
             Err(error) => Err(MountError::new(error, fs.container.into_inner())),
@@ -522,14 +606,16 @@ impl<D: BlockDevice> ApfsFs<D> {
         self.container.into_inner()
     }
 
-    /// Unmounts the read-only driver and returns its device.
+    /// Unmounts the driver and returns its device after flushing a writable mount.
     ///
     /// # Errors
     ///
-    /// This read-only driver currently returns the device without I/O and does not
-    /// fail.
+    /// Returns any flush error together with the device in [`MountError`].
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all))]
-    pub async fn unmount(self) -> Result<D, MountError<D, D::Error>> {
+    pub async fn unmount(mut self) -> Result<D, MountError<D, D::Error>> {
+        if let Err(error) = self.sync().await {
+            return Err(MountError::new(error, self.container.into_inner()));
+        }
         Ok(self.container.into_inner())
     }
 
@@ -539,11 +625,24 @@ impl<D: BlockDevice> ApfsFs<D> {
     async fn inode(&mut self, node: NodeId) -> FsResult<InodeRecord, D::Error> {
         let id = node.get();
         self.nodes.touch(id);
+        #[cfg(feature = "write")]
+        if self.nodes.pins.get(&id).is_some_and(|pins| pins.removed) {
+            return Err(ErrorKind::NotFound.into());
+        }
         if let Some(reason) = self.nodes.damaged.get(&id) {
             return Err(Error::new(ErrorKind::Corrupt, reason));
         }
         if let Some(inode) = self.nodes.inodes.get(&id) {
             return Ok(*inode);
+        }
+        #[cfg(feature = "write")]
+        if self.writable {
+            if let Some(result) = self.container.cached_write_inode(id) {
+                let inode = result?;
+                self.nodes.reserve(id)?;
+                self.nodes.inodes.insert(id, inode);
+                return Ok(inode);
+            }
         }
         self.nodes.reserve(id)?;
         let inode = self.read_inode(id).await?;
@@ -638,6 +737,13 @@ impl<D: BlockDevice> ApfsFs<D> {
     async fn load_extents(&mut self, inode: &InodeRecord) -> FsResult<(), D::Error> {
         if self.nodes.extents.contains_key(&inode.private_id) {
             return Ok(());
+        }
+        #[cfg(feature = "write")]
+        if self.writable {
+            if let Some(extents) = self.container.cached_write_extents(inode.private_id) {
+                self.nodes.extents.insert(inode.private_id, extents);
+                return Ok(());
+            }
         }
         let extents = self.read_extents(inode).await?;
         self.nodes.extents.insert(inode.private_id, extents);
@@ -769,6 +875,10 @@ impl<D: BlockDevice> ApfsFs<D> {
         for field in [Field::Created, Field::Modified, Field::Changed, Field::Accessed, Field::Permissions, Field::Owner] {
             capabilities = capabilities.with_stored(field, Stored::Yes);
         }
+        #[cfg(feature = "write")]
+        if self.writable {
+            capabilities = capabilities.with_writable();
+        }
         capabilities
     }
 
@@ -826,24 +936,7 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// See [`FileSystem::lookup`] for common errors. Invalid inode identifiers and
     /// exhaustion of the mount's node limit also return errors.
     pub async fn lookup(&mut self, dir: NodeId, name: &Name) -> FsResult<NodeId, D::Error> {
-        name.check()?;
-        self.directory(dir).await?;
-        let comparison = self.volume.name_comparison();
-        let found = {
-            let entries = self.directory_entries(dir.get()).await?;
-            entries
-                .iter()
-                .find(|entry| entry.name == name.as_bytes())
-                .or_else(|| {
-                    let wanted = name.to_str().ok()?;
-                    entries.iter().find(|entry| {
-                        core::str::from_utf8(&entry.name)
-                            .is_ok_and(|stored| comparison.matches(stored, wanted))
-                    })
-                })
-                .map(|entry| (entry.file_id, entry.flags))
-        };
-        let (file_id, flags) = found.ok_or(ErrorKind::NotFound)?;
+        let (file_id, flags) = self.find_entry(dir, name).await?.ok_or(ErrorKind::NotFound)?;
         let node = NodeId::new(file_id).ok_or(ErrorKind::Corrupt)?;
         // Reading the node records the damage its entry implies, so that a
         // later `stat` fails for it without reading the directory again.
@@ -1002,7 +1095,12 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// device read errors propagate.
     pub async fn open(&mut self, node: NodeId, mode: OpenMode) -> FsResult<(), D::Error> {
         let inode = self.file_inode(node).await?;
-        if mode == OpenMode::Write { return Err(ErrorKind::ReadOnly.into()); }
+        if mode == OpenMode::Write {
+            #[cfg(feature = "write")]
+            self.require_writable()?;
+            #[cfg(not(feature = "write"))]
+            return Err(ErrorKind::ReadOnly.into());
+        }
         if inode.is_compressed() {
             #[cfg(not(feature = "compression"))]
             return Err(crate::ApfsError::Unsupported("compressed file data").into());
@@ -1054,8 +1152,370 @@ impl<D: BlockDevice> ApfsFs<D> {
             .await
     }
 }
+
+impl<D: BlockDevice> ApfsFs<D> {
+    async fn find_entry(&mut self, dir: NodeId, name: &Name) -> FsResult<Option<(u64, u16)>, D::Error> {
+        name.check()?;
+        self.directory(dir).await?;
+        let comparison = self.volume.name_comparison();
+        let entries = self.directory_entries(dir.get()).await?;
+        Ok(entries.iter().find(|entry| entry.name == name.as_bytes()).or_else(|| {
+            let wanted = name.to_str().ok()?;
+            entries.iter().find(|entry| {
+                core::str::from_utf8(&entry.name)
+                    .is_ok_and(|stored| comparison.matches(stored, wanted))
+            })
+        }).map(|entry| (entry.file_id, entry.flags)))
+    }
+
+    #[cfg(feature = "write")]
+    /// Flushes the device on a writable mount; read-only mounts have no changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] if a previous write was interrupted, or
+    /// propagates any device flush error.
+    pub async fn sync(&mut self) -> FsResult<(), D::Error> {
+        if self.writable {
+            self.container.flush_write().await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "write")]
+impl<D: BlockDevice> ApfsFs<D> {
+    fn require_writable(&self) -> FsResult<(), D::Error> {
+        if self.writable { Ok(()) } else { Err(ErrorKind::ReadOnly.into()) }
+    }
+
+    fn pin(&mut self, node: NodeId) -> FsResult<(), D::Error> {
+        if node != self.root() {
+            let pins = self.nodes.pin(node.get());
+            pins.lookups = pins.lookups.checked_add(1).ok_or(ErrorKind::LimitExceeded)?;
+        }
+        Ok(())
+    }
+
+    fn reserve_created_node(&self) -> FsResult<(), D::Error> {
+        let Some(limit) = self.nodes.limit else {
+            return Ok(());
+        };
+        let cached = |node: &u64| {
+            self.nodes.inodes.contains_key(node) || self.nodes.damaged.contains_key(node)
+        };
+        let active = self.nodes.pins.iter()
+            .filter(|(node, pins)| (pins.lookups != 0 || pins.opens != 0) && !cached(node))
+            .count();
+        let root = self.root().get();
+        let root_missing = usize::from(!cached(&root));
+        let held = self.nodes.inodes.len()
+            .checked_add(self.nodes.damaged.len())
+            .and_then(|count| count.checked_add(active))
+            .and_then(|count| count.checked_add(root_missing))
+            .ok_or(ErrorKind::LimitExceeded)?;
+        if held >= limit {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+        Ok(())
+    }
+
+    fn mutation_name(&self, name: &Name) -> FsResult<(), D::Error> {
+        name.check()?;
+        name.to_str().map_err(|_| ErrorKind::InvalidInput)?;
+        if name.as_bytes().len() > self.capabilities().max_name_bytes() {
+            return Err(ErrorKind::NameTooLong.into());
+        }
+        Ok(())
+    }
+
+    fn check_removal(&self, inode: &InodeRecord) -> FsResult<(), D::Error> {
+        if inode.link_or_child_count <= 1
+            && self.nodes.pins.get(&inode.id).is_some_and(|pins| pins.opens != 0)
+        {
+            return Err(ErrorKind::Busy.into());
+        }
+        Ok(())
+    }
+
+    fn removed(&mut self, node: u64) {
+        if let Some(pins) = self.nodes.pins.get_mut(&node) {
+            if pins.lookups != 0 || pins.opens != 0 {
+                pins.removed = true;
+            } else {
+                self.nodes.pins.remove(&node);
+            }
+        }
+    }
+
+    async fn mutate(&mut self, operation: crate::write::WriteOperation<'_>, invalidated: &[u64]) -> FsResult<Option<u64>, D::Error> {
+        let now = crate::write::timestamp::<D::Error>(self.clock.0.now())?;
+        let result = self.container.mutate(&mut self.checkpoint, &mut self.volume, now, operation).await?;
+        for &node in invalidated {
+            self.nodes.invalidate(node);
+        }
+        if let Some(created) = result {
+            self.nodes.invalidate(created);
+        }
+        Ok(result)
+    }
+
+    async fn writable_file(&mut self, node: NodeId) -> FsResult<(), D::Error> {
+        self.require_writable()?;
+        let inode = self.inode(node).await?;
+        match file_type::<D::Error>(&inode)? {
+            FileType::File => {}
+            FileType::Dir => return Err(ErrorKind::IsADirectory.into()),
+            FileType::Symlink => return Err(ErrorKind::Symlink.into()),
+            _ => return Err(ErrorKind::Unsupported.into()),
+        }
+        if inode.is_compressed() {
+            return Err(crate::ApfsError::Unsupported("compressed file data").into());
+        }
+        Ok(())
+    }
+
+    /// Persists supported inode times, permissions and ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::Unsupported`] for unrepresentable attributes, or any
+    /// inode/transaction/device error.
+    pub async fn setattr(&mut self, node: NodeId, changes: &SetAttr) -> FsResult<(), D::Error> {
+        self.require_writable()?;
+        self.inode(node).await?;
+        self.mutate(crate::write::WriteOperation::SetAttr { node: node.get(), attrs: changes }, &[node.get()]).await?;
+        Ok(())
+    }
+
+    /// Writes file data, growing the file sparsely as needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::IsADirectory`]/[`ErrorKind::Symlink`]/[`ErrorKind::Unsupported`]
+    /// for non-regular or compressed files, [`ErrorKind::NoSpace`] when
+    /// container space is exhausted, or any transaction/device error.
+    pub async fn write(&mut self, node: NodeId, offset: u64, buf: &[u8]) -> FsResult<usize, D::Error> {
+        self.writable_file(node).await?;
+        let len = u64::try_from(buf.len()).map_err(|_| ErrorKind::LimitExceeded)?;
+        offset.checked_add(len).ok_or(ErrorKind::LimitExceeded)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.mutate(crate::write::WriteOperation::Write { node: node.get(), offset, data: buf }, &[node.get()]).await?;
+        Ok(buf.len())
+    }
+
+    /// Truncates or sparsely extends a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::FileTooLarge`] if `len` exceeds APFS limits, or any
+    /// file/transaction/device error.
+    pub async fn truncate(&mut self, node: NodeId, len: u64) -> FsResult<(), D::Error> {
+        self.writable_file(node).await?;
+        self.mutate(crate::write::WriteOperation::Truncate { node: node.get(), len }, &[node.get()]).await?;
+        Ok(())
+    }
+
+    /// Flushes a node's already-published checkpoint and the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns any inode lookup or device flush error.
+    pub async fn fsync(&mut self, node: NodeId) -> FsResult<(), D::Error> {
+        self.inode(node).await?;
+        self.sync().await
+    }
+
+    async fn create_node(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr, directory: bool) -> FsResult<NodeId, D::Error> {
+        self.require_writable()?;
+        self.mutation_name(name)?;
+        if self.find_entry(dir, name).await?.is_some() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        self.reserve_created_node()?;
+        let id = self.mutate(crate::write::WriteOperation::Create {
+            parent: dir.get(), name: name.as_bytes(), directory, attrs,
+        }, &[dir.get()]).await?.ok_or(ErrorKind::Corrupt)?;
+        let node = NodeId::new(id).ok_or(ErrorKind::Corrupt)?;
+        self.pin(node)?;
+        Ok(node)
+    }
+
+    /// Creates and pins an empty file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::AlreadyExists`] if `name` exists,
+    /// [`ErrorKind::InvalidInput`]/[`ErrorKind::NameTooLong`] for invalid names,
+    /// [`ErrorKind::LimitExceeded`] when the node limit is reached, or any
+    /// transaction/device error.
+    pub async fn create(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr) -> FsResult<NodeId, D::Error> {
+        self.create_node(dir, name, attrs, false).await
+    }
+
+    /// Creates and pins an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`create`](Self::create).
+    pub async fn mkdir(&mut self, dir: NodeId, name: &Name, attrs: &SetAttr) -> FsResult<NodeId, D::Error> {
+        self.create_node(dir, name, attrs, true).await
+    }
+
+    async fn remove_node(&mut self, dir: NodeId, name: &Name, directory: bool) -> FsResult<(), D::Error> {
+        self.require_writable()?;
+        self.mutation_name(name)?;
+        let (id, _) = self.find_entry(dir, name).await?.ok_or(ErrorKind::NotFound)?;
+        let node = NodeId::new(id).ok_or(ErrorKind::Corrupt)?;
+        let inode = self.inode(node).await?;
+        let kind = file_type::<D::Error>(&inode)?;
+        if directory {
+            if !kind.is_dir() {
+                return Err(ErrorKind::NotADirectory.into());
+            }
+            if !self.directory_entries(id).await?.is_empty() {
+                return Err(ErrorKind::DirectoryNotEmpty.into());
+            }
+        } else if kind.is_dir() {
+            return Err(ErrorKind::IsADirectory.into());
+        }
+        self.check_removal(&inode)?;
+        self.mutate(crate::write::WriteOperation::Remove {
+            parent: dir.get(), name: name.as_bytes(), directory,
+        }, &[dir.get(), id]).await?;
+        if directory || inode.link_or_child_count <= 1 {
+            self.removed(id);
+        }
+        Ok(())
+    }
+
+    /// Removes a non-directory entry, refusing the last name of an open file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::NotFound`] if `name` is missing,
+    /// [`ErrorKind::IsADirectory`] for a directory, [`ErrorKind::Busy`] for an
+    /// open file, or any transaction/device error.
+    pub async fn unlink(&mut self, dir: NodeId, name: &Name) -> FsResult<(), D::Error> {
+        self.remove_node(dir, name, false).await
+    }
+
+    /// Removes an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::NotFound`] if `name` is missing,
+    /// [`ErrorKind::NotADirectory`] for a non-directory,
+    /// [`ErrorKind::DirectoryNotEmpty`] if non-empty, or any
+    /// transaction/device error.
+    pub async fn rmdir(&mut self, dir: NodeId, name: &Name) -> FsResult<(), D::Error> {
+        self.remove_node(dir, name, true).await
+    }
+
+    /// Moves a node without changing its id, optionally replacing the target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::NotFound`] if `from` is missing,
+    /// [`ErrorKind::AlreadyExists`] for `RenameMode::NoReplace`,
+    /// [`ErrorKind::IsADirectory`]/[`ErrorKind::NotADirectory`]/[`ErrorKind::DirectoryNotEmpty`]/[`ErrorKind::Busy`]
+    /// for incompatible or open targets, [`ErrorKind::InvalidInput`] for
+    /// cyclic directory moves, or any transaction/device error.
+    pub async fn rename(
+        &mut self,
+        from_dir: NodeId,
+        from: &Name,
+        to_dir: NodeId,
+        to: &Name,
+        mode: RenameMode,
+    ) -> FsResult<(), D::Error> {
+        self.require_writable()?;
+        self.mutation_name(from)?;
+        self.mutation_name(to)?;
+        let replace = match mode {
+            RenameMode::Replace => true,
+            RenameMode::NoReplace => false,
+            _ => return Err(ErrorKind::Unsupported.into()),
+        };
+        let (source, _) = self.find_entry(from_dir, from).await?.ok_or(ErrorKind::NotFound)?;
+        let source_node = NodeId::new(source).ok_or(ErrorKind::Corrupt)?;
+        let inode = self.inode(source_node).await?;
+        let source_is_dir = file_type::<D::Error>(&inode)?.is_dir();
+        let target = self.find_entry(to_dir, to).await?;
+        let mut removed = None;
+        if let Some((target, _)) = target {
+            if !replace {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            if target != source {
+                let target_inode = self.inode(NodeId::new(target).ok_or(ErrorKind::Corrupt)?).await?;
+                let target_is_dir = file_type::<D::Error>(&target_inode)?.is_dir();
+                if source_is_dir && !target_is_dir {
+                    return Err(ErrorKind::NotADirectory.into());
+                }
+                if !source_is_dir && target_is_dir {
+                    return Err(ErrorKind::IsADirectory.into());
+                }
+                if target_is_dir && !self.directory_entries(target).await?.is_empty() {
+                    return Err(ErrorKind::DirectoryNotEmpty.into());
+                }
+                self.check_removal(&target_inode)?;
+                if target_is_dir || target_inode.link_or_child_count <= 1 {
+                    removed = Some(target);
+                }
+            } else if from_dir != to_dir || from.as_bytes() == to.as_bytes() {
+                return Ok(());
+            }
+        }
+        if source_is_dir {
+            let mut ancestor = to_dir;
+            let mut remaining = self.volume.number_directories.checked_add(1).ok_or(ErrorKind::Corrupt)?;
+            loop {
+                if ancestor == source_node {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                if ancestor == self.root() {
+                    break;
+                }
+                if remaining == 0 {
+                    return Err(ErrorKind::Corrupt.into());
+                }
+                remaining -= 1;
+                let parent = self.directory(ancestor).await?.parent_id;
+                ancestor = NodeId::new(parent).ok_or(ErrorKind::Corrupt)?;
+            }
+        }
+        if let Some(target) = removed {
+            self.mutate(crate::write::WriteOperation::Rename {
+                from_parent: from_dir.get(), from: from.as_bytes(),
+                to_parent: to_dir.get(), to: to.as_bytes(), replace,
+            }, &[from_dir.get(), to_dir.get(), source, target]).await?;
+            self.removed(target);
+        } else {
+            self.mutate(crate::write::WriteOperation::Rename {
+                from_parent: from_dir.get(), from: from.as_bytes(),
+                to_parent: to_dir.get(), to: to.as_bytes(), replace,
+            }, &[from_dir.get(), to_dir.get(), source]).await?;
+        }
+        Ok(())
+    }
+}
+#[cfg(not(feature = "write"))]
 hadris_fs::__forward_filesystem! {
     async fn ApfsFs<D: BlockDevice> as FileSystem { read }
+}
+#[cfg(feature = "write")]
+hadris_fs::__forward_filesystem! {
+    async fn ApfsFs<D: BlockDevice> as FileSystem { read write }
 }
 
 send_filesystem! {
@@ -1092,5 +1552,12 @@ mod tests {
         assert!(!nodes.damaged.contains_key(&1));
         assert!(!nodes.pins.contains_key(&2));
         assert_eq!(nodes.damaged.len(), RECENT_NODES);
+    }
+
+    #[test]
+    fn apfs_fs_preserves_unwind_safety() {
+        fn assert_unwind_safe<T: core::panic::UnwindSafe + core::panic::RefUnwindSafe>() {}
+
+        assert_unwind_safe::<super::ApfsFs<()>>();
     }
 }

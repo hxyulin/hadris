@@ -4,7 +4,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(clippy::duplicate_mod)]
 
-//! An experimental, read-only APFS container and volume reader.
+//! An experimental APFS container reader and filesystem driver.
 //!
 //! The API is outside the Hadris 3.x stability promise and may change in a
 //! minor release. See the README for the supported formats and limits.
@@ -44,6 +44,16 @@
 //! unified asynchronous APIs with local or Send devices. Without `alloc`, the
 //! native container header and block reader remains usable. `encryption`
 //! implies `alloc` and adds optional crypto dependencies.
+//! With `write`, `ApfsFs::mount_writable` and `mount_volume_writable` explicitly
+//! enable experimental mutations of a restricted single-volume, unencrypted
+//! layout. Ordinary mounts remain read-only. Mutations use copy-on-write
+//! metadata and ordered checkpoint publication, reclaiming superseded blocks
+//! once the new checkpoint is committed. Unsupported layouts are rejected before writes.
+//!
+//! `sync::format` and `async_::format` also need `write`: they create a new
+//! container with one empty volume on a writable device, which
+//! `ApfsFs::mount_writable` can then fill. The README describes the layout and
+//! the limits of its space budget.
 //!
 //! ```rust,no_run
 //! use std::fs::File;
@@ -79,6 +89,9 @@ mod crypto;
 #[cfg(all(feature = "alloc", any(feature = "sync", feature = "async")))]
 mod decmpfs;
 
+#[cfg(all(feature = "write", any(feature = "sync", feature = "async")))]
+mod write;
+
 /// Error types returned by APFS readers and writers.
 pub mod error;
 pub mod types;
@@ -94,6 +107,10 @@ pub mod sync;
 mod snapshot_qualification;
 
 pub use error::{ApfsError, Detail, Result};
+#[cfg(all(feature = "write", any(feature = "sync", feature = "async")))]
+pub use write::mkfs::{ApfsOptions, Formatted};
+#[cfg(all(feature = "write", any(feature = "sync", feature = "async")))]
+pub use write::tree::{ApfsNode, FileSource};
 
 /// Selects the volume to mount within an APFS container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
