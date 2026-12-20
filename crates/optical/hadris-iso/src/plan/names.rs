@@ -188,63 +188,64 @@ impl Rules {
     /// stay within the tree's limits.
     pub(crate) fn dedup(self, name: &[u8], n: usize) -> Vec<u8> {
         let suffix = alloc::format!("_{n}");
+        let (head, tail) = self.dedup_parts(name, suffix.len());
+        let mut out = Vec::with_capacity(head.len() + 2 * suffix.len() + tail.len());
+        out.extend_from_slice(head);
         match self {
-            Self::Joliet => joliet_dedup(name, &suffix),
-            _ => iso_dedup(name, &suffix, self),
+            Self::Joliet => out.extend(suffix.encode_utf16().flat_map(u16::to_be_bytes)),
+            _ => out.extend_from_slice(suffix.as_bytes()),
+        }
+        out.extend_from_slice(tail);
+        out
+    }
+
+    /// The parts of `name` that [`dedup`](Self::dedup) keeps before and after
+    /// a suffix of `len` characters. They depend on the suffix only through
+    /// its length, so every `n` with as many digits gets the same parts.
+    pub(crate) fn dedup_parts(self, name: &[u8], len: usize) -> (&[u8], &[u8]) {
+        match self {
+            Self::Joliet => joliet_parts(name, 2 * len),
+            _ => iso_parts(name, len, self),
         }
     }
 }
 
-fn joliet_dedup(name: &[u8], suffix: &str) -> Vec<u8> {
-    let suffix: Vec<u8> = suffix.encode_utf16().flat_map(u16::to_be_bytes).collect();
+fn joliet_parts(name: &[u8], suffix: usize) -> (&[u8], &[u8]) {
     let dot = name
         .chunks_exact(2)
         .rposition(|pair| pair == [0x00, b'.'])
-        .map(|index| index * 2);
-    let (base, ext) = match dot {
-        Some(pos) => (&name[..pos], &name[pos..]),
-        None => (name, &[][..]),
-    };
+        .map_or(name.len(), |index| index * 2);
+    let (base, ext) = name.split_at(dot);
     let limit = 2 * JOLIET_MAX_CHARS;
-    let ext = &ext[..ext.len().min(limit.saturating_sub(suffix.len()))];
-    let max_base = limit.saturating_sub(ext.len() + suffix.len());
+    let ext = &ext[..ext.len().min(limit.saturating_sub(suffix))];
+    let max_base = limit.saturating_sub(ext.len() + suffix);
     let base = &base[..base.len().min(max_base) & !1];
-    let mut out = Vec::with_capacity(base.len() + suffix.len() + ext.len());
-    out.extend_from_slice(base);
-    out.extend_from_slice(&suffix);
-    out.extend_from_slice(ext);
-    out
+    (base, ext)
 }
 
-fn iso_dedup(name: &[u8], suffix: &str, rules: Rules) -> Vec<u8> {
-    let (base_name, version) = match name.strip_suffix(b";1") {
-        Some(base) => (base, &b";1"[..]),
-        None => (name, &[][..]),
-    };
-    let (base, ext) = match base_name.iter().rposition(|&b| b == b'.') {
-        Some(pos) => (&base_name[..pos], &base_name[pos..]),
-        None => (base_name, &[][..]),
-    };
+fn iso_parts(name: &[u8], suffix: usize, rules: Rules) -> (&[u8], &[u8]) {
+    let base_name = name.strip_suffix(b";1").unwrap_or(name);
+    let version = name.len() - base_name.len();
+    let dot = base_name
+        .iter()
+        .rposition(|&b| b == b'.')
+        .unwrap_or(base_name.len());
+    let (base, ext) = base_name.split_at(dot);
     let max_total = match rules {
         Rules::Primary {
             level: IsoLevel::L1,
             ..
         } => 8,
         Rules::Primary { .. } => 30usize.saturating_sub(ext.len()),
-        _ => 207usize.saturating_sub(ext.len() + version.len()),
+        _ => 207usize.saturating_sub(ext.len() + version),
     };
-    let max_base = max_total.saturating_sub(suffix.len());
+    let max_base = max_total.saturating_sub(suffix);
     let mut end = base.len().min(max_base);
     while end > 0 && end < base.len() && base[end] & 0xC0 == 0x80 {
         end -= 1;
     }
-    let base = &base[..end];
-    let mut out = Vec::with_capacity(base.len() + suffix.len() + ext.len() + version.len());
-    out.extend_from_slice(base);
-    out.extend_from_slice(suffix.as_bytes());
-    out.extend_from_slice(ext);
-    out.extend_from_slice(version);
-    out
+    // The extension and version follow the base in `name`.
+    (&base[..end], &name[dot..])
 }
 
 /// Whether `stored`, the primary identifier of `name`, keeps it apart from

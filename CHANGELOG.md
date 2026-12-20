@@ -135,6 +135,10 @@ Each published package owns its version and may be released independently.
   address when the default BIOS boot image moves. An unrecognized bootstrap
   prevents the rewrite before any data is written. Rewrites place new data
   after appended extended MBR partitions and identify truncated containers.
+- **hadris-iso:** Planning no longer slows quadratically when many names in
+  a directory repeat: names cut to the same suffixed candidates share one
+  search, so 20,000 names that share a long prefix plan in a tenth of a
+  second instead of a minute. The suffixes are unchanged.
 
 ## [3.0.0-rc.4] - 2026-11-22
 

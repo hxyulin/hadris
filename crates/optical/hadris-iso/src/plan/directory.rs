@@ -1,4 +1,4 @@
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -253,10 +253,11 @@ impl PendingRecord {
     }
 }
 
-/// Gives names that repeat in a directory a `_n` suffix; the records of one
-/// multi-extent file keep one name.
+/// Gives names that repeat in a directory the lowest free `_n` suffix; the
+/// records of one multi-extent file keep one name.
 fn dedup(records: &mut [PendingRecord], rules: Rules) {
     let mut seen = BTreeSet::new();
+    let mut next = NextSuffix::new();
     let mut start = 0;
     while start < records.len() {
         if matches!(records[start].name[..], [0] | [1]) {
@@ -269,14 +270,9 @@ fn dedup(records: &mut [PendingRecord], rules: Rules) {
         }
         let original = records[start].name.clone();
         let unique = if seen.contains(&original) {
-            let mut n = 1;
-            loop {
-                let candidate = rules.dedup(&original, n);
-                n += 1;
-                if !seen.contains(&candidate) {
-                    break candidate;
-                }
-            }
+            free_name(&original, rules, &mut next, |candidate| {
+                seen.contains(candidate)
+            })
         } else {
             original
         };
@@ -285,6 +281,44 @@ fn dedup(records: &mut [PendingRecord], rules: Rules) {
             record.name = unique.clone();
         }
         start = end;
+    }
+}
+
+/// The suffix to try next for a run of candidates, keyed by the number of
+/// digits and the parts of the name around the suffix: every suffix of the
+/// run below it gives a name already taken.
+type NextSuffix = BTreeMap<(usize, Vec<u8>, Vec<u8>), usize>;
+
+/// `name` with the lowest suffix that gives a name not `taken`.
+///
+/// For suffixes of one width, different names can be cut to the same parts
+/// and so give the same candidates: Level 1 `20240101.TXT` and
+/// `20240102.TXT` both give `202401_1.TXT` to `202401_9.TXT`. Such names
+/// share their entry in `next`, so each suffix of a run is tried once in
+/// all, not once for each name.
+fn free_name(
+    name: &[u8],
+    rules: Rules,
+    next: &mut NextSuffix,
+    mut taken: impl FnMut(&[u8]) -> bool,
+) -> Vec<u8> {
+    let mut digits = 1;
+    let mut first = 1usize;
+    loop {
+        let end = first.saturating_mul(10);
+        let (head, tail) = rules.dedup_parts(name, digits + 1);
+        let n = next
+            .entry((digits, head.to_vec(), tail.to_vec()))
+            .or_insert(first);
+        while *n < end {
+            let candidate = rules.dedup(name, *n);
+            *n += 1;
+            if !taken(&candidate) {
+                return candidate;
+            }
+        }
+        digits += 1;
+        first = end;
     }
 }
 
@@ -358,4 +392,135 @@ pub(super) fn emit_records(
         out.extend_from_slice(area);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::{IsoLevel, NameCase};
+
+    const L1: Rules = Rules::Primary {
+        level: IsoLevel::L1,
+        case: NameCase::Upper,
+    };
+    const L2: Rules = Rules::Primary {
+        level: IsoLevel::L2,
+        case: NameCase::Upper,
+    };
+
+    fn deduped(names: &[Vec<u8>], rules: Rules) -> Vec<Vec<u8>> {
+        let mut records: Vec<PendingRecord> = names
+            .iter()
+            .map(|name| PendingRecord {
+                name: name.clone(),
+                split: SplitSu::default(),
+                extent: (0, 0),
+                flags: FileFlags::empty(),
+                time: DirDateTime::default(),
+            })
+            .collect();
+        dedup(&mut records, rules);
+        records.into_iter().map(|record| record.name).collect()
+    }
+
+    /// Each repeat takes the lowest suffix whose name is free, searching
+    /// from `_1`.
+    fn lowest_free(names: &[Vec<u8>], rules: Rules) -> Vec<Vec<u8>> {
+        let mut seen = BTreeSet::new();
+        names
+            .iter()
+            .map(|name| {
+                let mut unique = name.clone();
+                let mut n = 1;
+                while seen.contains(&unique) {
+                    unique = rules.dedup(name, n);
+                    n += 1;
+                }
+                seen.insert(unique.clone());
+                unique
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_cut_to_the_same_candidates_share_suffixes() {
+        let names = [
+            "20240101.TXT;1",
+            "20240101.TXT;1",
+            "20240102.TXT;1",
+            "20240102.TXT;1",
+            "20240101.TXT;1",
+        ]
+        .map(|name| name.as_bytes().to_vec());
+        let expected = [
+            "20240101.TXT;1",
+            "202401_1.TXT;1",
+            "20240102.TXT;1",
+            "202401_2.TXT;1",
+            "202401_3.TXT;1",
+        ]
+        .map(|name| name.as_bytes().to_vec());
+        assert_eq!(deduped(&names, L1), expected);
+    }
+
+    /// 5,000 Level 1 names that each repeat once, whose candidates come in
+    /// shared runs: `20240000` to `20240099` share `202400_1` to `202400_9`,
+    /// `20240000` to `20240999` share `20240_10` to `20240_99`, and so on.
+    #[test]
+    fn each_candidate_is_tried_once() {
+        let mut seen = BTreeSet::new();
+        let mut next = NextSuffix::new();
+        let mut tries = 0;
+        for day in 0..5000 {
+            let name = alloc::format!("2024{day:04}.TXT;1").into_bytes();
+            seen.insert(name.clone());
+            let unique = free_name(&name, L1, &mut next, |candidate| {
+                tries += 1;
+                seen.contains(candidate)
+            });
+            assert!(seen.insert(unique));
+        }
+        // No other name takes a candidate, so each first try is free.
+        assert_eq!(tries, 5000);
+    }
+
+    /// Names that differ only in the two characters a suffix cuts off,
+    /// repeated up to 150 times so suffixes reach three digits, mixed with
+    /// names that already take some of the candidates.
+    #[test]
+    fn suffixes_match_the_lowest_free_search() {
+        // The characters of each tree's identifier before the two that differ.
+        for (rules, stem) in [
+            (L1, 6),
+            (L2, 24),
+            (Rules::Enhanced, 201),
+            (Rules::Joliet, 62),
+        ] {
+            let stem = "s".repeat(stem);
+            let mut names = Vec::new();
+            for day in 0..40usize {
+                let copies = if day == 3 { 150 } else { 1 + day * 7 % 13 };
+                for copy in 0..copies {
+                    names.push(rules.file(&alloc::format!("{stem}{day:02}{copy:03}.txt")));
+                }
+            }
+            let taken: Vec<Vec<u8>> = [2, 9, 10, 12, 100]
+                .iter()
+                .map(|&n| rules.dedup(&names[0], n))
+                .collect();
+            names.extend(taken);
+            // A fixed shuffle, so repeats and taken names interleave.
+            let mut state = 0x2545_f491_u32;
+            for i in (1..names.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                names.swap(i, state as usize % (i + 1));
+            }
+            let unique = deduped(&names, rules);
+            assert_eq!(unique, lowest_free(&names, rules), "{rules:?}");
+            let distinct: BTreeSet<&Vec<u8>> = unique.iter().collect();
+            assert_eq!(distinct.len(), names.len(), "{rules:?}");
+        }
+    }
 }
