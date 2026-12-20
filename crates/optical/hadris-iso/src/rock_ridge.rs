@@ -144,7 +144,6 @@ pub(crate) struct Sink<'a> {
     pub(crate) buf: &'a mut [u8],
     pub(crate) len: usize,
     pub(crate) overflow: bool,
-    last: Option<u8>,
 }
 
 impl<'a> Sink<'a> {
@@ -153,21 +152,16 @@ impl<'a> Sink<'a> {
             buf,
             len: 0,
             overflow: false,
-            last: None,
         }
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        let Some(&last) = bytes.last() else {
-            return;
-        };
         let end = self.len.saturating_add(bytes.len());
         match self.buf.get_mut(self.len..end) {
             Some(dst) if !self.overflow => dst.copy_from_slice(bytes),
             _ => self.overflow = true,
         }
         self.len = end;
-        self.last = Some(last);
     }
 }
 
@@ -182,7 +176,11 @@ pub(crate) struct Scan<'a> {
     name_done: bool,
     link: Option<Sink<'a>>,
     link_done: bool,
-    component_open: bool,
+    /// The next `SL` component goes after a `/`. Every component is followed
+    /// by one, empty ones included, except a root, which is itself a `/`,
+    /// and a component whose text continues in the next one. Linux and
+    /// libarchive join them the same way (`.///file`, `/tmp//..`).
+    link_separator: bool,
     pub(crate) malformed: bool,
 }
 
@@ -197,7 +195,7 @@ impl<'a> Scan<'a> {
             name_done: false,
             link: None,
             link_done: false,
-            component_open: false,
+            link_separator: false,
             malformed: false,
         }
     }
@@ -416,24 +414,14 @@ impl<'a> Scan<'a> {
             let Some(sink) = &mut self.link else {
                 continue;
             };
-            let continuing = core::mem::replace(
-                &mut self.component_open,
-                flags.contains(SlComponentFlags::CONTINUE),
-            );
-            if continuing {
-                sink.push(content);
-                continue;
-            }
-            if flags.contains(SlComponentFlags::ROOT) {
-                if sink.len == 0 {
-                    sink.push(b"/");
-                }
-                continue;
-            }
-            if sink.last.is_some_and(|last| last != b'/') {
+            if self.link_separator {
                 sink.push(b"/");
             }
-            if flags.contains(SlComponentFlags::CURRENT) {
+            self.link_separator =
+                !flags.intersects(SlComponentFlags::ROOT | SlComponentFlags::CONTINUE);
+            if flags.contains(SlComponentFlags::ROOT) {
+                sink.push(b"/");
+            } else if flags.contains(SlComponentFlags::CURRENT) {
                 sink.push(b".");
             } else if flags.contains(SlComponentFlags::PARENT) {
                 sink.push(b"..");
@@ -489,6 +477,79 @@ mod tests {
         let len = scan.link_len().unwrap();
         assert!(scan.info.is_symlink());
         assert_eq!(&buf[..len], b"/usr/lib/../x");
+    }
+
+    const EMPTY: &[u8] = b"";
+
+    /// The flags and content of each component of an `SL` entry.
+    type Components = &'static [(u8, &'static [u8])];
+
+    /// Symlink targets with empty components: mkisofs writes `.///file`,
+    /// `/tmp//..` and `/tmp//../` with empty components, and an older
+    /// mkisofs writes roots in their place (libarchive's Rock Ridge
+    /// fixtures).
+    const EMPTY_COMPONENTS: [(Components, &[u8]); 8] = [
+        (
+            &[(0x02, EMPTY), (0x00, EMPTY), (0x00, EMPTY), (0x00, b"file")],
+            b".///file",
+        ),
+        (
+            &[(0x08, EMPTY), (0x00, b"tmp"), (0x00, EMPTY), (0x04, EMPTY)],
+            b"/tmp//..",
+        ),
+        (
+            &[
+                (0x08, EMPTY),
+                (0x00, b"tmp"),
+                (0x00, EMPTY),
+                (0x04, EMPTY),
+                (0x00, EMPTY),
+            ],
+            b"/tmp//../",
+        ),
+        (&[(0x08, EMPTY), (0x00, b"tmp"), (0x00, EMPTY)], b"/tmp/"),
+        (
+            &[(0x02, EMPTY), (0x08, EMPTY), (0x08, EMPTY), (0x00, b"file")],
+            b".///file",
+        ),
+        (
+            &[(0x08, EMPTY), (0x00, b"tmp"), (0x08, EMPTY), (0x04, EMPTY)],
+            b"/tmp//..",
+        ),
+        (
+            &[(0x04, EMPTY), (0x02, EMPTY), (0x04, EMPTY), (0x00, b"tmp")],
+            b".././../tmp",
+        ),
+        (
+            &[(0x08, EMPTY), (0x01, b"u"), (0x00, b"sr"), (0x00, EMPTY)],
+            b"/usr/",
+        ),
+    ];
+
+    fn link(area: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut buf = [0u8; 64];
+        let mut scan = Scan::new().with_link(&mut buf);
+        scan.feed(area, 0);
+        let len = scan.link_len().unwrap();
+        buf[..len].to_vec()
+    }
+
+    #[test]
+    fn symlink_keeps_empty_components() {
+        for (components, expected) in EMPTY_COMPONENTS {
+            assert_eq!(link(&sl(0x00, components)), expected);
+        }
+    }
+
+    #[test]
+    fn symlink_empty_components_span_entries() {
+        for (components, expected) in EMPTY_COMPONENTS {
+            for at in 1..components.len() {
+                let mut area = sl(0x01, &components[..at]);
+                area.extend(sl(0x00, &components[at..]));
+                assert_eq!(link(&area), expected, "split before component {at}");
+            }
+        }
     }
 
     #[test]
