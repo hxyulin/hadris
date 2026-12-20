@@ -9,7 +9,10 @@ use core::convert::Infallible;
 
 use hadris_fs::ErrorKind;
 
-use super::{BLOCK, drec_key, entry, extent_ref, fs_cmp, key, set_xfield, w16, w32, w64};
+use super::{
+    BLOCK, INODE_NO_RESOURCE_FORK, XATTR_FILE_SYSTEM_OWNED, drec_key, entry, extent_ref, fs_cmp,
+    key, set_xfield, w16, w32, w64,
+};
 use crate::types::OwnedEntry;
 use crate::types::filesystem::{SYMLINK_XATTR_NAME, XATTR_DATA_EMBEDDED};
 
@@ -322,7 +325,8 @@ fn inode_value(inode: &Inode<'_>) -> Vec<u8> {
     for at in [16, 24, 32, 40] {
         w64(&mut value, at, inode.time);
     }
-    w64(&mut value, 48, inode.flags);
+    w64(&mut value, 48, inode.flags | INODE_NO_RESOURCE_FORK);
+    w32(&mut value, 64, 1);
     w32(&mut value, 56, inode.nlink);
     w32(&mut value, 68, inode.bsd_flags);
     w32(&mut value, 72, inode.uid);
@@ -459,7 +463,9 @@ pub(crate) fn records(flat: &[Flat<'_>], time: u64, hashed: bool) -> Built {
                     .extend_from_slice(&(SYMLINK_XATTR_NAME.len() as u16 + 1).to_le_bytes());
                 attribute_key.extend_from_slice(SYMLINK_XATTR_NAME.as_bytes());
                 attribute_key.push(0);
-                let mut attribute = XATTR_DATA_EMBEDDED.to_le_bytes().to_vec();
+                let mut attribute = (XATTR_DATA_EMBEDDED | XATTR_FILE_SYSTEM_OWNED)
+                    .to_le_bytes()
+                    .to_vec();
                 attribute.extend_from_slice(&(target.len() as u16 + 1).to_le_bytes());
                 attribute.extend_from_slice(target.as_bytes());
                 attribute.push(0);
@@ -490,18 +496,5 @@ pub(crate) fn records(flat: &[Flat<'_>], time: u64, hashed: bool) -> Built {
         directories,
         symlinks,
         next_id,
-    }
-}
-
-/// The contents of every regular file in the order `flatten` numbers them.
-pub(crate) fn file_data<'a>(node: &'a ApfsNode, out: &mut Vec<&'a Content>) {
-    match &node.kind {
-        Kind::Directory(children) => {
-            for (_, child) in children {
-                file_data(child, out);
-            }
-        }
-        Kind::File(content) => out.push(content),
-        Kind::Symlink(_) => {}
     }
 }

@@ -1,9 +1,8 @@
-//! Layout and encoding of a new, empty, single-volume APFS container.
+//! Layout and encoding of a new single-volume APFS container.
 //!
-//! The container is laid out like the out-of-tree `mkapfs` writer's: block 0
-//! and the checkpoint descriptor and data areas first, then the space manager
-//! bookkeeping, the object maps and the volume's trees, with everything at
-//! transaction 1 and every metadata block allocated back to back.
+//! Block 0 and the checkpoint descriptor and data areas come first, then the
+//! internal pool with its ring of bitmap slots, then file data, the volume's
+//! trees and the object maps, with everything at transaction 1.
 
 use alloc::string::String;
 use alloc::vec;
@@ -12,7 +11,9 @@ use alloc::vec::Vec;
 use hadris_fs::{DateTime, ErrorKind};
 
 use super::tree::{self, ApfsNode};
-use super::{BLOCK, btree, object, omap, omap_entry, seal, timestamp, w16, w32, w64};
+use super::{
+    BLOCK, FREE_SLOT_END, WRITER, btree, object, omap, omap_entry, seal, timestamp, w16, w32, w64,
+};
 use crate::types::OwnedEntry;
 use crate::{ApfsError, Result};
 
@@ -36,9 +37,12 @@ const OBJ_EPHEMERAL: u32 = 0x8000_0000;
 const BLOCKS_PER_CHUNK: u64 = (BLOCK * 8) as u64;
 const CHUNKS_PER_CIB: u64 = ((BLOCK - 40) / 32) as u64;
 const SPACEMAN_STRUCT_SIZE: usize = 2520;
-const SPACEMAN_ADDR_OFFSET: usize = 2528;
+const SPACEMAN_IP_FQ_NODE_LIMIT_OFFSET: usize = 224;
 const SPACEMAN_MAIN_FQ_NODE_LIMIT_OFFSET: usize = 264;
-const MAX_CIBS: u64 = ((BLOCK - SPACEMAN_ADDR_OFFSET) / 8) as u64;
+const SPACEMAN_VERSIONED: u32 = 1;
+const IP_BITMAP_COPIES: u64 = 16;
+const IP_COPIES: u64 = 3;
+const BLOCKS_PER_VOLUME: u64 = (512 << 20) / BLOCK as u64;
 
 const NX_EPHEMERAL_INFO_OFFSET: usize = 1312;
 const NX_EPH_INFO_VERSION_1: u64 = 1;
@@ -59,15 +63,57 @@ fn main_fq_node_limit(blocks: u64) -> u16 {
     if limit == 2 { 3 } else { limit as u16 }
 }
 
-/// The fewest blocks a container can have: the fixed areas plus room for the
-/// space manager, the trees and a few blocks to write into.
-pub(crate) const MIN_BLOCKS: u64 = FIRST_FREE + 32;
+fn ip_fq_node_limit(chunks: u64) -> u16 {
+    let limit = 3 * (chunks + 751) / 1127 - 1;
+    if limit == 2 { 3 } else { limit as u16 }
+}
+
+/// The fewest blocks a container can have: the fixed areas and the internal
+/// pool, plus room for the trees and a few blocks to write into.
+pub(crate) const MIN_BLOCKS: u64 = FIRST_FREE + IP_BITMAP_COPIES + IP_COPIES * 2 + 32;
+
+/// The internal pool, which holds the chunk-info blocks and chunk bitmaps, and
+/// where the space manager keeps the arrays that describe it.
+#[derive(Debug, Clone, Copy)]
+struct Pool {
+    cibs: u64,
+    blocks: u64,
+    /// Blocks in one copy of the pool's own bitmap.
+    bitmap_size: u64,
+    bitmap_slots: u64,
+    current_offset: usize,
+    next_offset: usize,
+    cib_offset: usize,
+}
+
+impl Pool {
+    fn new(chunks: u64) -> core::result::Result<Self, ErrorKind> {
+        let cibs = chunks.div_ceil(CHUNKS_PER_CIB);
+        let blocks = IP_COPIES * (chunks + cibs);
+        let bitmap_size = blocks.div_ceil(BLOCKS_PER_CHUNK);
+        let bitmap_slots = IP_BITMAP_COPIES * bitmap_size;
+        let current_offset = SPACEMAN_STRUCT_SIZE as u64 + 8 * bitmap_size;
+        let next_offset = current_offset + (2 * bitmap_size).next_multiple_of(8);
+        let cib_offset = next_offset + (2 * bitmap_slots).next_multiple_of(8);
+        if cib_offset + 8 * cibs > BLOCK as u64 {
+            return Err(ErrorKind::LimitExceeded);
+        }
+        Ok(Self {
+            cibs,
+            blocks,
+            bitmap_size,
+            bitmap_slots,
+            current_offset: current_offset as usize,
+            next_offset: next_offset as usize,
+            cib_offset: cib_offset as usize,
+        })
+    }
+}
 
 /// Options for formatting a new APFS container.
 ///
 /// The container holds one unencrypted volume that stores directory entries
-/// as normalization-insensitive hashed keys by default, the layout the
-/// out-of-tree `mkapfs` writer produces and the writable driver accepts.
+/// as normalization-insensitive hashed keys by default.
 #[derive(Debug, Clone)]
 pub struct ApfsOptions {
     pub(crate) label: String,
@@ -77,7 +123,7 @@ pub struct ApfsOptions {
     pub(crate) container_uuid: Option<[u8; 16]>,
     pub(crate) volume_uuid: Option<[u8; 16]>,
     pub(crate) normalization_insensitive: bool,
-    pub(crate) root: Option<ApfsNode>,
+    pub(crate) root: ApfsNode,
 }
 
 impl Default for ApfsOptions {
@@ -98,7 +144,7 @@ impl ApfsOptions {
             container_uuid: None,
             volume_uuid: None,
             normalization_insensitive: true,
-            root: None,
+            root: ApfsNode::directory(),
         }
     }
 
@@ -171,7 +217,7 @@ impl ApfsOptions {
     /// `AlreadyExists` when a directory holds two names the volume compares
     /// equal.
     pub fn with_root(mut self, root: ApfsNode) -> Self {
-        self.root = Some(root);
+        self.root = root;
         self
     }
 }
@@ -224,6 +270,7 @@ fn plan_error(error: ApfsError) -> ErrorKind {
 struct Alloc {
     next: u64,
     limit: u64,
+    skipped: Vec<(u64, u64)>,
 }
 
 impl Alloc {
@@ -239,15 +286,20 @@ impl Alloc {
     }
 
     fn meta(&mut self, count: u64) -> Result<u64> {
+        let mut next = self.next;
         loop {
-            let end = self.next.saturating_add(count);
+            let end = next.saturating_add(count);
             match [OID_SPACEMAN, OID_REAPER]
                 .iter()
-                .find(|oid| (self.next..end).contains(*oid))
+                .find(|oid| (next..end).contains(*oid))
             {
-                Some(oid) => self.next = oid + 1,
+                Some(oid) => next = oid + 1,
                 None => break,
             }
+        }
+        if next > self.next {
+            self.skipped.push((self.next, next.min(self.limit)));
+            self.next = next;
         }
         self.data(count)
     }
@@ -258,27 +310,39 @@ impl Alloc {
     }
 }
 
+/// Where a nonempty file's data goes, with its planned length in bytes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileData<'a> {
+    pub(crate) block: u64,
+    pub(crate) len: u64,
+    pub(crate) content: &'a tree::Content,
+}
+
 /// Where every block of a new container goes, and the bytes that go there.
-pub(crate) struct Plan {
-    pub(crate) block_count: u64,
-    pub(crate) chunk_count: u64,
-    cib_count: u64,
-    cib_start: u64,
-    pub(crate) bitmap_start: u64,
+pub(crate) struct Plan<'a> {
+    block_count: u64,
+    chunk_count: u64,
+    pool: Pool,
+    pool_bitmaps: u64,
+    pool_start: u64,
     cont_omap: u64,
-    /// Blocks `0..used` are allocated; everything after is free.
-    pub(crate) used: u64,
+    /// Blocks `0..end` are allocated, except for the `skipped` ranges.
+    end: u64,
+    skipped: Vec<(u64, u64)>,
     next_oid: u64,
     container_uuid: [u8; 16],
     volume_uuid: [u8; 16],
-    data_spans: Vec<(u64, u64)>,
+    files: Vec<FileData<'a>>,
     metadata: Vec<(u64, Vec<u8>)>,
 }
 
-impl Plan {
-    /// Plans a container of `bytes` bytes, allocating file data first and then
-    /// the bookkeeping and the trees, like `mkapfs`. Nothing is written.
-    pub(crate) fn new(options: &ApfsOptions, bytes: u64) -> core::result::Result<Self, ErrorKind> {
+impl<'a> Plan<'a> {
+    /// Plans a container of `bytes` bytes, allocating the internal pool first,
+    /// then file data and then the trees. Nothing is written.
+    pub(crate) fn new(
+        options: &'a ApfsOptions,
+        bytes: u64,
+    ) -> core::result::Result<Self, ErrorKind> {
         if bytes % BLOCK as u64 != 0 {
             return Err(ErrorKind::InvalidInput);
         }
@@ -293,34 +357,34 @@ impl Plan {
         let time_ns = timestamp::<core::convert::Infallible>(options.time)
             .map_err(|_| ErrorKind::InvalidInput)?;
         let chunk_count = block_count.div_ceil(BLOCKS_PER_CHUNK);
-        let cib_count = chunk_count.div_ceil(CHUNKS_PER_CIB);
-        if cib_count > MAX_CIBS {
-            return Err(ErrorKind::LimitExceeded);
-        }
+        let pool = Pool::new(chunk_count)?;
 
         let hashed = options.normalization_insensitive;
-        let empty = ApfsNode::directory();
-        let root = options.root.as_ref().unwrap_or(&empty);
-        let mut flat = tree::flatten(root, hashed)?;
+        let mut flat = tree::flatten(&options.root, hashed)?;
 
         let mut alloc = Alloc {
             next: FIRST_FREE,
             limit: block_count,
+            skipped: Vec::new(),
         };
+        let pool_bitmaps = alloc.meta(pool.bitmap_slots).map_err(plan_error)?;
+        let pool_start = alloc.meta(pool.blocks).map_err(plan_error)?;
         let mut data_blocks = 0;
-        let mut data_spans = Vec::new();
+        let mut files = Vec::new();
         for inode in &mut flat {
-            if matches!(inode.node.kind, tree::Kind::File(_)) {
-                let count = inode.data_blocks();
-                if count > 0 {
-                    inode.data_block = alloc.data(count).map_err(plan_error)?;
-                    data_blocks += count;
-                }
-                data_spans.push((inode.data_block, inode.size()));
+            let count = inode.data_blocks();
+            if let tree::Kind::File(content) = &inode.node.kind
+                && count > 0
+            {
+                inode.data_block = alloc.data(count).map_err(plan_error)?;
+                data_blocks += count;
+                files.push(FileData {
+                    block: inode.data_block,
+                    len: inode.size(),
+                    content,
+                });
             }
         }
-        let cib_start = alloc.meta(cib_count).map_err(plan_error)?;
-        let bitmap_start = alloc.meta(chunk_count).map_err(plan_error)?;
         let cont_omap = alloc.meta(1).map_err(plan_error)?;
         let apsb = alloc.meta(1).map_err(plan_error)?;
         let vol_omap = alloc.meta(1).map_err(plan_error)?;
@@ -370,7 +434,7 @@ impl Plan {
             .unwrap_or_else(|| derive_uuid(&material, 2));
 
         let volume_blocks = data_blocks
-            + 2
+            + 1
             + (extentref.nodes.len() + snapmeta.nodes.len() + fs.nodes.len() + vol_tree.nodes.len())
                 as u64;
         let mut volume = object(OID_VOLUME, XID, 13, 0);
@@ -385,6 +449,9 @@ impl Plan {
             },
         );
         w64(&mut volume, 88, volume_blocks);
+        w16(&mut volume, 96, 5);
+        w32(&mut volume, 104, 6);
+        w16(&mut volume, 112, 1);
         w32(&mut volume, 116, 2);
         w32(&mut volume, 120, OBJ_PHYSICAL | 2);
         w32(&mut volume, 124, OBJ_PHYSICAL | 2);
@@ -400,11 +467,9 @@ impl Plan {
         volume[240..256].copy_from_slice(&volume_uuid);
         w64(&mut volume, 256, time_ns);
         w64(&mut volume, 264, 1);
-        for at in [272, 320] {
-            volume[at..at + 6].copy_from_slice(b"hadris");
-            w64(&mut volume, at + 32, time_ns);
-            w64(&mut volume, at + 40, XID);
-        }
+        volume[272..272 + WRITER.len()].copy_from_slice(WRITER);
+        w64(&mut volume, 272 + 32, time_ns);
+        w64(&mut volume, 272 + 40, XID);
         volume[704..704 + label.len()].copy_from_slice(label);
         w32(&mut volume, 960, 3);
         seal(&mut volume);
@@ -422,31 +487,23 @@ impl Plan {
         Ok(Self {
             block_count,
             chunk_count,
-            cib_count,
-            cib_start,
-            bitmap_start,
+            pool,
+            pool_bitmaps,
+            pool_start,
             cont_omap,
-            used: alloc.next,
+            end: alloc.next,
+            skipped: alloc.skipped,
             next_oid,
             container_uuid,
             volume_uuid,
-            data_spans,
+            files,
             metadata,
         })
     }
 
-    /// Where each nonempty file's data goes, with its planned length and contents, in tree order.
-    pub(crate) fn data<'a>(&self, options: &'a ApfsOptions) -> Vec<(u64, u64, &'a tree::Content)> {
-        let mut files = Vec::new();
-        if let Some(root) = &options.root {
-            tree::file_data(root, &mut files);
-        }
-        self.data_spans
-            .iter()
-            .copied()
-            .zip(files)
-            .filter_map(|((block, len), content)| (len > 0).then_some((block, len, content)))
-            .collect()
+    /// Every nonempty file's data, in tree order.
+    pub(crate) fn files(&self) -> &[FileData<'a>] {
+        &self.files
     }
 
     pub(crate) fn formatted(&self) -> Formatted {
@@ -462,9 +519,29 @@ impl Plan {
         self.block_count - 1
     }
 
-    /// How many leading chunks have an allocated block; later bitmaps are zero.
-    pub(crate) fn used_chunks(&self) -> u64 {
-        self.used.div_ceil(BLOCKS_PER_CHUNK)
+    /// How many leading chunks have an allocated block. Later ones have no bitmap.
+    fn used_chunks(&self) -> u64 {
+        self.end.div_ceil(BLOCKS_PER_CHUNK)
+    }
+
+    /// How many blocks of `range` are allocated.
+    fn used_in(&self, range: core::ops::Range<u64>) -> u64 {
+        let overlap =
+            |start: u64, end: u64| end.min(range.end).saturating_sub(start.max(range.start));
+        let skipped: u64 = self
+            .skipped
+            .iter()
+            .map(|&(start, end)| overlap(start, end))
+            .sum();
+        overlap(0, self.end) - skipped
+    }
+
+    fn cib_start(&self) -> u64 {
+        self.pool_start
+    }
+
+    fn bitmap_start(&self) -> u64 {
+        self.pool_start + self.pool.cibs
     }
 
     /// The checkpoint descriptor and data areas, which a format zeroes so
@@ -476,6 +553,11 @@ impl Plan {
     /// The block holding the container superblock of the one checkpoint.
     pub(crate) fn checkpoint_block(&self) -> u64 {
         DESC_BASE + 1
+    }
+
+    /// APFS allows one volume for every 512 MiB, up to 100.
+    fn max_volumes(&self) -> u32 {
+        self.block_count.div_ceil(BLOCKS_PER_VOLUME).min(100) as u32
     }
 
     fn ephemeral_info(&self) -> u64 {
@@ -512,89 +594,74 @@ impl Plan {
         w64(&mut nx, 152, OID_SPACEMAN);
         w64(&mut nx, 160, self.cont_omap);
         w64(&mut nx, 168, OID_REAPER);
-        w32(&mut nx, 180, 1);
+        w32(&mut nx, 180, self.max_volumes());
         w64(&mut nx, 184, OID_VOLUME);
         w64(&mut nx, NX_EPHEMERAL_INFO_OFFSET, self.ephemeral_info());
         seal(&mut nx);
         nx
     }
 
-    /// The allocation bitmap of `chunk`: blocks below `used` are set.
-    pub(crate) fn bitmap(&self, chunk: u64) -> Vec<u8> {
+    /// The allocation bitmap of `chunk`.
+    fn bitmap(&self, chunk: u64) -> Vec<u8> {
         let start = chunk * BLOCKS_PER_CHUNK;
-        let used = self
-            .used
-            .saturating_sub(start)
-            .min(self.block_count - start)
-            .min(BLOCKS_PER_CHUNK);
         let mut bitmap = vec![0; BLOCK];
-        let full = (used / 8) as usize;
-        bitmap[..full].fill(0xff);
-        if used % 8 != 0 {
-            bitmap[full] = (1_u8 << (used % 8)) - 1;
+        let end = self.end.saturating_sub(start).min(BLOCKS_PER_CHUNK);
+        set_bits(&mut bitmap, 0, end);
+        for &(from, to) in &self.skipped {
+            for block in from.max(start)..to.min(start + BLOCKS_PER_CHUNK) {
+                let bit = (block - start) as usize;
+                bitmap[bit / 8] &= !(1 << (bit % 8));
+            }
         }
         bitmap
     }
 
-    /// Every block except the bitmaps, the container superblock, file data and
-    /// the zeroed rest of the checkpoint areas. It hands over the trees the plan
+    /// Every block except the container superblock, file data and the zeroed
+    /// rest of the checkpoint areas. It hands over the trees the plan
     /// built, so it can be called once.
     pub(crate) fn blocks(&mut self) -> Result<Vec<(u64, Vec<u8>)>> {
         let mut out = core::mem::take(&mut self.metadata);
 
-        for index in 0..self.cib_count {
+        for index in 0..self.pool.cibs {
             let first = index * CHUNKS_PER_CIB;
             let last = (first + CHUNKS_PER_CIB).min(self.chunk_count);
-            let block = self.cib_start + index;
+            let block = self.cib_start() + index;
             let mut cib = object(block, XID, OBJ_PHYSICAL | 7, 0);
             w32(&mut cib, 32, index as u32);
             w32(&mut cib, 36, (last - first) as u32);
             for (slot, chunk) in (first..last).enumerate() {
                 let start = chunk * BLOCKS_PER_CHUNK;
                 let count = (self.block_count - start).min(BLOCKS_PER_CHUNK);
-                let used = self.used.saturating_sub(start).min(count);
+                let used = self.used_in(start..start + count);
                 let at = 40 + slot * 32;
                 w64(&mut cib, at, XID);
                 w64(&mut cib, at + 8, start);
                 w32(&mut cib, at + 16, count as u32);
                 w32(&mut cib, at + 20, (count - used) as u32);
-                w64(&mut cib, at + 24, self.bitmap_start + chunk);
+                if chunk < self.used_chunks() {
+                    w64(&mut cib, at + 24, self.bitmap_start() + chunk);
+                }
             }
             seal(&mut cib);
             out.push((block, cib));
         }
 
-        let mut spaceman = object(OID_SPACEMAN, XID, OBJ_EPHEMERAL | 5, 0);
-        w32(&mut spaceman, 32, BLOCK as u32);
-        w32(&mut spaceman, 36, BLOCKS_PER_CHUNK as u32);
-        w32(&mut spaceman, 40, CHUNKS_PER_CIB as u32);
-        w32(&mut spaceman, 44, ((BLOCK - 40) / 8) as u32);
-        w64(&mut spaceman, 48, self.block_count);
-        w64(&mut spaceman, 56, self.chunk_count);
-        w32(&mut spaceman, 64, self.cib_count as u32);
-        w32(&mut spaceman, 68, 0);
-        w64(&mut spaceman, 72, self.block_count - self.used);
-        w32(&mut spaceman, 80, SPACEMAN_ADDR_OFFSET as u32);
-        w16(
-            &mut spaceman,
-            SPACEMAN_MAIN_FQ_NODE_LIMIT_OFFSET,
-            main_fq_node_limit(self.block_count),
-        );
-        w32(&mut spaceman, 336, 1);
-        w32(&mut spaceman, 340, SPACEMAN_STRUCT_SIZE as u32);
-        for index in 0..self.cib_count {
-            w64(
-                &mut spaceman,
-                SPACEMAN_ADDR_OFFSET + index as usize * 8,
-                self.cib_start + index,
-            );
+        for chunk in 0..self.used_chunks() {
+            out.push((self.bitmap_start() + chunk, self.bitmap(chunk)));
         }
-        seal(&mut spaceman);
-        out.push((DATA_BASE, spaceman));
+        let live = self.pool.cibs + self.used_chunks();
+        for index in 0..self.pool.bitmap_size {
+            let mut bitmap = vec![0; BLOCK];
+            let bits = live
+                .saturating_sub(index * BLOCKS_PER_CHUNK)
+                .min(BLOCKS_PER_CHUNK);
+            set_bits(&mut bitmap, 0, bits);
+            out.push((self.pool_bitmaps + index, bitmap));
+        }
+        out.push((DATA_BASE, self.spaceman()));
 
         let mut reaper = object(OID_REAPER, XID, OBJ_EPHEMERAL | 17, 0);
         w64(&mut reaper, 32, 1);
-        w64(&mut reaper, 40, 1);
         w32(&mut reaper, 64, 1);
         w32(&mut reaper, 108, (BLOCK - 112) as u32);
         seal(&mut reaper);
@@ -620,46 +687,166 @@ impl Plan {
         out.push((DESC_BASE, map));
         Ok(out)
     }
+
+    fn spaceman(&self) -> Vec<u8> {
+        let pool = &self.pool;
+        let mut spaceman = object(OID_SPACEMAN, XID, OBJ_EPHEMERAL | 5, 0);
+        w32(&mut spaceman, 32, BLOCK as u32);
+        w32(&mut spaceman, 36, BLOCKS_PER_CHUNK as u32);
+        w32(&mut spaceman, 40, CHUNKS_PER_CIB as u32);
+        w32(&mut spaceman, 44, ((BLOCK - 40) / 8) as u32);
+        w64(&mut spaceman, 48, self.block_count);
+        w64(&mut spaceman, 56, self.chunk_count);
+        w32(&mut spaceman, 64, pool.cibs as u32);
+        w64(
+            &mut spaceman,
+            72,
+            self.block_count - self.used_in(0..self.block_count),
+        );
+        w32(&mut spaceman, 80, pool.cib_offset as u32);
+        w32(
+            &mut spaceman,
+            128,
+            (pool.cib_offset + pool.cibs as usize * 8) as u32,
+        );
+        w32(&mut spaceman, 144, SPACEMAN_VERSIONED);
+        w32(&mut spaceman, 148, IP_BITMAP_COPIES as u32);
+        w64(&mut spaceman, 152, pool.blocks);
+        w32(&mut spaceman, 160, pool.bitmap_size as u32);
+        w32(&mut spaceman, 164, pool.bitmap_slots as u32);
+        w64(&mut spaceman, 168, self.pool_bitmaps);
+        w64(&mut spaceman, 176, self.pool_start);
+        w16(
+            &mut spaceman,
+            SPACEMAN_IP_FQ_NODE_LIMIT_OFFSET,
+            ip_fq_node_limit(self.chunk_count),
+        );
+        w16(
+            &mut spaceman,
+            SPACEMAN_MAIN_FQ_NODE_LIMIT_OFFSET,
+            main_fq_node_limit(self.block_count),
+        );
+        w16(&mut spaceman, 320, pool.bitmap_size as u16);
+        w16(&mut spaceman, 322, pool.bitmap_slots as u16 - 1);
+        w32(&mut spaceman, 324, SPACEMAN_STRUCT_SIZE as u32);
+        w32(&mut spaceman, 328, pool.current_offset as u32);
+        w32(&mut spaceman, 332, pool.next_offset as u32);
+        w32(&mut spaceman, 336, 1);
+        w32(&mut spaceman, 340, SPACEMAN_STRUCT_SIZE as u32);
+        for index in 0..pool.bitmap_size as usize {
+            w64(&mut spaceman, SPACEMAN_STRUCT_SIZE + index * 8, XID);
+            w16(&mut spaceman, pool.current_offset + index * 2, index as u16);
+        }
+        for slot in 0..pool.bitmap_slots {
+            let next = if slot < pool.bitmap_size || slot + 1 == pool.bitmap_slots {
+                FREE_SLOT_END
+            } else {
+                slot as u16 + 1
+            };
+            w16(&mut spaceman, pool.next_offset + slot as usize * 2, next);
+        }
+        for index in 0..pool.cibs {
+            w64(
+                &mut spaceman,
+                pool.cib_offset + index as usize * 8,
+                self.cib_start() + index,
+            );
+        }
+        seal(&mut spaceman);
+        spaceman
+    }
+}
+
+/// Sets bits `from..to` of `bitmap`.
+fn set_bits(bitmap: &mut [u8], from: u64, to: u64) {
+    for bit in from as usize..to as usize {
+        bitmap[bit / 8] |= 1 << (bit % 8);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn plan(blocks: u64) -> Plan {
-        Plan::new(&ApfsOptions::new(), blocks * BLOCK as u64).unwrap()
+    /// The most blocks whose chunk-info addresses fit in the space manager.
+    const MAX_BLOCKS: u64 = 181 * CHUNKS_PER_CIB * BLOCKS_PER_CHUNK;
+
+    fn plan(options: &ApfsOptions, blocks: u64) -> Plan<'_> {
+        Plan::new(options, blocks * BLOCK as u64).unwrap()
+    }
+
+    fn u32_at(data: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+    }
+
+    fn u64_at(data: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
     }
 
     #[test]
-    fn emitted_blocks_tile_exactly_the_used_prefix() {
-        let mut plan = plan(4096);
-        let blocks = plan.blocks().unwrap();
-        assert!(blocks.iter().all(|(_, bytes)| bytes.len() == BLOCK));
-        let mut emitted: Vec<u64> = blocks.iter().map(|(block, _)| *block).collect();
-        let before = emitted.len();
-        emitted.sort_unstable();
-        emitted.dedup();
-        assert_eq!(emitted.len(), before, "a block is emitted twice");
-        let mut covered = emitted;
-        covered.push(0);
-        covered.extend(plan.areas());
-        covered.extend(plan.bitmap_start..plan.bitmap_start + plan.chunk_count);
-        covered.sort_unstable();
-        covered.dedup();
-        assert_eq!(covered, (0..plan.used).collect::<Vec<_>>());
-    }
+    fn allocated_blocks_are_exactly_the_planned_ones() {
+        let options = ApfsOptions::new();
+        // The pool of the last size steps over the two avoided blocks.
+        for size in [4096, 40_000, 1024 * BLOCKS_PER_CHUNK] {
+            let mut plan = plan(&options, size);
+            let blocks = plan.blocks().unwrap();
+            assert!(blocks.iter().all(|(_, bytes)| bytes.len() == BLOCK));
+            let mut planned: Vec<u64> = blocks.iter().map(|(block, _)| *block).collect();
+            let emitted = planned.len();
+            planned.sort_unstable();
+            planned.dedup();
+            assert_eq!(planned.len(), emitted, "a block is emitted twice");
+            assert!(!planned.contains(&OID_SPACEMAN) && !planned.contains(&OID_REAPER));
+            planned.push(0);
+            planned.extend(plan.areas());
+            planned.extend(plan.pool_bitmaps..plan.pool_bitmaps + plan.pool.bitmap_slots);
+            planned.extend(plan.pool_start..plan.pool_start + plan.pool.blocks);
+            planned.sort_unstable();
+            planned.dedup();
+            assert!(plan.end <= BLOCKS_PER_CHUNK);
+            let bitmap = plan.bitmap(0);
+            let marked: Vec<u64> = (0..BLOCKS_PER_CHUNK)
+                .filter(|bit| bitmap[(bit / 8) as usize] & (1 << (bit % 8)) != 0)
+                .collect();
+            assert_eq!(marked, planned, "{size} blocks");
+            assert_eq!(plan.used_in(0..size), planned.len() as u64);
 
-    #[test]
-    fn bitmap_marks_exactly_the_used_prefix() {
-        let plan = plan(40_000);
-        assert_eq!(plan.chunk_count, 2);
-        let first = plan.bitmap(0);
-        let used = plan.used as usize;
-        for bit in 0..BLOCK * 8 {
-            let set = first[bit / 8] & (1 << (bit % 8)) != 0;
-            assert_eq!(set, bit < used, "bit {bit}");
+            let cib = &blocks
+                .iter()
+                .find(|(block, _)| *block == plan.pool_start)
+                .unwrap()
+                .1;
+            let chunk = size.min(BLOCKS_PER_CHUNK);
+            assert_eq!(u64::from(u32_at(cib, 60)), chunk - planned.len() as u64);
+            assert_eq!(u64_at(cib, 64), plan.bitmap_start());
+            if plan.chunk_count > 1 {
+                assert_eq!(u64_at(cib, 96), 0, "an untouched chunk has a bitmap");
+            }
         }
-        assert!(plan.bitmap(1).iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn the_pool_is_described_by_the_space_manager() {
+        use crate::write::Pool as ParsedPool;
+        let options = ApfsOptions::new();
+        for size in [4096, 40_000, 130 * BLOCKS_PER_CHUNK, MAX_BLOCKS] {
+            let mut plan = plan(&options, size);
+            let spaceman = plan.spaceman();
+            let mut parsed = ParsedPool::parse::<()>(&spaceman, size).unwrap();
+            let blocks = plan.blocks().unwrap();
+            for index in 0..parsed.bitmaps.len() {
+                let at = parsed.bitmap_block(index);
+                parsed.bitmaps[index].bytes = blocks
+                    .iter()
+                    .find(|(block, _)| *block == at)
+                    .unwrap()
+                    .1
+                    .clone();
+            }
+            let live = (plan.pool_start..plan.bitmap_start() + plan.used_chunks()).collect();
+            assert!(parsed.holds_exactly(&live), "{size} blocks");
+            assert_eq!(plan.pool.blocks, 3 * (plan.chunk_count + plan.pool.cibs));
+        }
     }
 
     #[test]
@@ -673,7 +860,7 @@ mod tests {
             Plan::new(&options, (MIN_BLOCKS - 1) * BLOCK as u64).err(),
             Some(ErrorKind::NoSpace)
         );
-        let too_big = (MAX_CIBS * CHUNKS_PER_CIB * BLOCKS_PER_CHUNK + 1) * BLOCK as u64;
+        let too_big = (MAX_BLOCKS + 1) * BLOCK as u64;
         assert_eq!(
             Plan::new(&options, too_big).err(),
             Some(ErrorKind::LimitExceeded)
@@ -689,29 +876,26 @@ mod tests {
     #[test]
     fn identifiers_derive_from_the_inputs() {
         let base = ApfsOptions::new();
-        let a = plan(4096).formatted();
-        assert_eq!(a, plan(4096).formatted());
+        let a = plan(&base, 4096).formatted();
+        assert_eq!(a, plan(&base, 4096).formatted());
         assert_ne!(a.container_uuid, a.volume_uuid);
-        let seeded = Plan::new(&base.clone().with_seed(7), 4096 * 4096)
-            .unwrap()
-            .formatted();
+        let seeded = plan(&base.clone().with_seed(7), 4096).formatted();
         assert_ne!(seeded.volume_uuid, a.volume_uuid);
         assert_eq!(a.volume_uuid[6] >> 4, 4);
         assert_eq!(a.volume_uuid[8] >> 6, 2);
-        let fixed = Plan::new(&base.with_volume_uuid([9; 16]), 4096 * 4096)
-            .unwrap()
-            .formatted();
+        let fixed = plan(&base.with_volume_uuid([9; 16]), 4096).formatted();
         assert_eq!(fixed.volume_uuid, [9; 16]);
     }
 
     #[test]
     fn superblock_populates_ephemeral_info_and_spaceman_node_limit() {
+        let options = ApfsOptions::new();
         for (blocks, expected_min_blocks, expected_fq_limit) in [
             (16_384, 4u64, 4u16),
             (32_768, 8u64, 8u16),
             (65_536, 8u64, 15u16),
         ] {
-            let mut plan = plan(blocks);
+            let mut plan = plan(&options, blocks);
             let nx = plan.superblock();
             let info0 = u64::from_le_bytes(
                 nx[NX_EPHEMERAL_INFO_OFFSET..NX_EPHEMERAL_INFO_OFFSET + 8]

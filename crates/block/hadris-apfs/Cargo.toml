@@ -85,5 +85,9 @@ required-features = ["std", "sync"]
 name = "encryption_macos"
 required-features = ["encryption", "std"]
 
+[[test]]
+name = "fsck_macos"
+required-features = ["std", "sync", "write"]
+
 [lints]
 workspace = true

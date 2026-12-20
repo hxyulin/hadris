@@ -2,6 +2,7 @@ use crate::types::filesystem::{
     DirectoryEntryRecord, FS_TYPE_DIRECTORY_RECORD, FS_TYPE_FILE_EXTENT, FS_TYPE_INODE,
 };
 use crate::types::{FileExtentRecord, FileSystemKey, InodeRecord, OwnedEntry, VolumeSuperblock};
+use crate::types::{le_u16, le_u32, le_u64};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec,
@@ -15,6 +16,24 @@ pub(crate) mod mkfs;
 pub(crate) mod tree;
 pub(crate) const BLOCK: usize = 4096;
 pub(crate) type BlockRange = (u64, u64);
+/// Marks the end of the internal pool's list of free bitmap slots, and every
+/// slot in use.
+pub(crate) const FREE_SLOT_END: u16 = u16::MAX;
+/// The name recorded in a volume's formatting and modification history.
+pub(crate) const WRITER: &[u8] = b"hadris";
+/// The largest file an extent's 56-bit length can cover in whole blocks.
+pub(crate) const MAX_FILE_SIZE: u64 = (1 << 56) - BLOCK as u64;
+pub(crate) const INODE_NO_RESOURCE_FORK: u64 = 0x8000;
+const INODE_IS_PRIVATE: u64 = 1;
+const INODE_IS_SPARSE: u64 = 0x200;
+const XFIELD_NAME: u8 = 4;
+const XFIELD_STREAM: u8 = 8;
+const XFIELD_SPARSE_BYTES: u8 = 13;
+/// Extended attribute flag: the filesystem owns the attribute.
+pub(crate) const XATTR_FILE_SYSTEM_OWNED: u16 = 0x4;
+const MODIFIED_BY: usize = 320;
+const MODIFIED_BY_ENTRY: usize = 48;
+const MODIFIED_BY_END: usize = 704;
 
 pub(crate) enum WriteOperation<'a> {
     Write {
@@ -162,9 +181,6 @@ pub(crate) fn timestamp<E>(t: hadris_fs::DateTime) -> FsResult<u64, E> {
         .ok_or_else(|| ErrorKind::LimitExceeded.into())
 }
 fn attrs<E>(v: &mut [u8], a: &SetAttr) -> FsResult<(), E> {
-    if a.attributes().is_some_and(|v| !v.is_empty()) {
-        return Err(ErrorKind::Unsupported.into());
-    }
     if let Some(p) = a.permissions() {
         let ty = u16::from_le_bytes([v[80], v[81]]) & 0o170000;
         w16(v, 80, ty | p.bits() as u16);
@@ -183,6 +199,28 @@ fn attrs<E>(v: &mut [u8], a: &SetAttr) -> FsResult<(), E> {
         w64(v, 40, timestamp::<E>(t)?);
     }
     Ok(())
+}
+
+/// Records this writer as the newest entry of the volume's modification
+/// history, keeping the entries of other writers.
+pub(crate) fn record_writer(volume: &mut [u8], now: u64, xid: u64) {
+    let mut id = [0; 32];
+    id[..WRITER.len()].copy_from_slice(WRITER);
+    if volume[MODIFIED_BY..MODIFIED_BY + 32] != id {
+        volume.copy_within(
+            MODIFIED_BY..MODIFIED_BY_END - MODIFIED_BY_ENTRY,
+            MODIFIED_BY + MODIFIED_BY_ENTRY,
+        );
+        volume[MODIFIED_BY..MODIFIED_BY + 32].copy_from_slice(&id);
+    }
+    w64(volume, MODIFIED_BY + 32, now);
+    w64(volume, MODIFIED_BY + 40, xid);
+}
+
+/// Counts one change to an inode.
+fn bump_generation(inode: &mut [u8]) {
+    let generation = u32::from_le_bytes(inode[64..68].try_into().expect("inode value"));
+    w32(inode, 64, generation.wrapping_add(1));
 }
 
 fn key_id_type(k: &[u8]) -> (u64, u8) {
@@ -215,6 +253,8 @@ pub(crate) struct Records {
     pub hashed: bool,
 }
 impl Records {
+    /// Checks the records and returns the extents that hold data, without the
+    /// holes of sparse files.
     pub fn validate<E>(
         &self,
         volume: &VolumeSuperblock,
@@ -241,7 +281,11 @@ impl Records {
                         || (i.mode & 0o170000 == 0o100000 && i.is_compressed())
                         || !matches!(i.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
                         || (i.mode & 0o170000 != 0o040000 && i.link_or_child_count != 1)
-                        || raw64(&e.value, 48) & !u64::from(i.id == 3) != 0
+                        || raw64(&e.value, 48)
+                            & !(INODE_NO_RESOURCE_FORK
+                                | INODE_IS_SPARSE
+                                | if i.id == 3 { INODE_IS_PRIVATE } else { 0 })
+                            != 0
                     {
                         return Err(unsupported(
                             "APFS write inode flags, clones, links or file type",
@@ -255,7 +299,8 @@ impl Records {
                 4 => {
                     let x = crate::types::XattrRecord::parse(&e.key, &e.value)?;
                     if x.name != crate::types::filesystem::SYMLINK_XATTR_NAME
-                        || x.flags != crate::types::filesystem::XATTR_DATA_EMBEDDED
+                        || x.flags & !XATTR_FILE_SYSTEM_OWNED
+                            != crate::types::filesystem::XATTR_DATA_EMBEDDED
                     {
                         return Err(unsupported("APFS write extended attributes"));
                     }
@@ -266,7 +311,7 @@ impl Records {
                 6 => {
                     if e.key.len() != 8
                         || e.value.len() != 4
-                        || crate::types::le_u32(&e.value, 0)? != 1
+                        || le_u32(&e.value, 0)? != 1
                         || !streams.insert(k.id)
                     {
                         return Err(unsupported("APFS shared data streams"));
@@ -281,7 +326,6 @@ impl Records {
                         || x.length == 0
                         || x.length % BLOCK as u64 != 0
                         || x.logical_address % BLOCK as u64 != 0
-                        || x.physical_block == 0
                         || x.physical_block
                             .checked_add(x.length / BLOCK as u64)
                             .is_none_or(|end| end > blocks)
@@ -305,8 +349,7 @@ impl Records {
                     if e.key.len() != prefix + text.len() + 1
                         || e.key.last() != Some(&0)
                         || (self.hashed
-                            && crate::types::le_u32(&e.key, 8)?
-                                != ((hash << 10) | (text.len() as u32 + 1)))
+                            && le_u32(&e.key, 8)? != ((hash << 10) | (text.len() as u32 + 1)))
                     {
                         return Err(ErrorKind::Corrupt.into());
                     }
@@ -331,7 +374,7 @@ impl Records {
                 _ => return Err(unsupported("APFS filesystem record type for writes")),
             }
         }
-        if self.next_id >= 1 << 60
+        if !(tree::FIRST_USER_ID..1 << 60).contains(&self.next_id)
             || inodes
                 .get(&2)
                 .is_none_or(|i| i.mode & 0o170000 != 0o040000 || i.parent_id != 1)
@@ -375,21 +418,23 @@ impl Records {
             }
         }
         let mut physical = Vec::new();
+        let mut rooted = BTreeSet::from([1]);
         for i in inodes.values() {
             if !linked.contains(&i.id) || i.id >= self.next_id {
                 return Err(ErrorKind::Corrupt.into());
             }
-            let mut ancestors = BTreeSet::new();
-            let mut parent = i.parent_id;
-            while parent != 1 {
-                if !ancestors.insert(parent) {
+            let mut path = BTreeSet::new();
+            let mut at = i.id;
+            while !rooted.contains(&at) {
+                if !path.insert(at) {
                     return Err(ErrorKind::Corrupt.into());
                 }
-                parent = inodes
-                    .get(&parent)
+                at = inodes
+                    .get(&at)
                     .ok_or_else(|| Error::from(ErrorKind::Corrupt))?
                     .parent_id;
             }
+            rooted.append(&mut path);
             if i.mode & 0o170000 == 0o040000 {
                 if usize::try_from(i.link_or_child_count).ok()
                     != Some(children.get(&i.id).copied().unwrap_or(0))
@@ -408,16 +453,22 @@ impl Records {
             if i.mode & 0o170000 == 0o100000 {
                 let mut prev_end = 0u64;
                 for x in owned {
-                    if x.logical_address < prev_end {
-                        return Err(ErrorKind::Corrupt.into());
+                    if x.logical_address != prev_end {
+                        return Err(Error::new(
+                            ErrorKind::Corrupt,
+                            "APFS file extents overlap or leave a gap",
+                        ));
                     }
                     prev_end = x
                         .logical_address
                         .checked_add(x.length)
                         .ok_or(crate::ApfsError::AddressOverflow)?;
-                    physical.push((x.physical_block, x.physical_block + x.length / BLOCK as u64));
+                    if x.physical_block != 0 {
+                        physical
+                            .push((x.physical_block, x.physical_block + x.length / BLOCK as u64));
+                    }
                 }
-                if prev_end > rounded || (size > 0) != streams.contains(&i.id) {
+                if prev_end != rounded || (size > 0) != streams.contains(&i.id) {
                     return Err(unsupported("APFS file stream layout"));
                 }
             } else if !owned.is_empty() || streams.contains(&i.id) {
@@ -433,6 +484,7 @@ impl Records {
         if physical.windows(2).any(|p| p[0].1 > p[1].0) {
             return Err(unsupported("APFS cloned extents"));
         }
+        extents.retain(|x| x.physical_block != 0);
         Ok(extents)
     }
     fn range_for(&self, id: u64, record_type: u8) -> core::ops::Range<usize> {
@@ -472,8 +524,10 @@ impl Records {
     }
     pub fn touch_inode<E>(&mut self, id: u64, now: u64) -> FsResult<(), E> {
         let idx = self.inode_index::<E>(id)?;
-        w64(&mut self.entries[idx].value, 24, now);
-        w64(&mut self.entries[idx].value, 32, now);
+        let value = &mut self.entries[idx].value;
+        w64(value, 24, now);
+        w64(value, 32, now);
+        bump_generation(value);
         Ok(())
     }
     fn directory<E>(&self, id: u64) -> FsResult<(), E> {
@@ -538,9 +592,7 @@ impl Records {
             .filter(|n| *n >= 0)
             .ok_or_else(|| Error::from(ErrorKind::LimitExceeded))?;
         w32(&mut self.entries[idx].value, 56, n as u32);
-        w64(&mut self.entries[idx].value, 24, now);
-        w64(&mut self.entries[idx].value, 32, now);
-        Ok(())
+        self.touch_inode(parent, now)
     }
     fn remove_object_records<E>(&mut self, id: u64) -> FsResult<Vec<(u64, u64)>, E> {
         let range = self.object_range(id);
@@ -548,7 +600,9 @@ impl Records {
         for e in &self.entries[range.clone()] {
             if FileSystemKey::parse(&e.key)?.record_type == FS_TYPE_FILE_EXTENT {
                 let x = FileExtentRecord::parse(&e.key, &e.value)?;
-                freed.push((x.physical_block, x.length / BLOCK as u64));
+                if x.physical_block != 0 {
+                    freed.push((x.physical_block, x.length / BLOCK as u64));
+                }
             }
         }
         self.entries.drain(range);
@@ -620,12 +674,14 @@ impl Records {
                 w64(&mut val, 24, now);
                 w64(&mut val, 32, now);
                 w64(&mut val, 40, now);
+                w64(&mut val, 48, INODE_NO_RESOURCE_FORK);
+                w32(&mut val, 64, 1);
                 w32(&mut val, 56, u32::from(!directory));
                 w16(&mut val, 80, if directory { 0o040755 } else { 0o100644 });
                 attrs::<E>(&mut val, a)?;
                 let mut name_bytes = n.as_bytes().to_vec();
                 name_bytes.push(0);
-                set_xfield(&mut val, 4, 2, Some(name_bytes))?;
+                set_xfield(&mut val, XFIELD_NAME, 2, Some(name_bytes))?;
                 self.insert_sorted(entry(key(id, FS_TYPE_INODE), val));
                 let mut d = vec![0; 18];
                 w64(&mut d, 0, id);
@@ -715,9 +771,10 @@ impl Records {
                 let idx = self.inode_index::<E>(id)?;
                 w64(&mut self.entries[idx].value, 0, to_parent);
                 w64(&mut self.entries[idx].value, 32, now);
+                bump_generation(&mut self.entries[idx].value);
                 set_xfield(
                     &mut self.entries[idx].value,
-                    4,
+                    XFIELD_NAME,
                     2,
                     Some({
                         let mut b = text.as_bytes().to_vec();
@@ -742,8 +799,12 @@ impl Records {
             }
             WriteOperation::SetAttr { node, attrs: a } => {
                 let idx = self.inode_index::<E>(node)?;
+                if a.attributes().is_some_and(|v| !v.is_empty()) {
+                    return Err(ErrorKind::Unsupported.into());
+                }
                 attrs::<E>(&mut self.entries[idx].value, a)?;
                 w64(&mut self.entries[idx].value, 32, now);
+                bump_generation(&mut self.entries[idx].value);
                 Ok(MetadataOutcome {
                     created: None,
                     removed: None,
@@ -756,27 +817,61 @@ impl Records {
             _ => Err(ErrorKind::InvalidInput.into()),
         }
     }
+    /// Makes `extents`, which hold data and are sorted, the whole contents of
+    /// the `size`-byte file `id`, after `written` more bytes were written to it.
+    /// The ranges they leave uncovered are recorded as holes.
     pub fn replace_extents<E>(
         &mut self,
         id: u64,
         size: u64,
+        written: u64,
         extents: &[FileExtentRecord],
     ) -> FsResult<(), E> {
         let idx = self.inode_index::<E>(id)?;
-        let allocated = extents
+        let rounded = size.div_ceil(BLOCK as u64) * BLOCK as u64;
+        let mut covered = Vec::with_capacity(extents.len());
+        let mut holes = 0;
+        let mut at = 0;
+        for (logical, length, physical) in extents
             .iter()
-            .try_fold(0u64, |n, e| n.checked_add(e.length))
-            .ok_or(crate::ApfsError::AddressOverflow)?;
-        let mut stream = vec![0; 40];
-        w64(&mut stream, 0, size);
-        w64(&mut stream, 8, allocated);
-        w64(&mut stream, 24, size);
-        set_xfield(
-            &mut self.entries[idx].value,
-            8,
-            0x20,
-            if size > 0 { Some(stream) } else { None },
-        )?;
+            .map(|e| (e.logical_address, e.length, e.physical_block))
+            .chain([(rounded, 0, 0)])
+        {
+            if logical > at {
+                covered.push((at, logical - at, 0));
+                holes += logical - at;
+            }
+            if length > 0 {
+                covered.push((logical, length, physical));
+            }
+            at = logical + length;
+        }
+        let value = &mut self.entries[idx].value;
+        let stream = if size > 0 {
+            let mut stream = vec![0; 40];
+            visit_xfields::<E>(value, |ty, _, data| {
+                if ty == XFIELD_STREAM {
+                    stream.copy_from_slice(data);
+                }
+                Ok(())
+            })?;
+            let total = raw64(&stream, 24).saturating_add(written);
+            w64(&mut stream, 0, size);
+            w64(&mut stream, 8, rounded);
+            w64(&mut stream, 24, total);
+            Some(stream)
+        } else {
+            None
+        };
+        set_xfield(value, XFIELD_STREAM, 0x20, stream)?;
+        let sparse = (holes > 0).then(|| holes.to_le_bytes().to_vec());
+        set_xfield(value, XFIELD_SPARSE_BYTES, 0x28, sparse)?;
+        let flags = raw64(value, 48) & !INODE_IS_SPARSE;
+        w64(
+            value,
+            48,
+            flags | if holes > 0 { INODE_IS_SPARSE } else { 0 },
+        );
         let r8 = self.range_for(id, FS_TYPE_FILE_EXTENT);
         self.entries.drain(r8);
         let r6 = self.range_for(id, 6);
@@ -789,12 +884,12 @@ impl Records {
             .partition_point(|e| key_id_type(&e.key) < (id, FS_TYPE_FILE_EXTENT));
         self.entries.splice(
             at..at,
-            extents.iter().map(|e| {
+            covered.iter().map(|&(logical, length, physical)| {
                 let mut k = key(id, FS_TYPE_FILE_EXTENT);
-                k.extend_from_slice(&e.logical_address.to_le_bytes());
+                k.extend_from_slice(&logical.to_le_bytes());
                 let mut val = vec![0; 24];
-                w64(&mut val, 0, e.length);
-                w64(&mut val, 8, e.physical_block);
+                w64(&mut val, 0, length);
+                w64(&mut val, 8, physical);
                 entry(k, val)
             }),
         );
@@ -821,7 +916,7 @@ fn visit_xfields<E>(
         .len()
         .checked_sub(96 + table)
         .ok_or(crate::ApfsError::InputTooSmall)?;
-    if n > 2 || used != data_total {
+    if n > 3 || used != data_total {
         return Err(unsupported("APFS inode extended-field layout"));
     }
     let mut at = 96 + n * 4;
@@ -831,11 +926,13 @@ fn visit_xfields<E>(
             .get(96 + idx * 4..100 + idx * 4)
             .ok_or(crate::ApfsError::InputTooSmall)?;
         let len = usize::from(u16::from_le_bytes([h[2], h[3]]));
-        if !matches!(h[0], 4 | 8)
-            || seen & (1 << h[0]) != 0
-            || (h[0] == 8 && (len != 40 || h[1] != 0x20))
-            || (h[0] == 4 && h[1] != 2)
-        {
+        let expected = match h[0] {
+            XFIELD_NAME => h[1] == 2,
+            XFIELD_STREAM => len == 40 && h[1] == 0x20,
+            XFIELD_SPARSE_BYTES => len == 8 && h[1] == 0x28,
+            _ => false,
+        };
+        if !expected || seen & (1 << h[0]) != 0 {
             return Err(unsupported("APFS inode extended field"));
         }
         seen |= 1 << h[0];
@@ -843,10 +940,10 @@ fn visit_xfields<E>(
             .checked_add(len)
             .ok_or(crate::ApfsError::AddressOverflow)?;
         let data = v.get(at..end).ok_or(crate::ApfsError::InputTooSmall)?;
-        if h[0] == 8 && raw64(data, 16) != 0 {
+        if h[0] == XFIELD_STREAM && raw64(data, 16) != 0 {
             return Err(unsupported("APFS encrypted stream"));
         }
-        if h[0] == 4 {
+        if h[0] == XFIELD_NAME {
             let text = data
                 .strip_suffix(&[0])
                 .ok_or(crate::ApfsError::InvalidValue("APFS inode name terminator"))?;
@@ -914,7 +1011,6 @@ pub(crate) struct CibBlock {
     pub block: u64,
     pub bytes: Vec<u8>,
     pub first_chunk: usize,
-    pub chunk_count: usize,
 }
 #[derive(Debug)]
 pub(crate) struct Allocation {
@@ -934,21 +1030,6 @@ impl Allocation {
             .get(idx)
             .filter(|c| block >= c.start && block - c.start < u64::from(c.count))
             .map(|_| idx)
-    }
-    pub fn mark_dirty_range(&self, start: u64, count: u64, dirty: &mut BTreeSet<usize>) {
-        if count == 0 {
-            return;
-        }
-        let end = start.saturating_add(count);
-        let mut at = start;
-        while at < end {
-            let Some(idx) = self.chunk_for(at) else {
-                break;
-            };
-            dirty.insert(idx);
-            let c = &self.chunks[idx];
-            at = c.start + u64::from(c.count);
-        }
     }
     pub fn allocated(&self, block: u64) -> bool {
         self.chunk_for(block).is_some_and(|idx| {
@@ -1051,6 +1132,212 @@ impl Allocation {
     }
 }
 
+/// One block of the internal pool's bitmap, and the slot holding its current copy.
+#[derive(Debug)]
+pub(crate) struct PoolBitmap {
+    pub bytes: Vec<u8>,
+    slot: u16,
+    dirty: bool,
+}
+
+/// The internal pool: the blocks set aside for chunk-info blocks and chunk
+/// bitmaps. Its own bitmap moves through a ring of slots, one per transaction.
+#[derive(Debug)]
+pub(crate) struct Pool {
+    start: u64,
+    count: u64,
+    slots_start: u64,
+    next_free: Vec<u16>,
+    head: u16,
+    tail: u16,
+    pub bitmaps: Vec<PoolBitmap>,
+    xid_offset: usize,
+    current_offset: usize,
+    next_offset: usize,
+}
+
+impl Pool {
+    /// Reads the pool's description from a space manager block. The caller
+    /// fills in the bitmap bytes.
+    pub fn parse<E>(sm: &[u8], block_count: u64) -> FsResult<Self, E> {
+        let bad = || unsupported("APFS write internal pool layout");
+        let cibs = u64::from(le_u32(sm, 64)?);
+        let chunks = le_u64(sm, 56)?;
+        let count = le_u64(sm, 152)?;
+        let size = u64::from(le_u32(sm, 160)?);
+        let slots = u64::from(le_u32(sm, 164)?);
+        let slots_start = le_u64(sm, 168)?;
+        let start = le_u64(sm, 176)?;
+        let cib_offset = le_u32(sm, 80)? as usize;
+        let xid_offset = le_u32(sm, 324)? as usize;
+        let current_offset = le_u32(sm, 328)? as usize;
+        let next_offset = le_u32(sm, 332)? as usize;
+        if chunks
+            .checked_add(cibs)
+            .and_then(|n| n.checked_mul(3))
+            .is_none_or(|n| n != count)
+            || count == 0
+            || size != count.div_ceil(BLOCK as u64 * 8)
+            || slots <= size
+            || slots >= u64::from(FREE_SLOT_END)
+            || start.checked_add(count).is_none_or(|end| end > block_count)
+            || slots_start
+                .checked_add(slots)
+                .is_none_or(|end| end > block_count)
+        {
+            return Err(bad());
+        }
+        let (size, slots) = (size as usize, slots as usize);
+        let mut arrays = [
+            (xid_offset, size.saturating_mul(8)),
+            (current_offset, size.saturating_mul(2)),
+            (next_offset, slots * 2),
+            (cib_offset, (cibs as usize).saturating_mul(8)),
+        ];
+        arrays.sort_unstable();
+        let mut end = 2520;
+        for (offset, len) in arrays {
+            if offset < end {
+                return Err(bad());
+            }
+            end = offset.saturating_add(len);
+        }
+        if end > BLOCK {
+            return Err(bad());
+        }
+        let head = le_u16(sm, 320)?;
+        let tail = le_u16(sm, 322)?;
+        let next_free = (0..slots)
+            .map(|slot| le_u16(sm, next_offset + slot * 2))
+            .collect::<crate::Result<Vec<_>>>()?;
+        let mut seen = BTreeSet::new();
+        let mut bitmaps = Vec::with_capacity(size);
+        for index in 0..size {
+            let slot = le_u16(sm, current_offset + index * 2)?;
+            if next_free.get(usize::from(slot)) != Some(&FREE_SLOT_END) || !seen.insert(slot) {
+                return Err(bad());
+            }
+            bitmaps.push(PoolBitmap {
+                bytes: Vec::new(),
+                slot,
+                dirty: false,
+            });
+        }
+        let mut at = head;
+        loop {
+            let Some(&next) = next_free.get(usize::from(at)) else {
+                return Err(bad());
+            };
+            if !seen.insert(at) {
+                return Err(bad());
+            }
+            if next == FREE_SLOT_END {
+                break;
+            }
+            at = next;
+        }
+        if at != tail || seen.len() != slots {
+            return Err(bad());
+        }
+        Ok(Self {
+            start,
+            count,
+            slots_start,
+            next_free,
+            head,
+            tail,
+            bitmaps,
+            xid_offset,
+            current_offset,
+            next_offset,
+        })
+    }
+
+    pub fn blocks(&self) -> core::ops::Range<u64> {
+        self.start..self.start + self.count
+    }
+
+    /// The blocks that hold copies of the pool's bitmap.
+    pub fn slots(&self) -> core::ops::Range<u64> {
+        self.slots_start..self.slots_start + self.next_free.len() as u64
+    }
+
+    /// Where the current copy of bitmap block `index` is.
+    pub fn bitmap_block(&self, index: usize) -> u64 {
+        self.slots_start + u64::from(self.bitmaps[index].slot)
+    }
+
+    fn locate(&self, block: u64) -> Option<(usize, usize, u8)> {
+        let bit = block.checked_sub(self.start).filter(|b| *b < self.count)? as usize;
+        Some((bit / (BLOCK * 8), bit / 8 % BLOCK, 1 << (bit % 8)))
+    }
+
+    /// Whether the bitmap marks `live` as allocated and nothing else.
+    pub fn holds_exactly(&self, live: &BTreeSet<u64>) -> bool {
+        let set: u64 = self
+            .bitmaps
+            .iter()
+            .flat_map(|bitmap| &bitmap.bytes)
+            .map(|byte| u64::from(byte.count_ones()))
+            .sum();
+        set == live.len() as u64
+            && live.iter().all(|&block| {
+                self.locate(block)
+                    .is_some_and(|(index, byte, mask)| self.bitmaps[index].bytes[byte] & mask != 0)
+            })
+    }
+
+    pub fn allocate(&mut self) -> crate::Result<u64> {
+        for (index, bitmap) in self.bitmaps.iter_mut().enumerate() {
+            let Some(byte) = bitmap.bytes.iter().position(|byte| *byte != u8::MAX) else {
+                continue;
+            };
+            let bit = bitmap.bytes[byte].trailing_ones() as usize;
+            let offset = ((index * BLOCK + byte) * 8 + bit) as u64;
+            if offset >= self.count {
+                break;
+            }
+            bitmap.bytes[byte] |= 1 << bit;
+            bitmap.dirty = true;
+            return Ok(self.start + offset);
+        }
+        Err(crate::ApfsError::InvalidValue("APFS write space exhausted"))
+    }
+
+    pub fn free(&mut self, block: u64) {
+        if let Some((index, byte, mask)) = self.locate(block) {
+            self.bitmaps[index].bytes[byte] &= !mask;
+            self.bitmaps[index].dirty = true;
+        }
+    }
+
+    /// Moves every changed bitmap block to the oldest free slot, queues its
+    /// write and updates the space manager.
+    pub fn rotate(&mut self, sm: &mut [u8], xid: u64, writes: &mut Vec<(u64, Vec<u8>)>) {
+        for index in 0..self.bitmaps.len() {
+            if !self.bitmaps[index].dirty {
+                continue;
+            }
+            let old = self.bitmaps[index].slot;
+            let new = self.head;
+            self.next_free[usize::from(self.tail)] = old;
+            self.tail = old;
+            self.head = self.next_free[usize::from(new)];
+            self.next_free[usize::from(new)] = FREE_SLOT_END;
+            self.bitmaps[index].slot = new;
+            self.bitmaps[index].dirty = false;
+            writes.push((self.bitmap_block(index), self.bitmaps[index].bytes.clone()));
+            w64(sm, self.xid_offset + index * 8, xid);
+            w16(sm, self.current_offset + index * 2, new);
+        }
+        w16(sm, 320, self.head);
+        w16(sm, 322, self.tail);
+        for (slot, next) in self.next_free.iter().enumerate() {
+            w16(sm, self.next_offset + slot * 2, *next);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WriteState {
     pub nx: Vec<u8>,
@@ -1058,6 +1345,7 @@ pub(crate) struct WriteState {
     pub sm: Vec<u8>,
     pub reaper: Vec<u8>,
     pub allocation: Allocation,
+    pub pool: Pool,
     pub records: Records,
     pub cibs: Vec<CibBlock>,
     pub extents: Vec<FileExtentRecord>,
@@ -1097,6 +1385,35 @@ mod tests {
         let header = u64::from_le_bytes(e.key[..8].try_into().unwrap());
         assert_eq!(header & 0x0fff_ffff_ffff_ffff, 61);
         assert_eq!(header >> 60, 2);
+    }
+
+    #[test]
+    fn the_modification_history_keeps_other_writers() {
+        use super::record_writer;
+        let entry = |volume: &[u8], index: usize| {
+            let at = 320 + index * 48;
+            let id = volume[at..at + 32].to_vec();
+            let word = |at: usize| u64::from_le_bytes(volume[at..at + 8].try_into().unwrap());
+            (id, word(at + 32), word(at + 40))
+        };
+        let mut volume = vec![0; 4096];
+        for index in 0..8_usize {
+            let at = 320 + index * 48;
+            volume[at] = b'a' + index as u8;
+            volume[at + 40] = 8 - index as u8;
+        }
+        volume[704] = b'L';
+        record_writer(&mut volume, 50, 9);
+        record_writer(&mut volume, 60, 10);
+        let (id, time, xid) = entry(&volume, 0);
+        assert_eq!(&id[..7], b"hadris\0");
+        assert_eq!((time, xid), (60, 10));
+        for index in 1..8 {
+            let (id, _, xid) = entry(&volume, index);
+            assert_eq!(id[0], b'a' + index as u8 - 1);
+            assert_eq!(xid, 9 - index as u64);
+        }
+        assert_eq!(volume[704], b'L');
     }
 
     #[test]

@@ -21,8 +21,8 @@ crafted images exercise checkpoint fallback, per-node damage and feature
 refusal, and the `apfs_read` fuzz target runs locally. Experimental writes are
 opt-in and restricted to the layout documented in the
 [write scope](../../crates/block/hadris-apfs/README.md#experimental-writes).
-Persistence, interrupted-checkpoint and format tests exercise that subset, and
-modified or newly formatted images have been read with the independent
-`apfs-fuse` and `apfsutil`; this is not Apple `fsck_apfs` or native macOS write
-or format qualification. Snapshots, Fusion containers, hardware-encrypted
+Persistence, interrupted-checkpoint and format tests exercise that subset. On
+macOS, `fsck_macos.rs` also runs Apple's `fsck_apfs -n` on newly formatted and
+modified images and requires no errors or warnings. Mounting a written image
+with macOS itself is not qualified. Snapshots, Fusion containers, hardware-encrypted
 volumes and per-file keys remain out of scope.

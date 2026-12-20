@@ -3,8 +3,14 @@ use crate::common::write::image;
 use hadris_io::{Error, ErrorKind};
 use hadris_storage::{BlockIndex, BlockSize};
 
+/// Fails at a chosen write or flush, and tells completed writes apart from
+/// those a flush made durable.
 pub struct FaultDevice {
     pub bytes: Vec<u8>,
+    /// The bytes as of the last successful flush.
+    pub flushed: Vec<u8>,
+    /// Writes since then, as offsets and data.
+    pub pending: Vec<(usize, Vec<u8>)>,
     pub events: usize,
     pub fail_at: Option<usize>,
     pub torn: bool,
@@ -18,11 +24,31 @@ impl FaultDevice {
 
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
+            flushed: bytes.clone(),
+            pending: Vec::new(),
             bytes,
             events: 0,
             fail_at: None,
             torn: false,
         }
+    }
+
+    /// Every image a crash could leave: none of the unflushed writes reached
+    /// the disk, any single one did, or all of them did.
+    #[allow(dead_code)]
+    pub fn crash_images(&self) -> Vec<Vec<u8>> {
+        let mut images = vec![self.flushed.clone(), self.bytes.clone()];
+        for (start, data) in &self.pending {
+            let mut image = self.flushed.clone();
+            image[*start..start + data.len()].copy_from_slice(data);
+            images.push(image);
+        }
+        images
+    }
+
+    fn store(&mut self, start: usize, data: &[u8]) {
+        self.bytes[start..start + data.len()].copy_from_slice(data);
+        self.pending.push((start, data.to_vec()));
     }
 
     fn step(&mut self) -> Result<(), Error<core::convert::Infallible>> {
@@ -64,14 +90,18 @@ impl hadris_storage::sync::BlockDevice for FaultDevice {
         if result.is_err() {
             if self.torn {
                 let len = buf.len() / 2;
-                self.bytes[start..start + len].copy_from_slice(&buf[..len]);
+                self.store(start, &buf[..len]);
             }
             return result;
         }
-        self.bytes[start..start + buf.len()].copy_from_slice(buf);
+        self.store(start, buf);
         Ok(())
     }
     fn flush(&mut self) -> Result<(), Error<Self::Error>> {
-        self.step()
+        self.step()?;
+        for (start, data) in self.pending.drain(..) {
+            self.flushed[start..start + data.len()].copy_from_slice(&data);
+        }
+        Ok(())
     }
 }

@@ -1,6 +1,12 @@
 use super::*;
 
 pub const BLOCK_COUNT: usize = 4096;
+/// Blocks 0 to 93, without 62 and 63.
+pub const USED: usize = 92;
+/// One internal pool block holds the chunk-info block and one the bitmap.
+pub const POOL_BITMAP: usize = 72;
+pub const CIB: usize = 88;
+pub const BITMAP: usize = 89;
 pub const ORIGINAL: &[u8] = b"original file contents";
 
 pub fn image() -> Vec<u8> {
@@ -22,15 +28,20 @@ pub fn image() -> Vec<u8> {
     data[..ORIGINAL.len()].copy_from_slice(ORIGINAL);
     store(61, data);
     let mut bitmap = vec![0; BLOCK];
-    bitmap[..9].fill(0xff);
-    store(63, bitmap);
-    let mut cib = object(62, 1, physical | 7);
+    bitmap[..11].fill(0xff);
+    bitmap[62 / 8] = 0x3f;
+    bitmap[88 / 8] = 0x3f;
+    store(BITMAP, bitmap);
+    let mut pool_bitmap = vec![0; BLOCK];
+    pool_bitmap[0] = 0b11;
+    store(POOL_BITMAP, pool_bitmap);
+    let mut cib = object(CIB as u64, 1, physical | 7);
     w32(&mut cib, 36, 1);
     w64(&mut cib, 40, 1);
     w32(&mut cib, 56, BLOCK_COUNT as u32);
-    w32(&mut cib, 60, (BLOCK_COUNT - 72) as u32);
-    w64(&mut cib, 64, 63);
-    store(62, seal(cib));
+    w32(&mut cib, 60, (BLOCK_COUNT - USED) as u32);
+    w64(&mut cib, 64, BITMAP as u64);
+    store(CIB, seal(cib));
     let mut reference = (1_u64 | (1_u64 << 60)).to_le_bytes().to_vec();
     reference.extend_from_slice(&16_u64.to_le_bytes());
     reference.extend_from_slice(&1_u32.to_le_bytes());
@@ -74,7 +85,7 @@ pub fn image() -> Vec<u8> {
     }
     let mut volume = object(1026, 1, 13);
     put(&mut volume, 32, b"APSB");
-    w64(&mut volume, 88, 8);
+    w64(&mut volume, 88, 6);
     w32(&mut volume, 116, 2);
     w32(&mut volume, 120, physical | 2);
     w32(&mut volume, 124, physical | 2);
@@ -85,7 +96,7 @@ pub fn image() -> Vec<u8> {
         (152, 65),
         (176, 17),
         (184, 1),
-        (224, 8),
+        (224, 6),
         (264, 1),
     ] {
         w64(&mut volume, at, value);
@@ -99,7 +110,15 @@ pub fn image() -> Vec<u8> {
         (40, 126),
         (44, 507),
         (64, 1),
-        (80, 2528),
+        (80, 2568),
+        (128, 2576),
+        (148, 16),
+        (160, 1),
+        (164, 16),
+        (320, 1 | (15 << 16)),
+        (324, 2520),
+        (328, 2528),
+        (332, 2536),
         (336, 1),
         (340, 2520),
     ] {
@@ -108,15 +127,26 @@ pub fn image() -> Vec<u8> {
     for (at, value) in [
         (48, BLOCK_COUNT as u64),
         (56, 1),
-        (72, (BLOCK_COUNT - 72) as u64),
-        (2528, 62),
+        (72, (BLOCK_COUNT - USED) as u64),
+        (152, 6),
+        (168, POOL_BITMAP as u64),
+        (176, 88),
+        (2520, 1),
+        (2568, CIB as u64),
     ] {
         w64(&mut sm, at, value);
+    }
+    for slot in 0..16_u16 {
+        let next = if matches!(slot, 0 | 15) {
+            u16::MAX
+        } else {
+            slot + 1
+        };
+        put(&mut sm, 2536 + usize::from(slot) * 2, &next.to_le_bytes());
     }
     store(9, seal(sm));
     let mut reaper = object(1025, 1, ephemeral | 17);
     w64(&mut reaper, 32, 1);
-    w64(&mut reaper, 40, 1);
     w32(&mut reaper, 64, 1);
     w32(&mut reaper, 108, (BLOCK - 112) as u32);
     store(10, seal(reaper));

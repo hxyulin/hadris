@@ -51,9 +51,9 @@
 //! once the new checkpoint is committed. Unsupported layouts are rejected before writes.
 //!
 //! `sync::format` and `async_::format` also need `write`: they create a new
-//! container with one empty volume on a writable device, which
-//! `ApfsFs::mount_writable` can then fill. The README describes the layout and
-//! the limits of its space budget.
+//! container with one volume on a writable device, empty or filled from an
+//! `ApfsNode` tree, which `ApfsFs::mount_writable` can then change. The README
+//! describes the layout and its limits.
 //!
 //! ```rust,no_run
 //! use std::fs::File;
