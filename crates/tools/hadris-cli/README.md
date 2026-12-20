@@ -159,7 +159,15 @@ remain unsupported.
   are merged, existing files and symlinks are never replaced, and nothing is
   written outside the output directory.
 - `-V/--volume-name` names a new volume, and `-v/--verbose` prints more.
-- `verify` exits non-zero when it finds a problem.
+
+## Exit status
+
+| Status | Meaning |
+|--------|---------|
+| 0 | The command succeeded |
+| 1 | `verify` found a problem, `udf compare` found a difference, or `detect` recognized nothing |
+| 2 | The arguments are not valid |
+| 3 | The command failed, for example because an image could not be read or is too damaged to open |
 
 The 2.x binaries `hadris-fat`, `hadris-iso`, `hadris-udf`, `hadris-cpio`,
 `hadris-cd`, `fatutil`, `cpioutil`, `hadris-iso-cli` and `hadris-udf-cli`

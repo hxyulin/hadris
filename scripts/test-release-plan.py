@@ -27,9 +27,16 @@ class ReleasePlanTests(unittest.TestCase):
                 "name": "hadris",
                 "version": "3.0.0-rc.1",
                 "publish": None,
+                "manifest_path": "hadris/Cargo.toml",
                 "dependencies": [{"name": "hadris-fat-raw", "path": "raw", "kind": None}],
             },
-            {"name": "hadris-fat-raw", "version": "0.1.0", "publish": None, "dependencies": []},
+            {
+                "name": "hadris-fat-raw",
+                "version": "0.1.0",
+                "publish": None,
+                "manifest_path": "raw/Cargo.toml",
+                "dependencies": [],
+            },
             {"name": "example", "version": "0.1.0", "publish": [], "dependencies": []},
         ]
         self.write_metadata()
@@ -198,6 +205,21 @@ class ReleasePlanTests(unittest.TestCase):
         result = self.plan("--notes", "joint", "hadris-fat-raw", "hadris")
         self.assertEqual(result.returncode, 1)
         self.assertIn("hadris-fat-raw: tag hadris-fat-raw-v0.1.0 already names", result.stderr)
+
+    def test_all_fails_when_a_released_crate_changed(self):
+        self.git("tag", "hadris-fat-raw-v0.1.0")
+        (self.root / "raw/src").mkdir(parents=True)
+        (self.root / "raw/README.md").write_text("Readme.\n")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Change the readme")
+        result = self.plan("--notes", "joint", "all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.root / "raw/src/lib.rs").write_text("pub fn added() {}\n")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Change the sources")
+        result = self.plan("--notes", "joint", "all")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("hadris-fat-raw: changed since hadris-fat-raw-v0.1.0; bump its version", result.stderr)
 
     def test_all_fails_when_every_crate_is_released(self):
         self.git("tag", "hadris-fat-raw-v0.1.0")

@@ -1,11 +1,12 @@
 use std::io;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use hadris_fs::FileType;
 use hadris_fs::sync::FileSystem;
 
 use super::super::args::VerifyArgs;
 use super::copy_node;
+use crate::common::Negative;
 use crate::vfs::{WalkEvent, lossy_entries, walk_listed, with_node};
 
 /// Verify UDF image structural integrity: open the volume, then walk the
@@ -75,5 +76,5 @@ pub fn verify(args: VerifyArgs) -> Result<()> {
     for error in &errors {
         println!("  [FAIL] {error}");
     }
-    Err(anyhow!("{} error(s) found", errors.len()))
+    Err(Negative(format!("{} error(s) found", errors.len())).into())
 }

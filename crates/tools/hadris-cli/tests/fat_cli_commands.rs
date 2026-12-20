@@ -208,7 +208,7 @@ fn verify_fails_on_a_damaged_image() {
     }
     std::fs::write(&fx.image, bytes).unwrap();
     let output = run(&["verify", fx.image()]);
-    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Result: FAIL"), "{stdout}");
 }

@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-common"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.5"
 dependencies = [
  "bytemuck",
 ]
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-fat-raw"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytemuck",
  "defmt",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-macros"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-udf-raw"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",

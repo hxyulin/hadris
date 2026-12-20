@@ -1,21 +1,31 @@
 #![no_main]
 //! Fuzz the APFS reader: open an arbitrary container, then walk every volume's
-//! directories, read every file and resolve every symlink. Arbitrary bytes
-//! must never panic/abort/OOM.
+//! directories, read every file and resolve every symlink, through both
+//! `Container` and `ApfsFs`. Arbitrary bytes must never panic/abort/OOM.
+//!
+//! Object checksums reject almost every mutated image, so an input without a
+//! container superblock is a list of patches to a small valid container whose
+//! checksums are then repaired. Each patch is a block index among the blocks
+//! in use, a little-endian 16-bit offset, a length and that many bytes.
 //!
 //! Self-consistency oracle (failures are tagged `ORACLE:`): every file is read
 //! twice and the bytes must match.
 
+use std::sync::LazyLock;
+
 use libfuzzer_sys::fuzz_target;
 
-use hadris_apfs::sync::Container;
+use hadris_apfs::sync::{format, ApfsFs, Container};
+use hadris_apfs::types::checksum::{fletcher64, verify_object};
 use hadris_apfs::types::filesystem::{
     parse_owned_directory_entries, stream_size, DT_DIR, DT_LNK, INODE_ROOT_DIRECTORY,
 };
 use hadris_apfs::types::{FileExtentRecord, InodeRecord, OwnedEntry};
+use hadris_apfs::{ApfsNode, ApfsOptions};
+use hadris_fs::{DirCursor, FileType, MountOptions};
 use hadris_io::Cursor;
 use hadris_storage::sync::StreamDevice;
-use hadris_storage::{BlockCount, BlockGeometry, BlockSize};
+use hadris_storage::{BlockCount, BlockGeometry, BlockSize, MemDevice};
 
 type Apfs<'a> = Container<StreamDevice<hadris_storage::ReadOnly<Cursor<'a>>>>;
 
@@ -67,8 +77,11 @@ fn drive(data: &[u8]) {
         BlockSize::new(512).unwrap(),
         BlockCount::new(data.len() as u64 / 512),
     );
-    let Ok(mut container) = Container::open(StreamDevice::with_block_count(hadris_storage::ReadOnly::new(Cursor::new(data)), geometry.logical_block_size(), geometry.block_count().get()))
-    else {
+    let Ok(mut container) = Container::open(StreamDevice::with_block_count(
+        hadris_storage::ReadOnly::new(Cursor::new(data)),
+        geometry.logical_block_size(),
+        geometry.block_count().get(),
+    )) else {
         return;
     };
     let Ok(latest) = container.latest_superblock() else {
@@ -132,6 +145,100 @@ fn drive(data: &[u8]) {
     }
 }
 
+const BLOCK: usize = 4096;
+
+struct Base {
+    image: Vec<u8>,
+    /// The blocks in use, and whether each is a checksummed object.
+    blocks: Vec<(usize, bool)>,
+}
+
+static BASE: LazyLock<Base> = LazyLock::new(|| {
+    let mut inner = ApfsNode::directory();
+    for i in 0..40 {
+        let name = format!("entry number {i:02}.txt");
+        inner = inner
+            .with_child(&name, ApfsNode::file(name.as_bytes()))
+            .unwrap();
+    }
+    let root = ApfsNode::directory()
+        .with_child("dir", inner)
+        .and_then(|root| root.with_child("data.bin", ApfsNode::file(vec![0x5A; 3 * BLOCK + 7])))
+        .and_then(|root| root.with_child("empty", ApfsNode::file(Vec::new())))
+        .and_then(|root| root.with_child("link", ApfsNode::symlink("dir/entry number 01.txt")))
+        .unwrap();
+    let mut dev = MemDevice::new(vec![0; 1 << 20], BlockSize::new(512).unwrap());
+    format(&mut dev, &ApfsOptions::new().with_root(root)).unwrap();
+    let image = dev.into_inner();
+    let blocks = image
+        .chunks_exact(BLOCK)
+        .enumerate()
+        .filter(|(_, block)| block.iter().any(|&byte| byte != 0))
+        .map(|(index, block)| (index, verify_object(block).is_ok()))
+        .collect();
+    Base { image, blocks }
+});
+
+fn patched(mut data: &[u8]) -> Vec<u8> {
+    let Base { image, blocks } = &*BASE;
+    let mut image = image.clone();
+    while let [block, low, high, len, rest @ ..] = data {
+        let start = blocks[usize::from(*block) % blocks.len()].0 * BLOCK
+            + usize::from(u16::from_le_bytes([*low, *high])) % BLOCK;
+        let len = usize::from(*len).min(rest.len()).min(image.len() - start);
+        let (bytes, next) = rest.split_at(len);
+        image[start..start + len].copy_from_slice(bytes);
+        data = next;
+    }
+    for &(index, _) in blocks.iter().filter(|(_, object)| *object) {
+        let block = &mut image[index * BLOCK..][..BLOCK];
+        let sum = fletcher64(block).unwrap();
+        block[..8].copy_from_slice(&sum.to_le_bytes());
+    }
+    image
+}
+
+fn walk(data: Vec<u8>) {
+    let mut data = data;
+    data.resize(data.len().next_multiple_of(512), 0);
+    let dev = MemDevice::new(data, BlockSize::new(512).unwrap());
+    let Ok(mut fs) = ApfsFs::mount(dev, MountOptions::new()) else {
+        return;
+    };
+    let _ = fs.statfs();
+    let mut buf = [0u8; 4096];
+    let mut budget = 500u32;
+    let mut stack = vec![(fs.root(), 0u32)];
+    while let Some((dir, depth)) = stack.pop() {
+        let mut cursor = DirCursor::START;
+        while let Ok(Some(entry)) = fs.readdir(dir, cursor) {
+            if budget == 0 {
+                return;
+            }
+            budget -= 1;
+            cursor = entry.next_cursor();
+            let _ = fs.lookup(dir, entry.name());
+            let _ = fs.stat(entry.node());
+            let _ = fs.xattrs(entry.node(), |_, _| {});
+            match entry.file_type() {
+                FileType::Dir if depth < 32 => stack.push((entry.node(), depth + 1)),
+                FileType::Symlink => {
+                    let _ = fs.readlink(entry.node(), &mut buf);
+                }
+                _ => {
+                    let _ = fs.read(entry.node(), 0, &mut buf);
+                    let _ = fs.read(entry.node(), 4096, &mut buf);
+                }
+            }
+        }
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
-    drive(data);
+    let image = match data.get(32..36) {
+        Some(b"NXSB") => data.to_vec(),
+        _ => patched(data),
+    };
+    drive(&image);
+    walk(image);
 });

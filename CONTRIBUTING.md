@@ -384,8 +384,9 @@ then with `mode: publish`:
   the same run or already on crates.io. With `all`, a crate whose tag
   `<crate>-v<version>` already names an earlier commit of `main` was released
   before at that version and is left out with a notice, so a joint 3.x
-  release does not need the unchanged 0.x raw crates bumped. Naming such a
-  crate explicitly fails.
+  release does not need the unchanged 0.x raw crates bumped. The plan fails
+  when the sources or manifest of such a crate changed since that tag. Naming
+  such a crate explicitly fails.
 - `notes`: empty for per-crate sections, or the section title of a joint
   release.
 

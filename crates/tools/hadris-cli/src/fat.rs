@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{Device, Locate, Target, build_time, format_size, read_source};
+use crate::common::{Device, Locate, Negative, Target, build_time, format_size, read_source};
 use crate::vfs::{self, WalkEvent, list_dir, resolve, walk_listed, with_node};
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
@@ -653,7 +653,7 @@ fn cmd_verify(image: &Image, verbose: bool) -> Result<()> {
         for finding in &findings {
             println!("  - {finding}");
         }
-        bail!("{} issue(s) found", findings.len())
+        Err(Negative(format!("{} issue(s) found", findings.len())).into())
     }
 }
 

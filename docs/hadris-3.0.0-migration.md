@@ -883,8 +883,10 @@ prints more.
   merged a directory's contents into `-o`). cpio extraction now also
   refuses existing files, and an entry with `..` or leading through a
   symlink stops the extraction with an error instead of a warning.
-- `verify` exits non-zero on findings. V2 `fat verify` always exited 0 and
-  `udf verify` failed only when the root could not be opened.
+- Failures exit with status 3 instead of 1. Status 1 now means that `verify`
+  found a problem, `udf compare` found a difference or `detect` recognized
+  nothing, and 2 still means invalid arguments. V2 `fat verify` always exited
+  0 and `udf verify` failed only when the root could not be opened.
 - `hadris udf bridge` follows `hadris iso create`: ISO level 1, no Joliet
   unless `-J`, no ISO 9660:1999 tree. `hadris-cd create` wrote level 2, Joliet
   level 3 unless `--no-joliet`, and the enhanced tree. To get Joliet back,
