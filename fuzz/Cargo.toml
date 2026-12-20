@@ -21,7 +21,7 @@ rust-version = "1.89.0"
 cargo-fuzz = true
 
 [dependencies]
-hadris-apfs = { path = "../crates/block/hadris-apfs", features = ["std", "sync"] }
+hadris-apfs = { path = "../crates/block/hadris-apfs", features = ["std", "sync", "write"] }
 libfuzzer-sys = "0.4"
 hadris-cpio = { path = "../crates/archive/hadris-cpio" }
 hadris-fat = { path = "../crates/block/hadris-fat" }

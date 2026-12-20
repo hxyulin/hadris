@@ -5,7 +5,8 @@ plus one stateful writer harness per writable driver. Long fuzzing runs are
 local developer work. Rust CI's `Fuzz targets` job builds every harness on the
 pinned nightly and replays the committed seeds under `corpus/` with
 `-runs=0`, so API drift and regressions on the seeds fail the PR. Pushes to
-main also fuzz each target for 10 seconds and upload crash inputs. `Cargo.lock` is committed so those builds are reproducible.
+main also fuzz each target for 10 seconds, starting from its committed seeds,
+and upload crash inputs. `Cargo.lock` is committed so those builds are reproducible.
 
 | Target      | Entry point                          | Exercises |
 |-------------|--------------------------------------|-----------|
@@ -68,7 +69,7 @@ fixed names, and fuzzer-grown corpus entries are never touched. Set
 
 The `part_read` seeds (`corpus/part_read/part-*.img`: MBR, EBR chain, GPT
 with 512- and 4096-byte blocks, hybrid MBR, and GPTs with a damaged primary
-or backup) are committed. They are under the target's 64 KiB `max_len`, so
+or backup) are committed. They are under 64 KiB, so
 the fuzzer sees whole disks, backup GPT included; `gen-seeds.sh` rewrites
 them byte for byte.
 
@@ -83,6 +84,13 @@ These seeds are committed as well, and `gen-seeds.sh` does not rewrite them:
   file, cut after its last non-zero sector; the target zero-extends it.
 - `corpus/udf_read/seed-mkudffs-*-512.udf`: empty UDF 1.02 and 2.01 volumes
   with 512-byte blocks made by `mkudffs`.
+- `corpus/fat_read/seed-hadris-fat*.img`: FAT12 and FAT16 volumes written by
+  `hadris fat create`, with nested directories, a long Unicode name and an
+  empty file, cut after their last non-zero byte; the target zero-extends
+  them.
+- `corpus/iso_read/seed-hadris-rr-joliet.iso`: a Joliet and Rock Ridge image of
+  the same tree with a symlink, written by `hadris iso create` and cut after its
+  last non-zero sector.
 - `corpus/exfat_ops/seed-ops-*`: op streams taken from the `fat_ops` corpus,
   which uses the same encoding.
 
@@ -149,5 +157,7 @@ cargo-fuzz writes the crashing input to `artifacts/<target>/crash-<hash>`.
 - Sync the grown corpus between machines with rsync and minimize periodically
   with `cargo +nightly fuzz cmin <target>`.
 
-The `apfs_read` target covers the experimental APFS reader over V3 storage
-devices. Run it with `cargo +nightly fuzz run apfs_read`.
+The `apfs_read` target covers the experimental APFS reader and needs no seeds.
+An input without a container superblock is read as a list of patches to a small
+container that the target formats, and the target repairs the object checksums
+that the patches break.

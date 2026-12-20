@@ -851,7 +851,8 @@ jobs:
             fi
           done
       # Timed fuzzing runs on pushes to main only, so a crash it happens to
-      # find does not fail an unrelated pull request.
+      # find does not fail an unrelated pull request. Without -max_len,
+      # libFuzzer allows inputs as long as the largest seed, or 4096 bytes.
       - name: Fuzz each target for 10 seconds
         if: github.event_name == 'push'
         working-directory: fuzz
@@ -860,7 +861,11 @@ jobs:
           set -euo pipefail
           for target in $(cargo fuzz list); do
             scratch="$(mktemp -d)"
-            cargo fuzz run "$target" "$scratch" -- -max_total_time=10 -max_len=65536
+            seeds=()
+            if [[ -d "corpus/$target" ]]; then
+              seeds=("corpus/$target")
+            fi
+            cargo fuzz run "$target" "$scratch" "${seeds[@]}" -- -max_total_time=10
           done
       - name: Upload crash inputs
         if: failure()

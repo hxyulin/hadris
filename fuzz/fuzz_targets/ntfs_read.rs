@@ -4,8 +4,8 @@
 //! every node. Arbitrary bytes must never panic, abort or OOM.
 //!
 //! Self-consistency oracles (failures are tagged `ORACLE:`): every file is
-//! read twice and the bytes must match, and listed entries must re-resolve
-//! by name through `lookup` to the id the listing gave.
+//! read twice and the bytes must match, and a listed entry that `lookup`
+//! finds by name must have the id the listing gave.
 
 use hadris_fs::MountOptions;
 use std::collections::HashSet;
@@ -82,10 +82,11 @@ fn walk(fs: &mut Fs) {
             let bytes = child.as_bytes().to_vec();
             if seen.insert(bytes.clone()) && lookups < MAX_LOOKUPS_PER_DIR {
                 lookups += 1;
-                let Ok(found) = fs.lookup(dir, child) else {
-                    panic!("ORACLE: lookup({bytes:?}) failed to re-resolve a listed entry");
-                };
-                assert_eq!(found, node, "ORACLE: lookup({bytes:?}) found another node");
+                // A lookup searches the index by its sort order, so it can miss
+                // an entry when the order or the `$UpCase` table is damaged.
+                if let Ok(found) = fs.lookup(dir, child) {
+                    assert_eq!(found, node, "ORACLE: lookup({bytes:?}) found another node");
+                }
             }
             let _ = fs.stat(node);
             read_streams(fs, node);
