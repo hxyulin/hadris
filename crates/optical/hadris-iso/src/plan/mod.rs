@@ -1413,15 +1413,17 @@ impl Planner<'_> {
     }
 
     fn partition_disk(&self, hybrid: &Hybrid, end: u64, total: u64) -> PlanResult<Disk> {
+        let flags = if hybrid.is_bootable() {
+            PartitionFlags::BOOTABLE
+        } else {
+            PartitionFlags::empty()
+        };
         let mut disk = match hybrid.scheme() {
             PartitionScheme::Mbr => {
                 let sectors = u32::try_from(end * 4).map_err(|_| too_large())?;
                 let mut mbr = Mbr::new(u64::from(sectors), PART_BLOCK).map_err(part_error)?;
-                mbr.add(
-                    MbrEntry::new(MbrType::ISO9660, 0, u64::from(sectors))
-                        .with_flags(hybrid.flags()),
-                )
-                .map_err(part_error)?;
+                mbr.add(MbrEntry::new(MbrType::ISO9660, 0, u64::from(sectors)).with_flags(flags))
+                    .map_err(part_error)?;
                 Disk::new(mbr)
             }
             PartitionScheme::Gpt => Disk::new(self.gpt(end, total)?.0),
@@ -1430,7 +1432,7 @@ impl Planner<'_> {
                 let mut config = HybridMbr::new();
                 if let Some(iso) = iso {
                     config
-                        .add_mirrored(iso, MbrType::ISO9660, hybrid.flags())
+                        .add_mirrored(iso, MbrType::ISO9660, flags)
                         .map_err(part_error)?;
                 }
                 if let Some(esp) = esp {

@@ -104,12 +104,13 @@ RNG; `Guid::random` exists only with `std`.
   checked and fails with `LimitExceeded`.
 - **R9. No bool parameters.** Use an enum, flags or an options struct.
   Functions with more than four parameters take a struct.
-- **R10. User-implemented traits can grow.** `FileSystem`, `BlockDevice`,
-  `Read`, `Write`, `Seek`, `Clock` and `CodePage` are not sealed. A method
-  added in 3.x has a default body that returns `Unsupported` (`ReadOnly` for
-  writes) or composes existing methods, with a matching `Capabilities` flag
-  that defaults to off. `AnyFs` forwards every method, enforced by a test.
-  Traits only Hadris implements are sealed.
+- **R10. User-implemented traits can grow.** `FileSystem`, `SendFileSystem`,
+  `BlockDevice`, `MemBuffer`, the async `Stream`, `ErrorType`, `Read`,
+  `Write`, `Seek`, `Clock` and `CodePage` are not sealed. A method added in
+  3.x has a default body that returns `Unsupported` (`ReadOnly` for writes)
+  or composes existing methods, with a matching `Capabilities` flag that
+  defaults to off. `AnyFs` forwards every method, enforced by a test. Traits
+  only Hadris implements are sealed.
 - **R11. CI enforces the rules.** `cargo semver-checks`
   (`scripts/check-semver.sh`), the non-exhaustive and raw re-export lint
   (`scripts/check-non-exhaustive.py`), the feature matrix, and sync/async
@@ -264,7 +265,7 @@ follow R2 and take `with_time` and `with_seed` for reproducible output.
 | `hadris-iso-raw`, `hadris-udf-raw`, `hadris-cpio-raw` | none | none |
 | `hadris-ntfs` (preview) | `std`, `sync` | `alloc`; `async`; `tracing` |
 | `hadris-apfs` (preview) | `std`, `sync` | `alloc` (mounting); `encryption` (software unlocking); `async`; `tracing` |
-| `hadris` | `std`, `sync`, `write`, `fat`, `iso`, `cpio`, `detect` | `alloc`; `async`; `tracing`; `fat`, `part`, `iso`, `udf`, `cpio` (one per format); `write` (forwards `write` to the FAT, ISO, UDF and CPIO crates and `bridge` to UDF); `detect` (`detect`, `open`, `AnyFs`, and `format` with `write`; enables `fat`, `part`, `iso`, `udf`, `cpio`); `unstable-ntfs`; `unstable-apfs`; `apfs-encryption` |
+| `hadris` | `std`, `sync`, `write`, `fat`, `iso`, `cpio`, `detect` | `alloc`; `async`; `tracing`; `fat`, `part`, `iso`, `udf`, `cpio` (one per format); `write` (forwards `write` to the FAT, ISO, UDF and CPIO crates and `bridge` to UDF); `detect` (`detect`, `open`, `AnyFs`, and `format` with `write`; enables `fat`, `part`, `iso`, `udf`, `cpio`); `unstable-ntfs`; `unstable-apfs`; `unstable-apfs-encryption` |
 
 `hadris-common` (default `bytemuck`) and `hadris-macros` are internal. The
 platform, mode and `tracing` features forward to the crates below.
@@ -285,6 +286,13 @@ platform, mode and `tracing` features forward to the crates below.
   stays on one 0.x line of the raw crate for its whole major. The rest of a
   raw crate may break in any 0.x minor. Each raw crate has one path per
   item.
+- `#[doc(hidden)]` items are not for users, but the Hadris crates call them
+  across crate boundaries, and Cargo can pair any two 3.x versions. They
+  therefore stay compatible within a major too: a hidden item is never
+  removed or changed, only added next to. This covers
+  `hadris_fs::__forward_filesystem!`, whose existing method groups are
+  frozen, so a new trait method gets a new group, as well as
+  `hadris_storage::BlockCache` and the `hadris-macros` procedural macros.
 - `hadris-common` keeps a 3.x version but is exempt from semver; stable
   crates never expose its types.
 - Preview crates (`hadris-ntfs`, `hadris-apfs`) carry 3.x versions and are

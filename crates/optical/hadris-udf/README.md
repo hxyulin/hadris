@@ -59,7 +59,7 @@ gives it paths, shared access and `File` handles.
 
 For write-once media, pass the drive's verified available capacity to
 `UdfFs::with_recording_free_blocks` in UDF logical blocks.
-`FsStats::known_free_blocks()` reports `None` when capacity is unavailable and
+`FsStats::free_blocks()` reports `None` when capacity is unavailable and
 `Some(0)` when the drive confirms the recording has no writable space.
 Block devices that expose only the recorded image leave capacity unknown.
 

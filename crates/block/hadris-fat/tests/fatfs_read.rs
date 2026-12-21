@@ -294,7 +294,7 @@ fn stats_count_clusters() {
         let empty = fs.statfs().unwrap();
         let reserved = u64::from(case.kind == FatKind::Fat32);
         assert_eq!(
-            empty.free_blocks(),
+            empty.free_blocks().unwrap(),
             empty.total_blocks() - reserved,
             "{}",
             case.name
@@ -307,10 +307,15 @@ fn stats_count_clusters() {
         let stats = fs.statfs().unwrap();
         assert_eq!(stats.total_blocks(), empty.total_blocks());
         assert_eq!(stats.block_size(), empty.block_size());
-        let used = empty.free_blocks() - stats.free_blocks();
+        let used = empty.free_blocks().unwrap() - stats.free_blocks().unwrap();
         let min_used = (40_100 + 70_000) / u64::from(stats.block_size());
         assert!(used > min_used, "{}: {used} clusters used", case.name);
-        assert_eq!(stats.free_blocks(), u64::from(free), "{}", case.name);
+        assert_eq!(
+            stats.free_blocks().unwrap(),
+            u64::from(free),
+            "{}",
+            case.name
+        );
         assert_eq!(fs.statfs().unwrap(), stats);
     }
 }
@@ -727,7 +732,7 @@ fn fsinfo_unknown_values_mount_and_count_by_scanning() {
     let (_, _, fs_info, _) = fat32_layout(&image);
     image[fs_info + 488..fs_info + 496].fill(0xFF);
     let mut fs = open(case, image);
-    assert_eq!(fs.statfs().unwrap().free_blocks(), u64::from(free));
+    assert_eq!(fs.statfs().unwrap().free_blocks().unwrap(), u64::from(free));
     let file = fs.resolve_path("/README.TXT").unwrap();
     assert_eq!(read_all(&mut fs, file), b"hello fat");
 }

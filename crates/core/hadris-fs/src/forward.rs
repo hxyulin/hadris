@@ -1,8 +1,10 @@
 /// Generates the `FileSystem` forwarding code of a driver `Type<D>`.
 ///
-/// Internal to the Hadris crates and outside the semver promise. Every form
-/// takes method groups: `read` (the required methods), `resolve`, and `write`
-/// (the methods whose defaults refuse writes, with `fsync` and `sync`).
+/// Internal to the Hadris crates. Other crates may pair with any 3.x version
+/// of this one, so the forms and groups below are frozen for 3.x: a method
+/// added to the trait gets a new group. Every form takes method groups:
+/// `read` (the required methods), `resolve`, and `write` (the methods whose
+/// defaults refuse writes, with `fsync` and `sync`).
 ///
 /// - `shims Type<D: Bound> { groups }`: inherent methods delegating to
 ///   `async_::FileSystem`, so calls stay unambiguous with both

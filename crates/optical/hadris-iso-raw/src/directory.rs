@@ -2,24 +2,113 @@ use core::fmt;
 
 use super::{DirDateTime, U16Both, U32Both};
 
-bitflags::bitflags! {
-    /// The file flags of a directory record (ECMA-119 9.1.6).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct FileFlags: u8 {
-        /// Hidden from ordinary listings.
-        const HIDDEN = 0b0000_0001;
-        /// A directory.
-        const DIRECTORY = 0b0000_0010;
-        /// An associated file.
-        const ASSOCIATED_FILE = 0b0000_0100;
-        /// The extended attribute record describes the format.
-        const RECORD = 0b0000_1000;
-        /// The extended attribute record holds permissions.
-        const PROTECTION = 0b0001_0000;
-        /// Reserved, zero.
-        const RESERVED = 0b0110_0000;
-        /// More records of the same file follow.
-        const NOT_FINAL = 0b1000_0000;
+/// The file flags of a directory record (ECMA-119 9.1.6).
+///
+/// Combine flags with `|` or [`union`](Self::union).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileFlags(u8);
+
+impl FileFlags {
+    /// Hidden from ordinary listings.
+    pub const HIDDEN: Self = Self(0b0000_0001);
+    /// A directory.
+    pub const DIRECTORY: Self = Self(0b0000_0010);
+    /// An associated file.
+    pub const ASSOCIATED_FILE: Self = Self(0b0000_0100);
+    /// The extended attribute record describes the format.
+    pub const RECORD: Self = Self(0b0000_1000);
+    /// The extended attribute record holds permissions.
+    pub const PROTECTION: Self = Self(0b0001_0000);
+    /// Reserved, zero.
+    pub const RESERVED: Self = Self(0b0110_0000);
+    /// More records of the same file follow.
+    pub const NOT_FINAL: Self = Self(0b1000_0000);
+
+    const NAMES: [(Self, &'static str); 7] = [
+        (Self::HIDDEN, "HIDDEN"),
+        (Self::DIRECTORY, "DIRECTORY"),
+        (Self::ASSOCIATED_FILE, "ASSOCIATED_FILE"),
+        (Self::RECORD, "RECORD"),
+        (Self::PROTECTION, "PROTECTION"),
+        (Self::RESERVED, "RESERVED"),
+        (Self::NOT_FINAL, "NOT_FINAL"),
+    ];
+
+    /// No flag set.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Returns the flags of the raw byte, keeping every bit.
+    pub const fn from_bits_retain(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the raw byte.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns whether no flag is set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns whether every flag of `other` is set in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Returns the flags of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `self` without the flags of `other`.
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+impl core::ops::BitOr for FileFlags {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
+impl core::ops::BitOrAssign for FileFlags {
+    fn bitor_assign(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+}
+
+impl core::ops::BitAnd for FileFlags {
+    type Output = Self;
+
+    fn bitand(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
+
+impl core::fmt::Debug for FileFlags {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FileFlags(")?;
+        let mut first = true;
+        for (flag, name) in Self::NAMES {
+            if !(*self & flag).is_empty() {
+                if !first {
+                    f.write_str(" | ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        f.write_str(")")
     }
 }
 
@@ -305,6 +394,8 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
+
     use super::*;
 
     fn dot(id: u8) -> [u8; 34] {
@@ -317,6 +408,23 @@ mod tests {
         record[32] = 1;
         record[33] = id;
         record
+    }
+
+    #[test]
+    fn file_flags_name_every_bit() {
+        let flags = FileFlags::DIRECTORY | FileFlags::NOT_FINAL;
+        assert_eq!(flags.bits(), 0x82);
+        assert_eq!(
+            alloc::format!("{flags:?}"),
+            "FileFlags(DIRECTORY | NOT_FINAL)"
+        );
+        assert_eq!(flags.without(FileFlags::NOT_FINAL), FileFlags::DIRECTORY);
+        assert!(FileFlags::empty().is_empty());
+        let named = FileFlags::NAMES
+            .iter()
+            .fold(FileFlags::empty(), |all, (flag, _)| all | *flag);
+        assert_eq!(named.bits(), u8::MAX);
+        assert_eq!(FileFlags::from_bits_retain(0x20).bits(), 0x20);
     }
 
     #[test]

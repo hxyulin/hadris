@@ -29,7 +29,7 @@ by APFS object ID, UUID or name. Failed mounts return the device through
 mounting them; its `unstable-apfs` feature adds mounting of single-volume
 containers through `open`, native inspection and explicit volume
 selection. The unified CLI provides `hadris apfs` commands.
-Enable `hadris`'s `apfs-encryption` feature for password unlocking through its
+Enable `hadris`'s `unstable-apfs-encryption` feature for password unlocking through its
 native re-export. Ordinary format detection does not enable crypto dependencies.
 
 ```rust,no_run
@@ -291,14 +291,13 @@ use std::fs::File;
 
 use hadris_apfs::sync::Container;
 use hadris_storage::sync::StreamDevice;
-use hadris_storage::{BlockCount, BlockGeometry, BlockSize};
+use hadris_storage::BlockSize;
 
 let file = File::open("container.img")?;
 let sectors = file.metadata()?.len() / 512;
-let geometry = BlockGeometry::new(BlockSize::new(512).unwrap(), BlockCount::new(sectors));
 let mut container = Container::open(StreamDevice::with_block_count(
     hadris_storage::ReadOnly::new(hadris_io::StdIo::new(file)),
-    geometry.logical_block_size(), geometry.block_count().get(),
+    BlockSize::new(512).unwrap(), sectors,
 ))?;
 let latest = container.latest_superblock()?;
 for volume in container.volume_superblocks(&latest)? {

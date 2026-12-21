@@ -3,8 +3,8 @@ use alloc::{collections::BTreeMap, vec::Vec};
 
 use hadris_fs::{
     Capabilities, CaseRule, Charset, DirCursor, DirEntry, ErrorKind, Extent, Field, FileType,
-    FsResult, FsStats, Metadata, MountError, MountOptions, Name, NodeId, OpenMode, Owner,
-    Permissions, Stored,
+    FsResult, FsStats, Metadata, MountError, MountOptions, Name, NodeId, OpenMode, Permissions,
+    Stored,
 };
 
 use super::FileSystem;
@@ -966,7 +966,7 @@ impl View {
             if let Some(mode) = rr.mode() {
                 permissions = Permissions::new(mode);
             }
-            owner = rr.owner().map(|(uid, gid)| Owner::new(uid, gid));
+            owner = rr.owner();
             nlink = u64::from(rr.links().unwrap_or(1));
             device = rr.device();
             if rr.is_symlink() {

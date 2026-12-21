@@ -128,8 +128,11 @@ pub fn stat(args: StatArgs) -> Result<()> {
         format_size(stats.total_bytes()),
         stats.total_bytes()
     );
-    println!("Used:        {}", format_size(stats.used_blocks() * block));
-    println!("Free:        {}", format_size(stats.free_blocks() * block));
+    let size = |blocks: Option<u64>| {
+        blocks.map_or_else(|| "unknown".to_owned(), |n| format_size(n * block))
+    };
+    println!("Used:        {}", size(stats.used_blocks()));
+    println!("Free:        {}", size(stats.free_blocks()));
 
     let node = fs
         .resolve(args.path.as_bytes(), Resolve::Lexical)

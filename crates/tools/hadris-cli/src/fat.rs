@@ -17,7 +17,9 @@ use hadris_storage::sync::BlockDevice;
 
 use hadris_fs::TreeEntry;
 use hadris_fs::sync::{FileSystem, copy_tree};
-use hadris_fs::{FileType, Finding, Metadata, MountError, MountOptions, Severity, SystemClock};
+use hadris_fs::{
+    FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity, SystemClock,
+};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -351,6 +353,12 @@ fn fat_boot(sector: &[u8; 512], kind: FatKind) -> FatBoot {
     }
 }
 
+fn free_clusters(stats: &FsStats) -> Result<u64> {
+    stats
+        .free_blocks()
+        .context("The free cluster count is unknown")
+}
+
 /// The volume label as the root directory stores it, which is what
 /// Windows and `mkfs.fat` update. A FAT12/16/32 volume without one falls
 /// back to the boot sector copy.
@@ -482,8 +490,10 @@ fn cmd_stat(image: &Image) -> Result<()> {
     .context("Failed to scan the filesystem")?;
     let cluster_size = u64::from(stats.block_size());
     let total = stats.total_bytes();
-    let used = stats.used_blocks() * cluster_size;
-    let free = stats.free_blocks() * cluster_size;
+    let free_clusters = free_clusters(&stats)?;
+    let used_clusters = stats.total_blocks() - free_clusters;
+    let used = used_clusters * cluster_size;
+    let free = free_clusters * cluster_size;
     let kind = type_name(&volume);
 
     println!("{kind} Filesystem Statistics");
@@ -494,8 +504,8 @@ fn cmd_stat(image: &Image) -> Result<()> {
     println!("Cluster Information:");
     println!("  Cluster Size:      {cluster_size} bytes");
     println!("  Total Clusters:    {}", stats.total_blocks());
-    println!("  Used Clusters:     {}", stats.used_blocks());
-    println!("  Free Clusters:     {}", stats.free_blocks());
+    println!("  Used Clusters:     {used_clusters}");
+    println!("  Free Clusters:     {free_clusters}");
     println!();
     println!("Space Usage:");
     println!(
@@ -631,15 +641,19 @@ fn cmd_verify(image: &Image, verbose: bool) -> Result<()> {
     let stats = volume
         .statfs()
         .context("Failed to read the allocation table")?;
+    let free_clusters = free_clusters(&stats)?;
     let findings = check_image(image, &volume, stats.total_blocks() + 2)
         .context("Failed to verify filesystem")?;
 
     println!("Filesystem Verification");
     println!("=======================");
     println!("Filesystem Type:     {}", type_name(&volume));
-    println!("Clusters In Use:     {}", stats.used_blocks());
+    println!(
+        "Clusters In Use:     {}",
+        stats.total_blocks() - free_clusters
+    );
     if verbose {
-        println!("Free Clusters:       {}", stats.free_blocks());
+        println!("Free Clusters:       {free_clusters}");
     }
     println!();
 

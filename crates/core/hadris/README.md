@@ -40,7 +40,7 @@ mode an application needs.
 | `tracing` | No | Function spans in every enabled format |
 | `unstable-ntfs` | No | The NTFS preview as `hadris::ntfs` |
 | `unstable-apfs` | No | The read-only APFS preview as `hadris::apfs`, and APFS mounting through `open` with `detect` |
-| `apfs-encryption` | No | APFS software unlocking; implies `unstable-apfs` |
+| `unstable-apfs-encryption` | No | APFS software unlocking; implies `unstable-apfs` |
 
 The platform (`std`, `alloc`) and mode (`sync`, `async`) features are
 forwarded to every enabled crate, and so is `write`.

@@ -235,7 +235,8 @@ fn boot_sector_fats_and_fsinfo_are_consistent() {
                 .unwrap()
                 .statfs()
                 .unwrap()
-                .free_blocks();
+                .free_blocks()
+                .unwrap();
             assert_eq!(
                 u32::from_le_bytes(info[488..492].try_into().unwrap()) as u64,
                 free,
@@ -346,7 +347,10 @@ fn smallest_volumes_and_kind_boundaries() {
         BlockSize::new(512).unwrap(),
     );
     let vol = Volume::new(FatFs::mount(dev, MountOptions::new()).unwrap());
-    assert_eq!(vol.lock().unwrap().statfs().unwrap().free_blocks(), 1);
+    assert_eq!(
+        vol.lock().unwrap().statfs().unwrap().free_blocks().unwrap(),
+        1
+    );
     vol.write_file("/ONE.TXT", b"1").unwrap();
     assert_eq!(
         vol.write_file("/TWO.TXT", b"2").unwrap_err().kind(),

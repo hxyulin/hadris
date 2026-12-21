@@ -113,5 +113,5 @@ native inspection and selection with `open_apfs`; the unified
 CLI provides `hadris apfs` commands. A default mount requires one volume; choose explicitly by index,
 object ID, UUID or name when a container holds several. APFS remains read-only;
 compressed files and snapshot views are unsupported. Optional software
-FileVault unlocking uses `apfs-encryption`; Apple-silicon hardware FileVault
+FileVault unlocking uses `unstable-apfs-encryption`; Apple-silicon hardware FileVault
 remains unsupported.

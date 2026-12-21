@@ -312,9 +312,9 @@ fn oversized_symlink_probe_preserves_device_errors() {
     fs.add("/", "long", FileType::Symlink, &vec![b'a'; 4097]);
     fs.fail_readlink(MemError::Timeout { lba: 9 });
     let volume = Volume::new(fs);
-    let options = hadris_fs::ReadTreeOptions::new().with_skip_unsupported_symlinks(true);
+    let options = hadris_fs::ReadTreeOptions::new().without_unsupported_symlinks();
 
-    let Err(err) = hadris_fs::sync::read_tree_with_options(&volume, "/", options) else {
+    let Err(err) = hadris_fs::sync::read_tree_with_options(&volume, "/", options.clone()) else {
         panic!("the link probe should fail");
     };
     assert_eq!(err.kind(), ErrorKind::Io);

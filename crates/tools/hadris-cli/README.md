@@ -169,6 +169,9 @@ remain unsupported.
 | 2 | The arguments are not valid |
 | 3 | The command failed, for example because an image could not be read or is too damaged to open |
 
+Commands, flags and exit statuses are stable within 3.x. The printed text and
+the `hadris apfs` commands are not and may change in any release.
+
 The 2.x binaries `hadris-fat`, `hadris-iso`, `hadris-udf`, `hadris-cpio`,
 `hadris-cd`, `fatutil`, `cpioutil`, `hadris-iso-cli` and `hadris-udf-cli`
 are replaced by these subcommands and no longer installed.

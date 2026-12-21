@@ -201,7 +201,7 @@ macro_rules! cases {
                     .await
                     .unwrap();
                 let stats = fs.statfs().await.unwrap();
-                let capacity = stats.free_blocks() * u64::from(stats.block_size());
+                let capacity = stats.free_blocks().unwrap() * u64::from(stats.block_size());
                 let mut oversized = Tree::new();
                 oversized
                     .insert(

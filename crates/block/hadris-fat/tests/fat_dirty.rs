@@ -481,7 +481,7 @@ fn fs_info_free_count_is_ignored_when_mounted_dirty() {
         image[at..at + 4].copy_from_slice(&7u32.to_le_bytes());
         let actual = common::scan_free(&mut common::device(case, image.clone()));
         let mut fs = common::mount(case, &image);
-        let free = fs.statfs().unwrap().free_blocks();
+        let free = fs.statfs().unwrap().free_blocks().unwrap();
         assert_eq!(free, if dirty { u64::from(actual) } else { 7 });
     }
 }

@@ -13,7 +13,7 @@ keywords = ["filesystem", "disk-image", "fat32", "iso9660", "no-std"]
 categories = ["filesystem", "embedded", "no-std"]
 
 [package.metadata.docs.rs]
-features = ["std", "sync", "async", "write", "detect", "part", "unstable-ntfs", "unstable-apfs", "apfs-encryption", "tracing"]
+features = ["std", "sync", "async", "write", "detect", "part", "unstable-ntfs", "unstable-apfs", "unstable-apfs-encryption", "tracing"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -39,7 +39,7 @@ unstable-ntfs = ["dep:hadris-ntfs"]
 # The read-only APFS preview, with `AnyFs::Apfs`, APFS mounting in `open`
 # and `open_apfs` under `detect`. Outside semver: it may change in any release.
 unstable-apfs = ["dep:hadris-apfs"]
-apfs-encryption = ["unstable-apfs", "hadris-apfs/encryption"]
+unstable-apfs-encryption = ["unstable-apfs", "hadris-apfs/encryption"]
 
 [dependencies]
 hadris-apfs = { workspace = true, optional = true, default-features = false }
@@ -65,7 +65,7 @@ required-features = ["std", "sync", "async", "write", "detect"]
 
 [[test]]
 name = "tracing"
-required-features = ["tracing", "sync", "async", "iso", "udf", "cpio", "part", "unstable-ntfs", "apfs-encryption"]
+required-features = ["tracing", "sync", "async", "iso", "udf", "cpio", "part", "unstable-ntfs", "unstable-apfs-encryption"]
 
 [dev-dependencies]
 tracing.workspace = true

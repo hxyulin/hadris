@@ -7,18 +7,14 @@ use failing_device::FailingDevice;
 use common::*;
 use hadris_apfs::sync::Container;
 use hadris_io::Cursor;
+use hadris_storage::BlockSize;
 use hadris_storage::sync::StreamDevice;
-use hadris_storage::{BlockCount, BlockGeometry, BlockSize};
 
 fn open(image: &[u8]) -> Container<StreamDevice<hadris_storage::ReadOnly<Cursor<'_>>>> {
-    let geometry = BlockGeometry::new(
-        BlockSize::new(BLOCK as u32).unwrap(),
-        BlockCount::new(IMAGE_BLOCKS as u64),
-    );
     Container::open(StreamDevice::with_block_count(
         hadris_storage::ReadOnly::new(Cursor::new(image)),
-        geometry.logical_block_size(),
-        geometry.block_count().get(),
+        BlockSize::new(BLOCK as u32).unwrap(),
+        IMAGE_BLOCKS as u64,
     ))
     .unwrap()
 }

@@ -139,7 +139,7 @@ impl fmt::Debug for Finding<'_> {
 }
 
 /// What a check returns once it has passed every finding to its callback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
     findings: u64,
     passes: u32,

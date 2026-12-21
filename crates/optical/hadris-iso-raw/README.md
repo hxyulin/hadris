@@ -6,7 +6,7 @@ The package versions independently of the driver.
 
 ```toml
 [dependencies]
-hadris-iso-raw = "0.2.0"
+hadris-iso-raw = "0.3.0"
 ```
 
 Every item is at the crate root. `hadris-iso` does not re-export this
@@ -29,7 +29,7 @@ reserved flags, and inconsistent byte-order copies. It implements
 
 ## Documentation
 
-- [API reference](https://docs.rs/hadris-iso-raw/0.2.0)
+- [API reference](https://docs.rs/hadris-iso-raw/0.3.0)
 - [Hadris documentation](https://hxyulin.github.io/hadris/)
 - [`hadris-iso`](../hadris-iso), the driver using these codecs
 

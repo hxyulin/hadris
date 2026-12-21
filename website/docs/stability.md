@@ -67,11 +67,16 @@ trait, but their native APIs may still change.
   integers the `hadris-fat-raw` layouts use, is an internal crate that,
   like the NTFS and APFS previews, keeps a 3.x version but breaks only in
   minor releases; no stable 3.x crate exposes its types.
+- The `hadris` binary follows the same rule for its commands, flags and
+  [exit statuses](https://github.com/hxyulin/hadris/blob/main/crates/tools/hadris-cli/README.md#exit-status).
+  The text it prints may change in any release, so scripts should test the
+  exit status. The `hadris apfs` commands are a preview and may change in any
+  release.
 
 ## Raw crates
 
 The `hadris-<format>-raw` crates (`hadris-fat-raw` 0.3, `hadris-iso-raw`
-0.2, `hadris-udf-raw` 0.1 and `hadris-cpio-raw` 0.2) hold on-disk layouts and I/O-free
+0.3, `hadris-udf-raw` 0.1 and `hadris-cpio-raw` 0.2) hold on-disk layouts and I/O-free
 codecs. They stay at 0.x and version on their own, so any 0.x minor release
 may break them; depend on them directly with a `0.x` requirement.
 

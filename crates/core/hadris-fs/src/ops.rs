@@ -275,7 +275,7 @@ impl DeviceNumber {
 
 /// Options for reading a volume directory into a tree.
 #[cfg(feature = "alloc")]
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct ReadTreeOptions {
     pub(crate) skip_unsupported_symlinks: bool,
 }
@@ -292,8 +292,9 @@ impl ReadTreeOptions {
     /// Omits symlinks encountered during a directory walk when their
     /// driver returns `Unsupported` from `readlink`. A symlink selected
     /// as the root of the walk still reports its error.
-    pub const fn with_skip_unsupported_symlinks(mut self, skip: bool) -> Self {
-        self.skip_unsupported_symlinks = skip;
+    #[must_use]
+    pub const fn without_unsupported_symlinks(mut self) -> Self {
+        self.skip_unsupported_symlinks = true;
         self
     }
 }

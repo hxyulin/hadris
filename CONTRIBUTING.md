@@ -345,6 +345,11 @@ never their major, and users pin them with `~3.0`. Since the umbrella reaches
 the previews only through `unstable-*` features, which are outside semver, it
 never bumps `hadris`'s major either. The examples are `publish = false`.
 
+Items marked `#[doc(hidden)]` that another Hadris crate uses, such as
+`__forward_filesystem!` and `hadris_storage::BlockCache`, must stay
+compatible for the whole major. `cargo semver-checks` ignores hidden items,
+so check them by hand: add a new item instead of changing one.
+
 The raw crates (`hadris-fat-raw`, `hadris-iso-raw`, `hadris-udf-raw`,
 `hadris-cpio-raw`) stay at 0.x and version on their own; a breaking change
 bumps their 0.x minor. A format crate re-exports only the raw items its own

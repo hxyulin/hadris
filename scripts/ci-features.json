@@ -611,17 +611,17 @@
     {
       "crate": "hadris",
       "tier": "encrypted-apfs-sync",
-      "features": "sync,apfs-encryption"
+      "features": "sync,unstable-apfs-encryption"
     },
     {
       "crate": "hadris",
       "tier": "encrypted-apfs-async",
-      "features": "async,apfs-encryption"
+      "features": "async,unstable-apfs-encryption"
     },
     {
       "crate": "hadris",
       "tier": "no-std-all-format-tracing",
-      "features": "tracing,sync,async,detect,part,unstable-ntfs,apfs-encryption"
+      "features": "tracing,sync,async,detect,part,unstable-ntfs,unstable-apfs-encryption"
     }
   ]
 }

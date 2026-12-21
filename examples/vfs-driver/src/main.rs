@@ -163,7 +163,7 @@ impl<F: FileSystem> Driver<F> {
         let namemax = self.fs.capabilities().max_name_bytes();
         Ok((
             stats.total_blocks(),
-            stats.free_blocks(),
+            stats.free_blocks().unwrap_or(0),
             stats.block_size(),
             namemax,
         ))

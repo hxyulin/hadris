@@ -174,7 +174,7 @@ Per crate:
 
 | Crate | V2 features | V3 features | Removed, and what to do |
 |---|---|---|---|
-| `hadris` | `std`, `alloc`, `sync`, `async`, `read`, `write`, `block`, `optical`, `archive`, `path`, `fixed`, `storage`, `fat`, `part`, `iso`, `udf`, `cd`, `cpio` (default `std`, `sync`, `read`, `write`, `fixed`, `path`, `iso`, `fat`, `cpio`) | `std`, `alloc`, `sync`, `async`, `write`, `fat`, `part`, `iso`, `udf`, `cpio`, `detect`, `unstable-ntfs`, `unstable-apfs`, `apfs-encryption`, `tracing` (default `std`, `sync`, `write`, `fat`, `iso`, `cpio`, `detect`) | `read`: drop it. `archive`: use `cpio`. `block`, `optical`: use `detect` (adds `fat`, `part`, `iso`, `udf`, `cpio`). `cd`: use `udf`. `storage`: `hadris::storage` is always there. `path`, `fixed`: the crates are gone. `write` forwards the writers of every enabled format. |
+| `hadris` | `std`, `alloc`, `sync`, `async`, `read`, `write`, `block`, `optical`, `archive`, `path`, `fixed`, `storage`, `fat`, `part`, `iso`, `udf`, `cd`, `cpio` (default `std`, `sync`, `read`, `write`, `fixed`, `path`, `iso`, `fat`, `cpio`) | `std`, `alloc`, `sync`, `async`, `write`, `fat`, `part`, `iso`, `udf`, `cpio`, `detect`, `unstable-ntfs`, `unstable-apfs`, `unstable-apfs-encryption`, `tracing` (default `std`, `sync`, `write`, `fat`, `iso`, `cpio`, `detect`) | `read`: drop it. `archive`: use `cpio`. `block`, `optical`: use `detect` (adds `fat`, `part`, `iso`, `udf`, `cpio`). `cd`: use `udf`. `storage`: `hadris::storage` is always there. `path`, `fixed`: the crates are gone. `write` forwards the writers of every enabled format. |
 | `hadris-io` | `std`, `alloc`, `sync`, `async` | `std`, `alloc`, `sync`, `async`, `embedded-io-07` | `embedded-io-07` is optional and gates `FromEmbedded` and the embedded-io 0.7 conversions. |
 | `hadris-storage` | `std`, `alloc`, `sync`, `async` | `std`, `alloc`, `sync`, `async` | None. `async_::BlockDevice` serves non-`Send` and `Send` devices. |
 | `hadris-common` | `std`, `alloc`, `sync`, `async`, `bytemuck`, `optical` | `bytemuck` | The crate is internal and may break in a minor release; depend on it with `"~3.0"` only to name `hadris-fat-raw` field types. |
@@ -184,7 +184,7 @@ Per crate:
 | `hadris-iso-raw`, `hadris-udf-raw`, `hadris-cpio-raw` | (new) | None | Layouts and codecs only; no I/O and no allocator. |
 | `hadris-part` | `std`, `sync`, `async`, `alloc`, `read`, `write`, `crc`, `rand` | `std`, `alloc`, `sync`, `async`, `tracing` | `read`, `write`: always on. `crc`: CRCs are always computed and checked. `rand`: pass GUIDs yourself or call `Guid::random()` (`std`). `Disk`, the tables and `DiskLayout` need `alloc`; `scan` and `open` do not. |
 | `hadris-ntfs` | `read`, `std`, `sync`, `async`, `alloc` | `std`, `alloc`, `sync`, `async`, `tracing` | `read`: reading needs no allocator now. |
-| `hadris-apfs` (2.5) | `std`, `alloc`, `read`, `sync`, `async` (default `std`, `read`, `sync`) | `std`, `alloc`, `sync`, `async`, `encryption`, `tracing` (default `std`, `sync`) | `read`: drop it, reading is always compiled. `encryption` adds software unlocking. The umbrella's `apfs-encryption` forwards it. |
+| `hadris-apfs` (2.5) | `std`, `alloc`, `read`, `sync`, `async` (default `std`, `read`, `sync`) | `std`, `alloc`, `sync`, `async`, `encryption`, `tracing` (default `std`, `sync`) | `read`: drop it, reading is always compiled. `encryption` adds software unlocking. The umbrella's `unstable-apfs-encryption` forwards it. |
 | `hadris-iso` | `read`, `alloc`, `std`, `sync`, `async`, `write`, `joliet`, `unstable-streaming` (default `std`, `write`, `sync`) | `std`, `alloc`, `sync`, `async`, `write`, `tracing` (default `std`, `sync`, `write`) | `read`: gone, reading needs no allocator. `IsoFs::with_cache(CacheOptions)` needs only `alloc`. `write`: the writer and sessions; implies `alloc`. `joliet`: gone, Joliet is always read and written. `unstable-streaming`: `hadris_fs::host::file` content is read while the image is written. |
 | `hadris-udf` | `read`, `alloc`, `std`, `write`, `sync`, `async`, `unstable-streaming` | `std`, `alloc`, `sync`, `async`, `write`, `bridge`, `tracing` (default `std`, `sync`, `write`) | `read`: gone. `write`: the writer; implies `alloc` and no longer needs `std`. `bridge`: the ISO 9660 and UDF bridge writer that replaces `hadris-cd`. `unstable-streaming`: as for ISO. |
 | `hadris-cpio` | `read`, `alloc`, `std`, `write`, `sync`, `async` | `std`, `alloc`, `sync`, `async`, `write`, `tracing` (default `std`, `sync`, `write`) | `read`: the reader is always compiled and needs no allocator. `write`: the writer; implies `alloc`. |
@@ -1403,7 +1403,7 @@ mounts stay uncached, while CLI extraction uses `CacheOptions::sequential()`.
 `--read-ahead-blocks` for FAT and exFAT; it defaults to zero.
 
 APFS password unlocking is opt-in with `hadris-apfs/encryption` or the umbrella's
-`apfs-encryption` feature. It covers qualified software-encrypted single-key
+`unstable-apfs-encryption` feature. It covers qualified software-encrypted single-key
 volumes, not internal Apple-silicon hardware FileVault. See the
 [encryption scope](apfs-encryption.md).
 

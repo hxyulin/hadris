@@ -59,7 +59,7 @@ fn list(fs: &mut Fs, dir: NodeId) -> Vec<(String, FileType)> {
 }
 
 fn free(fs: &mut Fs) -> u64 {
-    fs.statfs().unwrap().free_blocks()
+    fs.statfs().unwrap().free_blocks().unwrap()
 }
 
 fn civil(year: i32, hour: u8, offset: Option<i16>) -> DateTime {
@@ -992,7 +992,7 @@ fn volume_flags_and_percent_in_use() {
     fs.forget(node, 1);
     fs.sync().unwrap();
     let total = fs.statfs().unwrap().total_blocks();
-    let used = total - fs.statfs().unwrap().free_blocks();
+    let used = total - fs.statfs().unwrap().free_blocks().unwrap();
     let synced = common::image(fs);
     assert_eq!(synced[106] & 2, 0, "sync clears VolumeDirty");
     assert_eq!(synced[112] as u64, used * 100 / total);
@@ -1523,7 +1523,7 @@ fn an_unpinned_id_into_a_removed_directory_now_holding_file_data_is_refused() {
     fs.unlink(dir, name("child.txt")).unwrap();
     fs.forget(dir, 1);
     fs.rmdir(root, name("dir")).unwrap();
-    let free = fs.statfs().unwrap().free_blocks() as usize;
+    let free = fs.statfs().unwrap().free_blocks().unwrap() as usize;
     let data = common::write(&mut fs, root, "data.bin", &copy.repeat(free));
     assert!(
         common::chain(&mut fs, data).contains(&cluster),
@@ -1541,7 +1541,7 @@ fn an_unpinned_id_into_a_removed_directory_now_holding_file_data_is_refused() {
 fn listed_ids_in_a_reused_directory_cluster_stay_valid() {
     let mut fs = common::small(4 << 20, 4096);
     let root = fs.root();
-    let free = fs.statfs().unwrap().free_blocks() as usize;
+    let free = fs.statfs().unwrap().free_blocks().unwrap() as usize;
     let filler = common::write(&mut fs, root, "filler", &vec![0; (free - 1) * 4096]);
     fs.forget(filler, 1);
     let gone = create(&mut fs, root, "gone", FileType::Dir);

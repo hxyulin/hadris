@@ -176,7 +176,7 @@ fn camera_card() -> Result<()> {
         ExFat::mount(blocks, &mut token).map_err(|err| err.into_error())?;
     let mut name = [0u8; 44];
     ensure!(card.label(&mut name)? == Some("CAMERA"));
-    ensure!(card.stats()?.free_blocks() > 0);
+    ensure!(card.stats()?.free_blocks().is_some_and(|free| free > 0));
 
     let root = card.root();
     let mut entries = 0;

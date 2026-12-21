@@ -1,6 +1,10 @@
 //! Shared APFS read helpers.
 
-use hadris_storage::{BlockCount, BlockGeometry, BlockSize};
+mod geometry;
+
+use hadris_storage::BlockSize;
+
+pub use geometry::{BlockCount, BlockGeometry, BlockRange};
 
 use crate::types::container::ContainerSuperblock;
 
