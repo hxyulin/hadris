@@ -204,14 +204,15 @@ fn name_bytes(name: &OsStr) -> Option<&[u8]> {
 /// [`ErrorKind::IsADirectory`] when the path names a directory.
 pub fn file(path: impl AsRef<Path>) -> Result<Content, PathError> {
     let path = path.as_ref();
-    let file =
-        fs::File::open(path).map_err(|err| host_error(err, "cannot open host file", path))?;
-    if file.metadata().is_ok_and(|meta| meta.is_dir()) {
+    // Windows cannot open a directory as a file.
+    if path.is_dir() {
         return Err(
             PathError::new(ErrorKind::IsADirectory, "tree content must be a file")
                 .with_host_path(path),
         );
     }
+    let file =
+        fs::File::open(path).map_err(|err| host_error(err, "cannot open host file", path))?;
     let len = hadris_storage::host::file_len(&file)
         .map_err(|err| host_error(err, "cannot measure host file", path))?;
     Ok(Content::host(path.to_path_buf(), len))
@@ -745,7 +746,22 @@ impl Writer<'_> {
                 .map_err(|err| host_error(err, "cannot set host directory times", &host))?;
         }
         #[cfg(not(unix))]
-        let _ = (finish, relative);
+        if finish.modified.is_some() || finish.accessed.is_some() {
+            use cap_fs_ext::SystemTimeSpec;
+            let spec = |time| SystemTimeSpec::Absolute(cap_std::time::SystemTime::from_std(time));
+            self.location(relative)
+                .and_then(|(parent, name)| {
+                    parent.set_symlink_times(
+                        name,
+                        finish.accessed.map(spec),
+                        finish.modified.map(spec),
+                    )
+                })
+                .map_err(|err| {
+                    let host = self.output.join(relative);
+                    host_error(err, "cannot set host directory times", &host)
+                })?;
+        }
         Ok(())
     }
 

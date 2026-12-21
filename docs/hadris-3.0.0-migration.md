@@ -1472,6 +1472,9 @@ These behaviours changed too:
   is longer. macOS showed what the disk held there before. A file rc.5 wrote
   keeps those bytes until a write makes it longer or goes past the data already
   written.
+- On Windows, `hadris_fs::host::write_tree` and `hadris extract` keep the
+  modification and access times of directories, and `hadris_fs::host::file`
+  fails with `IsADirectory` for a directory.
 - `Session::open` fails with `Corrupt` on a damaged Rock Ridge entry instead
   of reading the file as empty.
 - ISO images can hold more than 65,535 directories, as long as those after
