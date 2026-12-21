@@ -1,7 +1,7 @@
 # APFS encryption and the Asahi read-only driver
 
 The driver supports password-unlocked, software-encrypted single-key APFS volumes
-through the opt-in `encryption` feature (`apfs-encryption` in the umbrella crate).
+through the opt-in `encryption` feature (`unstable-apfs-encryption` in the umbrella crate).
 Native macOS tools provide the independent producer and reader oracle. This is
 one part of the eventual Asahi FUSE goal; it does not establish access to an
 Apple-silicon Mac's internal FileVault Data volume.

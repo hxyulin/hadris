@@ -27,7 +27,12 @@ io_transform! {
 ///   its last `forget`, and every other method answers
 ///   [`ErrorKind::NotFound`] for it. `open` and `close` bracket reads and
 ///   writes; removing the last name of an open node fails with
-///   [`ErrorKind::Busy`].
+///   [`ErrorKind::Busy`] unless the filesystem can keep the node readable
+///   until its last `close`. No 3.0 driver can; one that does will say so in
+///   [`Capabilities`].
+/// - An [`OpenMode`], [`RenameMode`] or [`Resolve`] the driver does not know
+///   fails with [`ErrorKind::Unsupported`]. Match these enums and reject the
+///   `_` arm: a newer `hadris-fs` can add variants.
 /// - `open` fails with [`ErrorKind::IsADirectory`] for a directory, with
 ///   [`ErrorKind::Symlink`] for a symlink, and with
 ///   [`ErrorKind::ReadOnly`] for [`OpenMode::Write`] on a read-only mount.
@@ -73,9 +78,15 @@ io_transform! {
 ///
 /// # Adding methods
 ///
-/// Methods added after 3.0 have a default body: `Unsupported` for queries,
-/// `ReadOnly` for writes, or a composition of existing methods, with a
-/// matching [`Capabilities`] flag when callers need to ask first.
+/// Methods added after 3.0 take `&mut self` and have a default body, with a
+/// matching [`Capabilities`] flag when callers need to ask first. The body
+/// composes existing methods, or fails with `Unsupported`. For a write on a
+/// filesystem whose capabilities are not writable it fails with `ReadOnly`.
+///
+/// A wrapper that forwards `capabilities` but predates a method answers with
+/// the default, so `Unsupported` from the method overrules the flag. A type
+/// that implements both this trait and `SendFileSystem` overrides a new
+/// method in both.
 pub trait FileSystem {
     /// The device's own error, returned inside [`Error`](crate::Error).
     type DeviceError: core::error::Error + Send + Sync + 'static;
@@ -269,8 +280,8 @@ pub trait FileSystem {
     }
 
     /// Removes `name` from `dir`. A directory fails with
-    /// [`ErrorKind::IsADirectory`], the last name of an open node with
-    /// [`ErrorKind::Busy`].
+    /// [`ErrorKind::IsADirectory`], and the last name of an open node with
+    /// [`ErrorKind::Busy`] unless the filesystem keeps it until `close`.
     ///
     /// # Errors
     ///
@@ -300,7 +311,8 @@ pub trait FileSystem {
 
     /// Moves `from` in `from_dir` to `to` in `to_dir`. The moved node keeps
     /// its id. Replacing an existing `to` removes it as `unlink` or `rmdir`
-    /// would, so an open target fails with [`ErrorKind::Busy`].
+    /// would, so an open target fails with [`ErrorKind::Busy`] under the same
+    /// rule. An unknown `mode` fails with [`ErrorKind::Unsupported`].
     ///
     /// # Errors
     ///

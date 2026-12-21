@@ -3289,6 +3289,11 @@ impl<D: BlockDevice> ExFatFs<D> {
         self.append = None;
         from.check()?;
         to.check()?;
+        let replace = match mode {
+            RenameMode::Replace => true,
+            RenameMode::NoReplace => false,
+            _ => return Err(ErrorKind::Unsupported.into()),
+        };
         let (from_start, _) = self.dir_info(from_dir).await?;
         let (to_start, to_entry) = self.dir_info(to_dir).await?;
         let from_text = entry_name(from, ErrorKind::NotFound)?;
@@ -3318,7 +3323,7 @@ impl<D: BlockDevice> ExFatFs<D> {
                 self.rewrite_name(&src.set, &src_node, src_id, &units, hash).await
             }
             Some(target) => {
-                if mode == RenameMode::NoReplace {
+                if !replace {
                     return Err(ErrorKind::AlreadyExists.into());
                 }
                 self.replace(&src, &src_node, src_id, to_start, to_entry, target, &units, hash).await

@@ -60,14 +60,13 @@
 //!
 //! use hadris_apfs::sync::Container;
 //! use hadris_storage::sync::StreamDevice;
-//! use hadris_storage::{BlockCount, BlockGeometry, BlockSize};
+//! use hadris_storage::BlockSize;
 //!
 //! let file = File::open("container.img")?;
 //! let sectors = file.metadata()?.len() / 512;
-//! let geometry = BlockGeometry::new(BlockSize::new(512).unwrap(), BlockCount::new(sectors));
 //! let mut container = Container::open(StreamDevice::with_block_count(
 //!     hadris_storage::ReadOnly::new(hadris_io::StdIo::new(file)),
-//!     geometry.logical_block_size(), geometry.block_count().get(),
+//!     BlockSize::new(512).unwrap(), sectors,
 //! ))?;
 //! let latest = container.latest_superblock()?;
 //! for volume in container.volume_superblocks(&latest)? {

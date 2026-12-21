@@ -4,11 +4,11 @@
 
 | Line | Branch | Security fixes |
 |---|---|---|
-| 3.x | `main` | The latest release of each crate; during the 3.0 release candidates, the latest candidate |
+| 3.x | `main` | The latest release of each crate |
 | 2.5.x | `v2` | While the V2 line is maintained; the end date will be announced here and in the README |
 | 2.4 and earlier, 1.x | None | Not supported; upgrade to 2.5.x or 3.x |
 
-After 3.0.0 each crate versions on its own, so a fix ships as a patch
+Each crate has its own version, so a fix ships as a patch
 release of the affected crate. The previews `hadris-ntfs` and `hadris-apfs`
 receive fixes in their latest 3.y release only, and the raw crates in
 their latest 0.x release. Fixed vulnerabilities are published as GitHub

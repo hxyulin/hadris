@@ -380,6 +380,7 @@ impl fmt::Debug for VolumeDescriptorSetTerminator {
 
 /// One 2048-byte volume descriptor, by type.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum VolumeDescriptor {
     /// A boot record.
     BootRecord(BootRecordVolumeDescriptor),

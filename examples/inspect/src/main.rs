@@ -214,7 +214,7 @@ fn iso_identifiers() -> Result<()> {
 
     let node = iso.resolve(b"/owned.txt", Resolve::Lexical)?;
     let rr = iso.rock_ridge(node)?.context("no Rock Ridge entries")?;
-    ensure!(rr.owner() == Some((1000, 50)));
+    ensure!(rr.owner() == Some(Owner::new(1000, 50)));
     ensure!(iso.stat(node)?.owner() == Some(Owner::new(1000, 50)));
     iso.forget(node, 1);
     Ok(())

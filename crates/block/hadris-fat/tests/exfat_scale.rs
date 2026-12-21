@@ -48,7 +48,7 @@ fn read(fs: &mut Fs, node: NodeId, len: usize) -> Vec<u8> {
 }
 
 fn free(fs: &mut Fs) -> u64 {
-    fs.statfs().unwrap().free_blocks()
+    fs.statfs().unwrap().free_blocks().unwrap()
 }
 
 fn settle(fs: &mut Fs, what: &str) {

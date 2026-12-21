@@ -426,7 +426,7 @@ fn vfs_cursors_ids_open_pins_and_random_reads() {
     let stats = fs.statfs().unwrap();
     assert_eq!(stats.total_blocks(), IMAGE_BLOCKS as u64);
     assert_eq!(stats.block_size(), BLOCK as u32);
-    assert!(stats.free_blocks() <= stats.total_blocks());
+    assert!(stats.free_blocks().unwrap() <= stats.total_blocks());
     let forged = NodeId::new(u64::MAX).unwrap();
     assert_eq!(
         fs.stat(forged).unwrap_err().kind(),

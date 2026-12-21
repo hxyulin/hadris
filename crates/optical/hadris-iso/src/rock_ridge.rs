@@ -7,7 +7,7 @@ pub(crate) enum LinkKey {
     Extent(u64),
 }
 
-use hadris_fs::{DateTime, DeviceNumber, ErrorKind, FileType};
+use hadris_fs::{DateTime, DeviceNumber, ErrorKind, FileType, Owner};
 
 use hadris_iso_raw::{
     ContinuationArea, DecDateTime, DirDateTime, NmFlags, PnEntry, PxEntry, RRIP_IDENTIFIERS,
@@ -35,7 +35,7 @@ pub(crate) const S_IFIFO: u32 = 0o010_000;
 pub struct RockRidgeInfo {
     mode: Option<u32>,
     links: Option<u32>,
-    owner: Option<(u32, u32)>,
+    owner: Option<Owner>,
     serial: Option<u32>,
     times: [Option<DateTime>; 4],
     device: Option<DeviceNumber>,
@@ -63,7 +63,7 @@ impl RockRidgeInfo {
     }
 
     /// The owner user and group from the `PX` entry.
-    pub const fn owner(&self) -> Option<(u32, u32)> {
+    pub const fn owner(&self) -> Option<Owner> {
         self.owner
     }
 
@@ -308,7 +308,7 @@ impl<'a> Scan<'a> {
                     let px: PxEntry = bytemuck::cast(px);
                     self.info.mode = Some(px.mode.get());
                     self.info.links = Some(px.links.get());
-                    self.info.owner = Some((px.uid.get(), px.gid.get()));
+                    self.info.owner = Some(Owner::new(px.uid.get(), px.gid.get()));
                     if len == 40 {
                         self.info.serial = Some(px.serial.get());
                     }

@@ -2,39 +2,36 @@
 title: Getting started
 ---
 
-# Getting started with 3.0.0-rc.5
+# Getting started
 
 Use `hadris` for a single dependency that reaches the format drivers, shared
 filesystem API, block devices and stream adapters. Disable defaults to choose
 only the formats and I/O mode the application needs.
 
-## Get the release candidate
+## Install
 
-These pages target `3.0.0-rc.5`, the current release candidate. Select it
-explicitly:
+Add the umbrella crate:
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["std", "sync", "fat"]
 ```
 
-A plain `version = "3"` cannot select a prerelease. The recipes in these guides
-use the explicit version. For development snapshots, use a
-Git dependency pinned to a reviewed `rev`.
+For development snapshots, use a Git dependency pinned to a reviewed `rev`.
 
 Install the command-line tool with cargo-binstall:
 
 ```sh
-cargo binstall hadris-cli --version 3.0.0-rc.5
+cargo binstall hadris-cli
 hadris --help
 ```
 
 Or compile it with Rust 1.89 or newer:
 
 ```sh
-cargo install hadris-cli --version 3.0.0-rc.5 --locked
+cargo install hadris-cli --locked
 hadris --help
 ```
 

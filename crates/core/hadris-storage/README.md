@@ -43,8 +43,7 @@ FAT and exFAT formatters align their layout to it.
 | `Cache` | Write-back LRU cache of whole blocks (`alloc`). Its first write goes straight through, so a read-only device says so at once. Requests of at least `capacity` blocks bypass it |
 | `ReadAhead` | Optional, write-through read buffering (`alloc`). Two windows share a configurable block budget; adjacent access enables larger reads, while scattered misses fetch only requested blocks |
 | `ByteView` | Byte-granular reads and writes over a device, also usable as a stream |
-| `BlockIndex`, `BlockCount`, `BlockSize` | Value types with private fields and `const fn` constructors and accessors |
-| `BlockGeometry`, `BlockRange` | Checked block geometry and ranges |
+| `BlockIndex`, `BlockSize` | Value types with private fields and `const fn` constructors and accessors |
 
 ## Opening an image
 
@@ -99,20 +98,6 @@ let image = StdIo::new(std::io::Cursor::new(vec![0_u8; 1024 * 1024]));
 let mut disk = StreamDevice::new(image, BlockSize::new(2048).unwrap())?;
 disk.write_blocks(BlockIndex::new(16), &[1; 2048]).unwrap();
 # Ok::<(), std::io::Error>(())
-```
-
-## Checked geometry
-
-```rust
-use hadris_storage::{BlockCount, BlockGeometry, BlockIndex, BlockRange, BlockSize};
-
-let geometry = BlockGeometry::new(
-    BlockSize::new(4096).unwrap(),
-    BlockCount::new(1024),
-);
-let range = BlockRange::new(BlockIndex::new(8), BlockCount::new(16));
-assert!(geometry.contains(range));
-assert_eq!(geometry.byte_len(), Some(4 * 1024 * 1024));
 ```
 
 ## Features
@@ -199,7 +184,7 @@ length through `get_mut` so its readable block count stays accurate.
 
 - [Storage and I/O model](https://hxyulin.github.io/hadris/concepts/storage-model)
 - [Adapt a custom device](https://hxyulin.github.io/hadris/guides/custom-io)
-- [API reference](https://docs.rs/hadris-storage/3.0.0-rc.5)
+- [API reference](https://docs.rs/hadris-storage/3.0.0)
 
 ## License
 

@@ -1615,7 +1615,7 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
         let total = self.info.partitions().iter()
             .filter(|p| matches!(p.kind(), PartitionKind::Physical | PartitionKind::Sparable))
             .map(|p| u64::from(p.len())).sum();
-        Ok(FsStats::new(total, 0, self.info.block_size).with_free_blocks(self.info.free_blocks))
+        Ok(FsStats::new(total, self.info.free_blocks, self.info.block_size))
     }
 
     /// The logical volume identifier.
@@ -1715,8 +1715,11 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
             Some(FileType::Dir) => Err(ErrorKind::IsADirectory.into()),
             Some(FileType::Symlink) => Err(ErrorKind::Symlink.into()),
             None => Err(Detail::Icb.corrupt()),
-            _ if mode == OpenMode::Write => Err(ErrorKind::ReadOnly.into()),
-            _ => Ok(()),
+            _ => match mode {
+                OpenMode::Read => Ok(()),
+                OpenMode::Write => Err(ErrorKind::ReadOnly.into()),
+                _ => Err(ErrorKind::Unsupported.into()),
+            },
         }
     }
 

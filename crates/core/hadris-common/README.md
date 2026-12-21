@@ -34,7 +34,7 @@ assert_eq!(value.get(), 0x12345678);
 ## Documentation
 
 - [Feature and capability guide](https://hxyulin.github.io/hadris/concepts/features)
-- [API reference](https://docs.rs/hadris-common/3.0.0-rc.5)
+- [API reference](https://docs.rs/hadris-common/3.0.0)
 
 ## License
 

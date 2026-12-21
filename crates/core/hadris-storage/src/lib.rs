@@ -70,10 +70,11 @@ pub mod sync;
 #[doc(hidden)]
 pub use byte_view::ByteCursor;
 #[cfg(feature = "alloc")]
+#[doc(hidden)]
 pub use cache::BlockCache;
 pub use device::{MemBuffer, MemDevice, Partition, ReadOnly};
 pub use error::StreamDeviceError;
-pub use geometry::{BlockCount, BlockGeometry, BlockIndex, BlockRange, BlockSize};
+pub use geometry::{BlockIndex, BlockSize};
 
 /// Common async device operations and explicit Send guarantees.
 #[cfg(feature = "async")]

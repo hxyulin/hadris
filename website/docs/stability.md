@@ -4,12 +4,12 @@ title: Stability and compatibility
 
 # Stability and compatibility
 
-These pages document Hadris 3.0.0-rc.5, the current release candidate of
-the V3 API.
-Hadris 2.5.0 is the current stable release of V2, whose source is retained at the
-[`v2.5.0` tag](https://github.com/hxyulin/hadris/tree/v2.5.0).
-See [installation](./getting-started.md) for the release candidate.
-Archived V2 pages are available in the version selector. Released stable APIs follow Semantic Versioning: within a major series,
+These pages document Hadris 3.0.0, the first stable release of the V3 API.
+The last V2 release is 2.5.0, whose source is retained at the
+[`v2.5.0` tag](https://github.com/hxyulin/hadris/tree/v2.5.0) and whose pages
+are in the version selector. See [installation](./getting-started.md).
+
+Released stable APIs follow Semantic Versioning: within a major series,
 breaking changes require a new major version, minor releases add
 backward-compatible functionality, and patch releases carry correctness
 fixes, interoperability qualification, and documentation.
@@ -47,7 +47,8 @@ trait, but their native APIs may still change.
   lists NTFS volumes and APFS containers as `ImageFormat::Ntfs` and
   `ImageFormat::Apfs` from their signatures, and `open` fails on them with
   `NotRecognized`. `AnyFs` is non-exhaustive, so a variant is added in a
-  3.x minor when a preview becomes stable.
+  3.x minor when a preview becomes stable. `open` then mounts that format
+  instead of refusing it.
 
 ## Compatibility policy
 
@@ -55,6 +56,8 @@ trait, but their native APIs may still change.
 - New format support and additive APIs may arrive in minor releases. Traits
   that users implement grow only through methods with default bodies.
 - Correctness and interoperability fixes may arrive in patch releases.
+- The minimum supported Rust version is 1.89. A minor release may raise it,
+  and a patch release never does.
 - APIs behind an `unstable-*` feature are outside semver and can change in
   any release before they are declared stable. No other feature changes
   what an item does.
@@ -67,11 +70,16 @@ trait, but their native APIs may still change.
   integers the `hadris-fat-raw` layouts use, is an internal crate that,
   like the NTFS and APFS previews, keeps a 3.x version but breaks only in
   minor releases; no stable 3.x crate exposes its types.
+- The `hadris` binary follows the same rule for its commands, flags and
+  [exit statuses](https://github.com/hxyulin/hadris/blob/main/crates/tools/hadris-cli/README.md#exit-status).
+  The text it prints may change in any release, so scripts should test the
+  exit status. The `hadris apfs` commands are a preview and may change in any
+  release.
 
 ## Raw crates
 
 The `hadris-<format>-raw` crates (`hadris-fat-raw` 0.3, `hadris-iso-raw`
-0.2, `hadris-udf-raw` 0.1 and `hadris-cpio-raw` 0.2) hold on-disk layouts and I/O-free
+0.3, `hadris-udf-raw` 0.1 and `hadris-cpio-raw` 0.2) hold on-disk layouts and I/O-free
 codecs. They stay at 0.x and version on their own, so any 0.x minor release
 may break them; depend on them directly with a `0.x` requirement.
 

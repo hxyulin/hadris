@@ -22,15 +22,13 @@ pub fn mkisofs(args: MkisofsArgs) -> Result<()> {
         .with_time(build_time()?);
     options = with_extensions(options, args.joliet, args.rock_ridge);
 
-    if let Some(boot_path) = &args.boot_image {
-        options = with_boot(
-            options,
-            Some(boot_path),
-            args.efi_boot.as_deref(),
-            Some(args.boot_load_size.unwrap_or(4)),
-            args.boot_info_table,
-        );
-    }
+    options = with_boot(
+        options,
+        args.boot_image.as_deref(),
+        args.efi_boot.as_deref(),
+        Some(args.boot_load_size.unwrap_or(4)),
+        args.boot_info_table,
+    );
 
     if let Some(mbr) = &args.isohybrid_mbr {
         options = options.with_hybrid(Hybrid::mbr().with_bootstrap(&std::fs::read(mbr)?));

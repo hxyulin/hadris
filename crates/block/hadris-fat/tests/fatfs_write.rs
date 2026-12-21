@@ -72,7 +72,7 @@ fn write_all(fs: &mut Fs, node: NodeId, offset: u64, data: &[u8]) {
 }
 
 fn free(fs: &mut Fs) -> u64 {
-    fs.statfs().unwrap().free_blocks()
+    fs.statfs().unwrap().free_blocks().unwrap()
 }
 
 fn image(fs: Fs) -> Vec<u8> {
@@ -255,7 +255,7 @@ fn written_trees_read_back_through_a_fresh_mount() {
             common::payload(33_333, 5)
         );
         let free = common::scan_free(&mut common::device(case, image.clone()));
-        assert_eq!(u64::from(free), fs.statfs().unwrap().free_blocks());
+        assert_eq!(u64::from(free), fs.statfs().unwrap().free_blocks().unwrap());
         fsck(&image, case.name);
     }
 }
@@ -1050,7 +1050,7 @@ fn no_space_changes_nothing() {
     let mut fs = open(case, common::blank(case));
     let root = fs.root();
     let node = create(&mut fs, root, "big.bin", FileType::File);
-    let free_bytes = fs.statfs().unwrap().free_bytes();
+    let free_bytes = fs.statfs().unwrap().free_bytes().unwrap();
     write_all(&mut fs, node, 0, b"start");
     fs.fsync(node).unwrap();
     fs.forget(node, 1);

@@ -359,7 +359,10 @@ fn stats_count_free_clusters() {
     let mut fs = open(base_image());
     let stats = fs.statfs().unwrap();
     assert_eq!(stats.total_blocks(), (IMAGE_LEN / SECTOR) as u64);
-    assert_eq!(stats.free_blocks(), (IMAGE_LEN / SECTOR) as u64 - 160);
+    assert_eq!(
+        stats.free_blocks().unwrap(),
+        (IMAGE_LEN / SECTOR) as u64 - 160
+    );
     assert_eq!(stats.block_size(), 512);
 }
 
@@ -1238,7 +1241,7 @@ fn oversized_windows_links_can_be_skipped_during_export() {
     );
     assert_eq!(fs.stat(junction).unwrap().len(), target.len() as u64);
     let vol = hadris_fs::sync::Volume::new(fs);
-    let options = hadris_fs::ReadTreeOptions::new().with_skip_unsupported_symlinks(true);
+    let options = hadris_fs::ReadTreeOptions::new().without_unsupported_symlinks();
     let tree = hadris_fs::sync::read_tree_with_options(&vol, "/", options).unwrap();
     assert!(tree.get("BIN.DAT").is_none());
     assert!(tree.get("SUBDIR").is_none());
@@ -1306,7 +1309,7 @@ fn reparse_links_keep_windows_targets_separate_from_volume_paths() {
         hadris_fs::sync::read_tree(&vol, "/").err().unwrap().kind(),
         ErrorKind::Unsupported
     );
-    let options = hadris_fs::ReadTreeOptions::new().with_skip_unsupported_symlinks(true);
+    let options = hadris_fs::ReadTreeOptions::new().without_unsupported_symlinks();
     let tree = hadris_fs::sync::read_tree_with_options(&vol, "/", options).unwrap();
     assert!(tree.get("SUBDIR").is_none());
     assert!(tree.get("HELLO.TXT").is_some());

@@ -25,7 +25,7 @@ use hadris_apfs::{ApfsNode, ApfsOptions};
 use hadris_fs::{DirCursor, FileType, MountOptions};
 use hadris_io::Cursor;
 use hadris_storage::sync::StreamDevice;
-use hadris_storage::{BlockCount, BlockGeometry, BlockSize, MemDevice};
+use hadris_storage::{BlockSize, MemDevice};
 
 type Apfs<'a> = Container<StreamDevice<hadris_storage::ReadOnly<Cursor<'a>>>>;
 
@@ -73,14 +73,10 @@ fn read_pass(
 }
 
 fn drive(data: &[u8]) {
-    let geometry = BlockGeometry::new(
-        BlockSize::new(512).unwrap(),
-        BlockCount::new(data.len() as u64 / 512),
-    );
     let Ok(mut container) = Container::open(StreamDevice::with_block_count(
         hadris_storage::ReadOnly::new(Cursor::new(data)),
-        geometry.logical_block_size(),
-        geometry.block_count().get(),
+        BlockSize::new(512).unwrap(),
+        data.len() as u64 / 512,
     )) else {
         return;
     };

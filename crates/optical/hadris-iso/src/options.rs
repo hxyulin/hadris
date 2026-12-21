@@ -2,7 +2,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use hadris_fs::{Content, DateTime, NoClock};
-use hadris_part::PartitionFlags;
 
 use crate::boot::{Emulation, Platform};
 use crate::volume_info::{IsoDate, IsoId};
@@ -440,7 +439,7 @@ impl AppendedPartition {
 pub struct Hybrid {
     scheme: PartitionScheme,
     bootstrap: Option<Bootstrap>,
-    flags: PartitionFlags,
+    bootable: bool,
     appended: Vec<AppendedPartition>,
 }
 
@@ -451,11 +450,11 @@ enum Bootstrap {
 }
 
 impl Hybrid {
-    fn with_scheme(scheme: PartitionScheme, flags: PartitionFlags) -> Self {
+    fn with_scheme(scheme: PartitionScheme, bootable: bool) -> Self {
         Self {
             scheme,
             bootstrap: None,
-            flags,
+            bootable,
             appended: Vec::new(),
         }
     }
@@ -463,18 +462,18 @@ impl Hybrid {
     /// An MBR with one partition over the image, marked bootable, for BIOS
     /// USB boot.
     pub fn mbr() -> Self {
-        Self::with_scheme(PartitionScheme::Mbr, PartitionFlags::BOOTABLE)
+        Self::with_scheme(PartitionScheme::Mbr, true)
     }
 
     /// A GPT with a protective MBR, for UEFI boot.
     pub fn gpt() -> Self {
-        Self::with_scheme(PartitionScheme::Gpt, PartitionFlags::empty())
+        Self::with_scheme(PartitionScheme::Gpt, false)
     }
 
     /// A GPT whose MBR mirrors the ISO partition, marked bootable, and the
     /// EFI system partition, for BIOS and UEFI boot.
     pub fn gpt_hybrid_mbr() -> Self {
-        Self::with_scheme(PartitionScheme::GptHybridMbr, PartitionFlags::BOOTABLE)
+        Self::with_scheme(PartitionScheme::GptHybridMbr, true)
     }
 
     /// Sets the boot code in the MBR, at most 446 bytes. Longer code fails
@@ -511,11 +510,23 @@ impl Hybrid {
         }
     }
 
-    /// Sets the MBR flags of the ISO partition, such as
-    /// [`PartitionFlags::BOOTABLE`].
+    /// Marks the ISO partition bootable (active) in the MBR, as `mbr` and
+    /// `gpt_hybrid_mbr` do. A plain GPT has no such entry and ignores it.
     #[must_use]
-    pub fn with_flags(self, flags: PartitionFlags) -> Self {
-        Self { flags, ..self }
+    pub fn with_bootable(self) -> Self {
+        Self {
+            bootable: true,
+            ..self
+        }
+    }
+
+    /// Leaves the ISO partition inactive in the MBR.
+    #[must_use]
+    pub fn without_bootable(self) -> Self {
+        Self {
+            bootable: false,
+            ..self
+        }
     }
 
     /// Adds a partition after the files. Only a GPT lists it; an `mbr`
@@ -543,9 +554,9 @@ impl Hybrid {
         matches!(self.bootstrap, Some(Bootstrap::Grub2(_)))
     }
 
-    /// The MBR flags of the ISO partition.
-    pub fn flags(&self) -> PartitionFlags {
-        self.flags
+    /// Whether the ISO partition is marked bootable in the MBR.
+    pub fn is_bootable(&self) -> bool {
+        self.bootable
     }
 
     /// The appended partitions, in order.

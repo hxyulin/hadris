@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "hadris"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "hadris-apfs",
  "hadris-cpio",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-apfs"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "aes",
  "aes-kw",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-cli"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -504,14 +504,14 @@ dependencies = [
 
 [[package]]
 name = "hadris-common"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "hadris-cpio"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "hadris-cpio-raw",
  "hadris-fs",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-fat"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "bytemuck",
  "hadris-common",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-fs"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "async-lock",
  "bitflags 2.13.2",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-io"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "embedded-io",
  "embedded-io-async",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-iso"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "bytemuck",
  "hadris-fs",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-iso-raw"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-macros"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-ntfs"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "bytemuck",
  "hadris-fs",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-part"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "bytemuck",
  "crc",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-storage"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "hadris-io",
  "hadris-macros",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "hadris-udf"
-version = "3.0.0-rc.5"
+version = "3.0.0"
 dependencies = [
  "bytemuck",
  "hadris-fs",

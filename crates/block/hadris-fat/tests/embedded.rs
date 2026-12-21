@@ -120,7 +120,7 @@ fn reads_what_fatfs_wrote() {
             ErrorKind::NotFound
         );
         let stats = fat.stats().unwrap();
-        assert!(stats.free_blocks() < stats.total_blocks());
+        assert!(stats.free_blocks().unwrap() < stats.total_blocks());
     }
 }
 
@@ -542,7 +542,7 @@ fn remove_dir_all_empties_a_tree() {
     let mut mount_token_0 = MountToken::new();
     let mut fat = mount(&mut mount_token_0, case, common::blank(case));
     let root = fat.root();
-    let free = fat.stats().unwrap().free_blocks();
+    let free = fat.stats().unwrap().free_blocks().unwrap();
     let mut dir = fat.create_dir(root, "top").unwrap();
     for level in 0..20 {
         for i in 0..3 {
@@ -557,7 +557,7 @@ fn remove_dir_all_empties_a_tree() {
         dir = fat.create_dir(dir, &format!("level {level}")).unwrap();
     }
     fat.remove_dir_all(root, "top").unwrap();
-    assert_eq!(fat.stats().unwrap().free_blocks(), free);
+    assert_eq!(fat.stats().unwrap().free_blocks().unwrap(), free);
     assert_eq!(names(&mut fat, root), Vec::<String>::new());
     let bytes = image(fat);
     common::assert_checks_clean(case, &bytes, "remove_dir_all");
@@ -2135,7 +2135,7 @@ fn dirs_of_removed_directories_fail() {
         assert_eq!(fat.open_dir(moved, ".").unwrap(), moved);
 
         let stats = fat.stats().unwrap();
-        let len = stats.free_blocks() as usize * stats.block_size() as usize;
+        let len = stats.free_blocks().unwrap() as usize * stats.block_size() as usize;
         let data = common::payload(len, 9);
         let file = fat
             .open(root, "fill", OpenOptions::new().write().create())
@@ -2144,7 +2144,12 @@ fn dirs_of_removed_directories_fail() {
             assert_eq!(fat.write(&file, chunk).unwrap(), chunk.len());
         }
         fat.close(file).unwrap();
-        assert_eq!(fat.stats().unwrap().free_blocks(), 0, "{}", case.name);
+        assert_eq!(
+            fat.stats().unwrap().free_blocks().unwrap(),
+            0,
+            "{}",
+            case.name
+        );
         assert_eq!(
             stale(&mut fat),
             [Some(ErrorKind::InvalidHandle); 5],

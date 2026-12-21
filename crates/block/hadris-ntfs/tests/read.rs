@@ -49,7 +49,9 @@ fn open_blank_volume() {
     let mut label = [0u8; 64];
     assert_eq!(fs.label(&mut label).unwrap(), Some("BlankVol"));
     let stats = fs.statfs().unwrap();
-    assert!(stats.free_blocks() > 0 && stats.free_blocks() < stats.total_blocks());
+    assert!(
+        stats.free_blocks().unwrap() > 0 && stats.free_blocks().unwrap() < stats.total_blocks()
+    );
     assert!(names(&mut fs, "/").is_empty());
 }
 

@@ -200,7 +200,7 @@ retries I/O errors or cancellation.
 
 ```toml
 [dependencies]
-hadris-fat = { version = "3.0.0-rc.5", default-features = false, features = ["sync"] }
+hadris-fat = { version = "3.0.0", default-features = false, features = ["sync"] }
 ```
 
 Without `alloc` this gives the embedded API, `check` and the raw layer;
@@ -223,7 +223,7 @@ has examples and measured flash and stack for the supported bare-metal targets.
 
 ```toml
 [dependencies]
-hadris-fat = "3.0.0-rc.5"  # Uses default features
+hadris-fat = "3.0.0"  # Uses default features
 ```
 
 ## FAT Variant Support
@@ -285,7 +285,7 @@ for the device and operation-state requirements.
 - [Read a FAT image](https://hxyulin.github.io/hadris/guides/read-fat-image)
 - [Modify FAT safely](https://hxyulin.github.io/hadris/guides/modify-fat)
 - [Create FAT filesystems](https://hxyulin.github.io/hadris/creation/fat)
-- [API reference](https://docs.rs/hadris-fat/3.0.0-rc.5)
+- [API reference](https://docs.rs/hadris-fat/3.0.0)
 
 ## License
 

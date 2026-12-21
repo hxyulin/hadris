@@ -19,13 +19,11 @@ are optional. Turn off the umbrella defaults to select only the required formats
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["std", "sync", "fat"]
 ```
 
-These recipes select the release candidate explicitly; a plain
-`version = "3"` does not select a prerelease.
 For development snapshots, use a Git dependency pinned to a reviewed `rev`.
 
 This is the host read path that replaces `FatVolume::open` and `root_dir`:
@@ -124,8 +122,8 @@ New crates:
 | Crate | Role |
 |---|---|
 | `hadris-fs` | Shared vocabulary (`NodeId`, `Name`, `Metadata`, `DateTime`, `MountOptions`), the `FileSystem` trait, `Volume` with `File` and `ReadDir`, `Walk`, `Tree`, `Node`, `Content`, `Report`, `copy_tree`, `read_tree`, `Finding`, `CheckReport`, the `host` module, and re-exports of the `hadris-io` error items. |
-| `hadris-fat-raw` | FAT12/16/32 and exFAT on-disk layouts, I/O-free codecs, device primitives (`io`, `exfat::io`) and the allocation-free checkers. Version 0.3.1. |
-| `hadris-iso-raw`, `hadris-udf-raw`, `hadris-cpio-raw` | ISO 9660, UDF and cpio on-disk layouts and I/O-free codecs, at each crate's root. ISO and cpio are at 0.2.0; UDF is at 0.1.0. |
+| `hadris-fat-raw` | FAT12/16/32 and exFAT on-disk layouts, I/O-free codecs, device primitives (`io`, `exfat::io`) and the allocation-free checkers. Version 0.3. |
+| `hadris-iso-raw`, `hadris-udf-raw`, `hadris-cpio-raw` | ISO 9660, UDF and cpio on-disk layouts and I/O-free codecs, at each crate's root. ISO is at 0.3, cpio at 0.2 and UDF at 0.1. |
 | `hadris-cli` | The single `hadris` binary. Install it from crates.io as shown in [Command-line tools](#command-line-tools). |
 
 For applications that deliberately use individual format crates, the same API
@@ -133,9 +131,9 @@ is available through separate dependencies:
 
 ```toml
 [dependencies]
-hadris-fat = { version = "3.0.0-rc.5" }
-hadris-fs = { version = "3.0.0-rc.5" }
-hadris-storage = { version = "3.0.0-rc.5" }
+hadris-fat = { version = "3.0.0" }
+hadris-fs = { version = "3.0.0" }
+hadris-storage = { version = "3.0.0" }
 ```
 
 The paths correspond directly: `hadris::fat` is `hadris_fat`, `hadris::fs` is
@@ -174,7 +172,7 @@ Per crate:
 
 | Crate | V2 features | V3 features | Removed, and what to do |
 |---|---|---|---|
-| `hadris` | `std`, `alloc`, `sync`, `async`, `read`, `write`, `block`, `optical`, `archive`, `path`, `fixed`, `storage`, `fat`, `part`, `iso`, `udf`, `cd`, `cpio` (default `std`, `sync`, `read`, `write`, `fixed`, `path`, `iso`, `fat`, `cpio`) | `std`, `alloc`, `sync`, `async`, `write`, `fat`, `part`, `iso`, `udf`, `cpio`, `detect`, `unstable-ntfs`, `unstable-apfs`, `apfs-encryption`, `tracing` (default `std`, `sync`, `write`, `fat`, `iso`, `cpio`, `detect`) | `read`: drop it. `archive`: use `cpio`. `block`, `optical`: use `detect` (adds `fat`, `part`, `iso`, `udf`, `cpio`). `cd`: use `udf`. `storage`: `hadris::storage` is always there. `path`, `fixed`: the crates are gone. `write` forwards the writers of every enabled format. |
+| `hadris` | `std`, `alloc`, `sync`, `async`, `read`, `write`, `block`, `optical`, `archive`, `path`, `fixed`, `storage`, `fat`, `part`, `iso`, `udf`, `cd`, `cpio` (default `std`, `sync`, `read`, `write`, `fixed`, `path`, `iso`, `fat`, `cpio`) | `std`, `alloc`, `sync`, `async`, `write`, `fat`, `part`, `iso`, `udf`, `cpio`, `detect`, `unstable-ntfs`, `unstable-apfs`, `unstable-apfs-encryption`, `tracing` (default `std`, `sync`, `write`, `fat`, `iso`, `cpio`, `detect`) | `read`: drop it. `archive`: use `cpio`. `block`, `optical`: use `detect` (adds `fat`, `part`, `iso`, `udf`, `cpio`). `cd`: use `udf`. `storage`: `hadris::storage` is always there. `path`, `fixed`: the crates are gone. `write` forwards the writers of every enabled format. |
 | `hadris-io` | `std`, `alloc`, `sync`, `async` | `std`, `alloc`, `sync`, `async`, `embedded-io-07` | `embedded-io-07` is optional and gates `FromEmbedded` and the embedded-io 0.7 conversions. |
 | `hadris-storage` | `std`, `alloc`, `sync`, `async` | `std`, `alloc`, `sync`, `async` | None. `async_::BlockDevice` serves non-`Send` and `Send` devices. |
 | `hadris-common` | `std`, `alloc`, `sync`, `async`, `bytemuck`, `optical` | `bytemuck` | The crate is internal and may break in a minor release; depend on it with `"~3.0"` only to name `hadris-fat-raw` field types. |
@@ -184,7 +182,7 @@ Per crate:
 | `hadris-iso-raw`, `hadris-udf-raw`, `hadris-cpio-raw` | (new) | None | Layouts and codecs only; no I/O and no allocator. |
 | `hadris-part` | `std`, `sync`, `async`, `alloc`, `read`, `write`, `crc`, `rand` | `std`, `alloc`, `sync`, `async`, `tracing` | `read`, `write`: always on. `crc`: CRCs are always computed and checked. `rand`: pass GUIDs yourself or call `Guid::random()` (`std`). `Disk`, the tables and `DiskLayout` need `alloc`; `scan` and `open` do not. |
 | `hadris-ntfs` | `read`, `std`, `sync`, `async`, `alloc` | `std`, `alloc`, `sync`, `async`, `tracing` | `read`: reading needs no allocator now. |
-| `hadris-apfs` (2.5) | `std`, `alloc`, `read`, `sync`, `async` (default `std`, `read`, `sync`) | `std`, `alloc`, `sync`, `async`, `encryption`, `tracing` (default `std`, `sync`) | `read`: drop it, reading is always compiled. `encryption` adds software unlocking. The umbrella's `apfs-encryption` forwards it. |
+| `hadris-apfs` (2.5) | `std`, `alloc`, `read`, `sync`, `async` (default `std`, `read`, `sync`) | `std`, `alloc`, `sync`, `async`, `compression`, `lzfse`, `encryption`, `write`, `tracing` (default `std`, `sync`) | `read`: drop it, reading is always compiled. `compression` and `lzfse` read compressed files, `encryption` adds software unlocking, and `write` is experimental. The umbrella's `unstable-apfs-encryption` forwards it. |
 | `hadris-iso` | `read`, `alloc`, `std`, `sync`, `async`, `write`, `joliet`, `unstable-streaming` (default `std`, `write`, `sync`) | `std`, `alloc`, `sync`, `async`, `write`, `tracing` (default `std`, `sync`, `write`) | `read`: gone, reading needs no allocator. `IsoFs::with_cache(CacheOptions)` needs only `alloc`. `write`: the writer and sessions; implies `alloc`. `joliet`: gone, Joliet is always read and written. `unstable-streaming`: `hadris_fs::host::file` content is read while the image is written. |
 | `hadris-udf` | `read`, `alloc`, `std`, `write`, `sync`, `async`, `unstable-streaming` | `std`, `alloc`, `sync`, `async`, `write`, `bridge`, `tracing` (default `std`, `sync`, `write`) | `read`: gone. `write`: the writer; implies `alloc` and no longer needs `std`. `bridge`: the ISO 9660 and UDF bridge writer that replaces `hadris-cd`. `unstable-streaming`: as for ISO. |
 | `hadris-cpio` | `read`, `alloc`, `std`, `write`, `sync`, `async` | `std`, `alloc`, `sync`, `async`, `write`, `tracing` (default `std`, `sync`, `write`) | `read`: the reader is always compiled and needs no allocator. `write`: the writer; implies `alloc`. |
@@ -197,7 +195,7 @@ Allocation-free ISO reader, for a bootloader:
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["sync", "iso"]
 ```
@@ -206,7 +204,7 @@ FAT or exFAT driver without `std`, with an allocator:
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["alloc", "sync", "fat"]
 ```
@@ -215,7 +213,7 @@ Firmware without an allocator, using the embedded FAT/exFAT API:
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["sync", "write", "fat"]
 ```
@@ -366,9 +364,10 @@ must stop hardware access to borrowed buffers before releasing them. See the
 [compiled aligned-device example](../crates/core/hadris-storage/examples/aligned_device.rs)
 and [device requirements](../website/docs/guides/custom-io.md#device-requirements).
 
-`BlockIndex` and `BlockCount` have private fields: build them with `new(n)`
-and read them with `get()`. `BlockRange` and `BlockGeometry` have accessors
-instead of public fields. Implementing a device for firmware is shown in
+`BlockIndex` has a private field: build it with `new(n)` and read it with
+`get()`. Block counts are plain `u64` values, as `BlockDevice::block_count()`
+returns. `BlockCount`, `BlockRange` and `BlockGeometry` moved to the
+`hadris-apfs` preview, their only user. Implementing a device for firmware is shown in
 [Adapt a custom device](../website/docs/guides/custom-io.md).
 
 ## Filesystems
@@ -830,7 +829,7 @@ The five CLI packages are replaced by one binary, `hadris`, in the
 
 ```bash
 cargo uninstall hadris-fat-cli hadris-iso-cli hadris-udf-cli hadris-cpio-cli hadris-cd-cli
-cargo install hadris-cli --version 3.0.0-rc.5 --locked
+cargo install hadris-cli --locked
 ```
 
 The 2.x binaries (`hadris-fat`, `fatutil`, `hadris-iso`, `hadris-iso-cli`,
@@ -965,9 +964,9 @@ follows. In V3, name I/O items through their mode module:
 | `hadris_storage::Error` | `hadris_io::Error<D::Error>`; a refused write is kind `ReadOnly`, an out-of-range request `InvalidInput` |
 | `hadris_storage::Result` | `hadris_io::FsResult<T, E>` |
 | `hadris_storage::BlockIndex(pub u64)` | `hadris_storage::BlockIndex`, private field: `BlockIndex::new(n)`, `get()` |
-| `hadris_storage::BlockCount(pub u64)` | `hadris_storage::BlockCount`: `new(n)`, `get()` |
-| `hadris_storage::BlockRange` | `hadris_storage::BlockRange`, `const fn` accessors instead of public fields |
-| `hadris_storage::BlockGeometry` | `hadris_storage::BlockGeometry`, accessors instead of public fields |
+| `hadris_storage::BlockCount(pub u64)` | `u64`; `hadris_apfs::read::BlockCount` (`new(n)`, `get()`) in the APFS preview |
+| `hadris_storage::BlockRange` | `hadris_apfs::read::BlockRange`, accessors instead of public fields |
+| `hadris_storage::BlockGeometry` | `BlockDevice::{block_size, block_count}`; `hadris_apfs::read::BlockGeometry` in the APFS preview |
 | `hadris_storage::BlockSize` | `hadris_storage::BlockSize` |
 | (`impl BlockDevice for std::fs::File`, V3 previews only) | `hadris_storage::host::FileDevice` |
 | (new) | `MemDevice`, `MemBuffer`, `ReadOnly`, `{sync, async_}::{Cache, ByteView, StreamDevice}`, `sync::StreamWrite`, `async_::{Stream, BlockingStream, SendBlockDevice}`, `host::{FileDevice, file_len}`, `impl BlockDevice for Vec<u8>` |
@@ -1285,7 +1284,7 @@ Writing:
 | `write::options::IsoFormatOptions` | `hadris_iso::IsoOptions` |
 | `write::options::CreationFeatures` | `IsoOptions::{with_level, with_name_case, with_joliet, with_rock_ridge, with_iso1999, with_el_torito, with_hybrid}` |
 | `write::options::BaseIsoLevel` | `hadris_iso::IsoLevel` and `hadris_iso::NameCase` |
-| `write::options::HybridBootOptions` | `hadris_iso::Hybrid` (`mbr`, `gpt`, `gpt_hybrid_mbr`, `with_bootstrap`, `with_appended`, `with_flags`) |
+| `write::options::HybridBootOptions` | `hadris_iso::Hybrid` (`mbr`, `gpt`, `gpt_hybrid_mbr`, `with_bootstrap`, `with_appended`, `with_bootable`, `without_bootable`) |
 | `write::options::PartitionScheme` | `Hybrid::mbr()`, `Hybrid::gpt()`, `Hybrid::gpt_hybrid_mbr()` |
 | `HybridBootOptions::with_efi_boot_partition` | `Hybrid::with_appended(AppendedPartition::esp(content))` with `BootEntry::uefi_appended(0)` |
 | `boot::options::BootOptions` | `hadris_iso::ElTorito` |
@@ -1391,7 +1390,7 @@ Writing:
     `close` not flushing the device.
 13. Replace CLI invocations with `hadris <format> <command>` (see
     [Command-line tools](#command-line-tools)) and install
-    `cargo install hadris-cli --version 3.0.0-rc.5 --locked`.
+    `cargo install hadris-cli --locked`.
 
 ## Additions after the initial V3 migration
 
@@ -1403,7 +1402,7 @@ mounts stay uncached, while CLI extraction uses `CacheOptions::sequential()`.
 `--read-ahead-blocks` for FAT and exFAT; it defaults to zero.
 
 APFS password unlocking is opt-in with `hadris-apfs/encryption` or the umbrella's
-`apfs-encryption` feature. It covers qualified software-encrypted single-key
+`unstable-apfs-encryption` feature. It covers qualified software-encrypted single-key
 volumes, not internal Apple-silicon hardware FileVault. See the
 [encryption scope](apfs-encryption.md).
 
@@ -1436,13 +1435,32 @@ the device in `MountError` on failure. Replace `NameComparison::new`'s two
 booleans with `hadris_fs::CaseRule` and `NormalizationRule` from
 `hadris_apfs::types`.
 
-This guide maps V2 to 3.0. Changes between 3.0 release candidates, including
-renamed and removed features, are listed per release under Breaking in the
-[changelog](../CHANGELOG.md).
+This guide maps V2 to 3.0. The changelog of the last published candidate,
+[3.0.0-rc.5](https://github.com/hxyulin/hadris/blob/v3.0.0-rc.5/CHANGELOG.md),
+lists the changes between candidates under Breaking, including renamed and
+removed features. These APIs changed between it and 3.0.0:
+
+| 3.0.0-rc.5 | 3.0.0 |
+|---|---|
+| `FsStats::free_blocks()`, `used_blocks()` and `free_bytes()` return `u64`, zero when unknown | They return `Option<u64>`, `None` when unknown |
+| `FsStats::known_free_blocks()` | `FsStats::free_blocks()` |
+| `FsStats::new(total, 0, size).with_free_blocks(free)` | `FsStats::new(total, free, size)`; `free` is a `u64` or an `Option<u64>`. It is no longer a `const fn` |
+| `ReadTreeOptions::with_skip_unsupported_symlinks(true)` | `ReadTreeOptions::without_unsupported_symlinks()` |
+| `ReadTreeOptions` and `CheckReport` are `Copy` | They are `Clone` |
+| `hadris_storage::{BlockGeometry, BlockRange, BlockCount}` | `hadris_apfs::read::{BlockGeometry, BlockRange, BlockCount}` |
+| `hadris_storage::BlockCache` | Hidden from the docs and not for use outside the Hadris crates; use `sync::Cache` or `async_::Cache` |
+| `hadris_iso::Hybrid::with_flags(PartitionFlags)`, `flags()` | `with_bootable()`, `without_bootable()`, `is_bootable()` |
+| `hadris_iso::RockRidgeInfo::owner()` returns `(u32, u32)` | It returns `hadris_fs::Owner` |
+| Exhaustive `match` on `hadris_iso::raw::VolumeDescriptor` | Add a `_` arm; the enum is `#[non_exhaustive]` |
+| `hadris_iso_raw::FileFlags` from `bitflags` | A plain type with the same constants, `empty`, `bits`, `from_bits_retain`, `contains`, `union` and `\|`; `without(flags)` replaces `remove` and `difference`. Test and combine other flags through `bits()`; `insert`, `set`, `all`, iteration and the remaining `bitflags` methods are gone |
+| `hadris` feature `apfs-encryption` | `unstable-apfs-encryption` |
+
+`hadris-iso-raw` moves to 0.3 for the `VolumeDescriptor` and `FileFlags`
+changes.
 
 ## APFS added in V2 2.5
 
-APFS arrived after the V2 2.4 API mapped above. V3 now has a read-only
+APFS arrived after the V2 2.4 API mapped above. V3 has a
 `hadris_apfs::{sync, async_}::ApfsFs` driver implementing `FileSystem`, so
 `Volume` paths, handles, walks and extraction can use APFS generically.
 `Container` remains available for container and volume inspection.

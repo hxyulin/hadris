@@ -41,7 +41,7 @@ Examples include `hadris-fat`, `hadris-part`, `hadris-iso`, `hadris-udf`, and
 
 ```toml
 [dependencies]
-hadris-fat = { version = "3.0.0-rc.5" }
+hadris-fat = { version = "3.0.0" }
 ```
 
 ## The umbrella crate
@@ -51,7 +51,7 @@ open unknown images, or benefits from a single dependency declaration.
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["std", "sync", "detect", "part"]
 ```
@@ -111,7 +111,8 @@ them with `NotRecognized` (`"apfs"`) unless `unstable-apfs` is enabled.
 `unstable-apfs` adds `AnyFs::Apfs`, single-volume mounting in `open`, and
 native inspection and selection with `open_apfs`; the unified
 CLI provides `hadris apfs` commands. A default mount requires one volume; choose explicitly by index,
-object ID, UUID or name when a container holds several. APFS remains read-only;
-compressed files and snapshot views are unsupported. Optional software
-FileVault unlocking uses `apfs-encryption`; Apple-silicon hardware FileVault
-remains unsupported.
+object ID, UUID or name when a container holds several. The umbrella mounts
+APFS read-only. Depend on `hadris-apfs` directly for compressed files
+(`compression`, `lzfse`), snapshot mounts and experimental writes (`write`).
+Optional software FileVault unlocking uses `unstable-apfs-encryption`;
+Apple-silicon hardware FileVault remains unsupported.

@@ -8,7 +8,7 @@ With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installed,
 download a prebuilt binary:
 
 ```bash
-cargo binstall hadris-cli --version 3.0.0-rc.5
+cargo binstall hadris-cli
 ```
 
 Release assets cover Linux x86-64/ARM64 (static musl binaries), macOS Intel/
@@ -18,7 +18,7 @@ includes APFS inspection and extraction as `hadris apfs`.
 Or compile it from crates.io with Rust 1.89 or newer:
 
 ```bash
-cargo install hadris-cli --version 3.0.0-rc.5 --locked
+cargo install hadris-cli --locked
 ```
 
 For development, build it from a workspace checkout:
@@ -169,6 +169,9 @@ remain unsupported.
 | 2 | The arguments are not valid |
 | 3 | The command failed, for example because an image could not be read or is too damaged to open |
 
+Commands, flags and exit statuses are stable within 3.x. The printed text and
+the `hadris apfs` commands are not and may change in any release.
+
 The 2.x binaries `hadris-fat`, `hadris-iso`, `hadris-udf`, `hadris-cpio`,
 `hadris-cd`, `fatutil`, `cpioutil`, `hadris-iso-cli` and `hadris-udf-cli`
 are replaced by these subcommands and no longer installed.
@@ -179,7 +182,7 @@ are replaced by these subcommands and no longer installed.
 - [Detect and open images](https://hxyulin.github.io/hadris/guides/detect-open-images)
 - [Read a FAT image](https://hxyulin.github.io/hadris/guides/read-fat-image)
 - [Create a UDF or bridge image](https://hxyulin.github.io/hadris/creation/udf)
-- [Library API](https://docs.rs/hadris/3.0.0-rc.5)
+- [Library API](https://docs.rs/hadris/3.0.0)
 
 ## License
 

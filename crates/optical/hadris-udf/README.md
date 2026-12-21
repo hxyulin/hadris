@@ -24,8 +24,8 @@ DVD-Video, Blu-ray and many large removable drives.
 
 ```toml
 [dependencies]
-hadris-udf = "3.0.0-rc.5"
-hadris-fs = { version = "3.0.0-rc.5", features = ["std", "sync"] }
+hadris-udf = "3.0.0"
+hadris-fs = { version = "3.0.0", features = ["std", "sync"] }
 ```
 
 ```rust,no_run
@@ -59,7 +59,7 @@ gives it paths, shared access and `File` handles.
 
 For write-once media, pass the drive's verified available capacity to
 `UdfFs::with_recording_free_blocks` in UDF logical blocks.
-`FsStats::known_free_blocks()` reports `None` when capacity is unavailable and
+`FsStats::free_blocks()` reports `None` when capacity is unavailable and
 `Some(0)` when the drive confirms the recording has no writable space.
 Block devices that expose only the recorded image leave capacity unknown.
 
@@ -224,7 +224,7 @@ both capabilities; the reader still works without an allocator.
 
 - [Read and extract UDF](https://hxyulin.github.io/hadris/guides/read-udf)
 - [Create UDF filesystems](https://hxyulin.github.io/hadris/creation/udf)
-- [API reference](https://docs.rs/hadris-udf/3.0.0-rc.5)
+- [API reference](https://docs.rs/hadris-udf/3.0.0)
 
 ## License
 

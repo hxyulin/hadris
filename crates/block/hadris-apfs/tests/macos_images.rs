@@ -11,8 +11,8 @@ use std::process::Command;
 use hadris_apfs::sync::Container;
 use hadris_apfs::types::VolumeSuperblock;
 use hadris_apfs::types::filesystem::DT_LNK;
+use hadris_storage::BlockSize;
 use hadris_storage::sync::StreamDevice;
-use hadris_storage::{BlockCount, BlockGeometry, BlockSize};
 
 #[path = "common/hdiutil.rs"]
 mod hdiutil;
@@ -34,11 +34,10 @@ fn open_stream<T: Read + Seek>(
     len: u64,
 ) -> (Container<ReadDevice<T>>, VolumeSuperblock) {
     let blocks = len / 512;
-    let geometry = BlockGeometry::new(BlockSize::new(512).unwrap(), BlockCount::new(blocks));
     let mut container = Container::open(StreamDevice::with_block_count(
         hadris_storage::ReadOnly::new(hadris_io::StdIo::new(stream)),
-        geometry.logical_block_size(),
-        geometry.block_count().get(),
+        BlockSize::new(512).unwrap(),
+        blocks,
     ))
     .unwrap();
     let latest = container.latest_superblock().unwrap();

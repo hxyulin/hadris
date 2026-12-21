@@ -208,8 +208,7 @@ fn metadata_partitions_read_the_mirror_when_descriptors_are_damaged() {
     assert_eq!(udf.info().partitions()[1].kind(), kind);
     let stats = hadris_fs::sync::FileSystem::statfs(&mut udf).unwrap();
     assert_eq!(stats.total_blocks(), end - PARTITION);
-    assert_eq!(stats.known_free_blocks(), Some(7));
-    assert_eq!(stats.free_blocks(), 7);
+    assert_eq!(stats.free_blocks(), Some(7));
     assert_eq!(udf.read_to_vec("/f.bin").unwrap(), pattern(5000, 7));
     let node = udf.resolve_path("/f.bin").unwrap();
     let mut out = [hadris_fs::Extent::new(0, 0)];
@@ -287,7 +286,7 @@ fn write_once_free_space_comes_from_recording_information() {
 
     let (mut bytes, _, _, _) = volume();
     let mut ordinary = open(bytes.clone()).with_recording_free_blocks(Some(17));
-    assert_eq!(ordinary.statfs().unwrap().known_free_blocks(), Some(0));
+    assert_eq!(ordinary.statfs().unwrap().free_blocks(), Some(0));
 
     for pd in [259, 275] {
         sector(&mut bytes, pd)[184..188].copy_from_slice(&2u32.to_le_bytes());
@@ -299,11 +298,11 @@ fn write_once_free_space_comes_from_recording_information() {
     reseal(&mut bytes, PARTITION - 1, usize::from(crc_len));
 
     let mut udf = open(bytes);
-    assert_eq!(udf.statfs().unwrap().known_free_blocks(), None);
+    assert_eq!(udf.statfs().unwrap().free_blocks(), None);
     udf = udf.with_recording_free_blocks(Some(17));
-    assert_eq!(udf.statfs().unwrap().known_free_blocks(), Some(17));
+    assert_eq!(udf.statfs().unwrap().free_blocks(), Some(17));
     udf = udf.with_recording_free_blocks(Some(0));
-    assert_eq!(udf.statfs().unwrap().known_free_blocks(), Some(0));
+    assert_eq!(udf.statfs().unwrap().free_blocks(), Some(0));
 }
 
 #[test]

@@ -116,12 +116,14 @@ impl Capabilities {
         self.writable
     }
 
-    /// Returns whether symbolic links are supported.
+    /// Returns whether the format can hold symbolic links and the driver
+    /// reports them. It does not promise that they can be created.
     pub const fn symlinks(&self) -> bool {
         self.symlinks
     }
 
-    /// Returns whether hard links are supported.
+    /// Returns whether the format can hold hard links and the driver reports
+    /// them. It does not promise that they can be created.
     pub const fn hard_links(&self) -> bool {
         self.hard_links
     }
@@ -201,21 +203,13 @@ pub struct FsStats {
 
 impl FsStats {
     /// Creates statistics from block counts and the block size in bytes.
-    pub const fn new(total_blocks: u64, free_blocks: u64, block_size: u32) -> Self {
+    /// `free_blocks` is a count, or `None` when it is unknown.
+    pub fn new(total_blocks: u64, free_blocks: impl Into<Option<u64>>, block_size: u32) -> Self {
         Self {
             total_blocks,
-            free_blocks: Some(free_blocks),
+            free_blocks: free_blocks.into(),
             block_size,
             file_count: None,
-        }
-    }
-
-    /// Sets the free block count, or marks it unknown with `None`.
-    #[must_use]
-    pub const fn with_free_blocks(self, free_blocks: Option<u64>) -> Self {
-        Self {
-            free_blocks,
-            ..self
         }
     }
 
@@ -232,22 +226,19 @@ impl FsStats {
         self.total_blocks
     }
 
-    /// Returns the number of free blocks, or zero when unknown.
-    pub const fn free_blocks(&self) -> u64 {
-        match self.free_blocks {
-            Some(blocks) => blocks,
-            None => 0,
-        }
-    }
-
-    /// Returns the number of free blocks when the filesystem knows it.
-    pub const fn known_free_blocks(&self) -> Option<u64> {
+    /// Returns the number of free blocks, or `None` when the filesystem does
+    /// not know it, as for a write-once disc whose drive does not report it.
+    pub const fn free_blocks(&self) -> Option<u64> {
         self.free_blocks
     }
 
-    /// Returns total blocks minus the free block count, or total blocks when unknown.
-    pub const fn used_blocks(&self) -> u64 {
-        self.total_blocks.saturating_sub(self.free_blocks())
+    /// Returns the total blocks minus the free blocks, or `None` when the
+    /// free block count is unknown.
+    pub const fn used_blocks(&self) -> Option<u64> {
+        match self.free_blocks {
+            Some(free) => Some(self.total_blocks.saturating_sub(free)),
+            None => None,
+        }
     }
 
     /// Returns the block size in bytes.
@@ -260,9 +251,13 @@ impl FsStats {
         self.total_blocks.saturating_mul(self.block_size as u64)
     }
 
-    /// Returns free space in bytes, or zero when unknown. Saturates at `u64::MAX`.
-    pub const fn free_bytes(&self) -> u64 {
-        self.free_blocks().saturating_mul(self.block_size as u64)
+    /// Returns the free space in bytes, saturating at `u64::MAX`, or `None`
+    /// when it is unknown.
+    pub const fn free_bytes(&self) -> Option<u64> {
+        match self.free_blocks {
+            Some(free) => Some(free.saturating_mul(self.block_size as u64)),
+            None => None,
+        }
     }
 
     /// Returns the number of files and directories, if known.
@@ -299,7 +294,11 @@ mod tests {
     #[test]
     fn stats_saturate() {
         let stats = FsStats::new(10, 20, 512).with_file_count(3);
-        assert_eq!(stats.used_blocks(), 0);
+        assert_eq!(stats.used_blocks(), Some(0));
+        let unknown = FsStats::new(10, None, 512);
+        assert_eq!(unknown.free_blocks(), None);
+        assert_eq!(unknown.used_blocks(), None);
+        assert_eq!(unknown.free_bytes(), None);
         assert_eq!(stats.total_bytes(), 5120);
         assert_eq!(stats.file_count(), Some(3));
         assert_eq!(FsStats::new(u64::MAX, 0, 4096).total_bytes(), u64::MAX);
