@@ -25,34 +25,41 @@ on it. Long names are always read and written: a name
 that fits 8.3 in one case per part is stored as a short entry alone, and
 other names get long-name entries and a short name with a `~N` tail.
 
+```toml
+[dependencies]
+hadris-fat = "3.0.0"
+hadris-fs = "3.0.0"
+hadris-storage = "3.0.0"
+```
+
 ```rust,no_run
 use hadris_fat::sync::FatFs;
 use hadris_fs::sync::{FileSystem, Volume};
 use hadris_fs::{MountOptions, Name, OpenOptions};
 use hadris_storage::{BlockSize, MemDevice};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let image = std::fs::read("disk.img")?;
-let dev = MemDevice::new(image, BlockSize::new(512).unwrap());
-let mut fs = FatFs::mount(dev, MountOptions::new())?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let image = std::fs::read("disk.img")?;
+    let dev = MemDevice::new(image, BlockSize::new(512).unwrap());
+    let mut fs = FatFs::mount(dev, MountOptions::new())?;
 
-// Node ids, no locks. `lookup` pins, `forget` unpins.
-let root = fs.root();
-let efi = fs.lookup(root, Name::new("efi"))?;
-fs.forget(efi, 1);
+    // Node ids, no locks. `lookup` pins, `forget` unpins.
+    let root = fs.root();
+    let efi = fs.lookup(root, Name::new("efi"))?;
+    fs.forget(efi, 1);
 
-// Paths and handles, shared behind a lock.
-let vol = Volume::new(fs);
-for entry in vol.read_dir("/EFI")? {
-    println!("{:?}", entry?.name());
+    // Paths and handles, shared behind a lock.
+    let vol = Volume::new(fs);
+    for entry in vol.read_dir("/EFI")? {
+        println!("{:?}", entry?.name());
+    }
+    vol.create_dir_all("/logs")?;
+    let mut log = vol.open("/logs/boot.txt", OpenOptions::new().write().create())?;
+    log.write(b"booted")?;
+    log.close()?;
+    vol.lock()?.sync()?;
+    Ok(())
 }
-vol.create_dir_all("/logs")?;
-let mut log = vol.open("/logs/boot.txt", OpenOptions::new().write().create())?;
-log.write(b"booted")?;
-log.close()?;
-vol.lock()?.sync()?;
-# Ok(())
-# }
 ```
 
 `MountOptions` controls read-only mounts, the clock, the UTC offset, short-name

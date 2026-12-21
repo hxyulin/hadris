@@ -410,7 +410,10 @@ for good instead of being ignored: every later call returns kind `Io` with
 driver may be left mid-change, so check the image before trusting it.
 
 `Walk::new(dir)` (`alloc`) or `Walk::with_stack(dir, &mut frames)` lists a
-tree depth first on the bare driver.
+tree depth first on the bare driver. A walk from `new`, `Volume::walk` and
+`read_tree` fail with `Corrupt` when a directory appears a second time, as a
+crafted image can use it to multiply the walk without end. A walk on a lent
+stack only refuses a directory inside itself.
 
 In async mode, explicitly await `File::close()` and then `Volume::sync_all()`
 after writes. Dropping a handle cannot await: pending FAT/exFAT metadata may be
@@ -457,7 +460,7 @@ Common V2 calls:
 
 | V2 | V3 |
 |---|---|
-| `FatVolume::open(stream)`, `FatVolume::builder(stream)...open()` | `FatFs::mount(dev, MountOptions)` |
+| `FatVolume::open(stream)`, `FatVolume::builder(stream)...open()` | `FatFs::mount(dev, MountOptions)`. For a writable mount on a host, pass `hadris_fs::host::mount_options()`: `MountOptions::new()` stamps every change 1980-01-01, where V2 used the current local time |
 | `IsoImage::open(stream)`, `IsoReader::open(dev)` | `IsoFs::mount(dev, MountOptions)`; `IsoFs::mount_namespace(dev, options, Namespace)` to pick a tree |
 | `UdfVolume::open(stream)` | `UdfFs::mount(dev, MountOptions)` |
 | `NtfsFs::open(stream)` | `NtfsFs::mount(dev, MountOptions)` |
@@ -471,7 +474,7 @@ Common V2 calls:
 | `rename` | `vol.rename(from, to)` (replaces an existing target); `fs.rename(.., RenameMode)` |
 | `truncate`, `set_times`, `set_attributes` | `File::set_len`, `vol.set_attr(path, &SetAttr)`; `fs.truncate`, `fs.setattr` |
 | `flush()`, `sync()` | `fs.sync()` or `vol.lock()?.sync()`; `File::sync_all()` for one file |
-| `into_inner()` | `unmount()` (syncs) or `into_inner()`; on a volume, `vol.into_inner()` first |
+| `into_inner()` | `unmount()` (syncs) or `into_inner()`; on a volume, first `vol.into_inner()`, which returns the driver, or the volume itself as the error while clones or handles of it exist |
 | `volume_info()`, `fat_type()`, `read_root_label()` | `fs.info()` (`Geometry`: `kind()`, `volume_serial()`, `cluster_size()`), `fs.label(&mut buf)` |
 | `set_root_label` | `fs.set_label(Some(VolumeLabel::new("DATA")?))` |
 | `read_status_flags()` | `fs.was_dirty()` |
@@ -1386,8 +1389,9 @@ Writing:
     and pass GUIDs explicitly.
 11. For firmware without an allocator, move to `hadris_fat::embedded`.
 12. Check behaviour that changed on purpose: CP437 short names, the FAT UTC
-    offset, fixed writer times (1980-01-01 unless `with_time`), and
-    `close` not flushing the device.
+    offset, fixed times (1980-01-01 unless an image writer gets `with_time`
+    or a mount gets `with_clock` or `host::mount_options()`), and `close` not
+    flushing the device.
 13. Replace CLI invocations with `hadris <format> <command>` (see
     [Command-line tools](#command-line-tools)) and install
     `cargo install hadris-cli --locked`.
@@ -1457,6 +1461,35 @@ removed features. These APIs changed between it and 3.0.0:
 
 `hadris-iso-raw` moves to 0.3 for the `VolumeDescriptor` and `FileFlags`
 changes.
+
+These behaviours changed too:
+
+- A directory that appears under two names fails `Walk::new`, `Volume::walk`
+  and `read_tree` with `Corrupt`.
+- `StdIo` retries reads and writes the host interrupts, as V2 did.
+- A path through a symlink with an empty target fails with `NotFound`.
+- `ExFatFs` zeroes the rest of the sector a file's data ends in when the file
+  is longer. macOS showed what the disk held there before. A file rc.5 wrote
+  keeps those bytes until a write makes it longer or goes past the data already
+  written.
+- On Windows, `hadris_fs::host::write_tree` and `hadris extract` keep the
+  modification and access times of directories, and `hadris_fs::host::file`
+  fails with `IsADirectory` for a directory.
+- `Session::open` fails with `Corrupt` on a damaged Rock Ridge entry instead
+  of reading the file as empty.
+- ISO images can hold more than 65,535 directories, as long as those after
+  the first 65,535 hold none. Beyond that, planning fails with
+  `hadris_iso::Detail::DirectoryCount`.
+- `UdfFs` reads the symlink targets macOS `hdiutil makehybrid` stores as plain
+  text. They failed with `Corrupt`, which stopped extraction.
+- `hadris iso verify` reports unreadable Rock Ridge entries without
+  `--strict`.
+- Rock Ridge images can hold files whose shortened names collide at any name
+  length. Some lengths failed with "invalid directory record".
+- `hadris fat create` and `extract` use local time for FAT12/16/32, as other
+  systems and `hadris extract` do. With `SOURCE_DATE_EPOCH` set, `create` uses
+  UTC and a fixed clock, so sources with the same contents and file times give
+  the same image in every time zone.
 
 ## APFS added in V2 2.5
 

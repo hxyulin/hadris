@@ -25,7 +25,8 @@ DVD-Video, Blu-ray and many large removable drives.
 ```toml
 [dependencies]
 hadris-udf = "3.0.0"
-hadris-fs = { version = "3.0.0", features = ["std", "sync"] }
+hadris-fs = "3.0.0"
+hadris-storage = "3.0.0"
 ```
 
 ```rust,no_run

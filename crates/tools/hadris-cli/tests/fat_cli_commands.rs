@@ -414,3 +414,100 @@ fn fixed_root_chain_and_directory_loops_fail_cleanly() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Directory loop at /Sub/deep/deep"));
 }
+
+/// A source tree whose file `f` was modified at 2001-09-09 01:46:40 UTC.
+fn dated_source(temp: &Path) -> PathBuf {
+    let source = temp.join("source");
+    std::fs::create_dir_all(source.join("dir")).unwrap();
+    std::fs::write(source.join("f"), b"f").unwrap();
+    set_times(&source);
+    source
+}
+
+fn set_times(source: &Path) {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let times = std::fs::FileTimes::new()
+        .set_accessed(time)
+        .set_modified(time);
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    for path in ["f", "dir"] {
+        options
+            .open(source.join(path))
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fat_times_are_local() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = dated_source(temp.path());
+    let image = temp.path().join("disk.img");
+    let local = |command: &str, args: &[&str]| {
+        let output = hadris(command)
+            .env_remove("SOURCE_DATE_EPOCH")
+            .env("TZ", "XXX-8")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    local("fat", &["create", text(&source), "-o", text(&image)]);
+
+    let bytes = std::fs::read(&image).unwrap();
+    let at = (0..bytes.len())
+        .step_by(32)
+        .find(|&at| &bytes[at..at + 11] == b"F          ")
+        .unwrap();
+    let time = u16::from_le_bytes([bytes[at + 22], bytes[at + 23]]);
+    assert_eq!((time >> 11, time >> 5 & 63), (9, 46));
+
+    for command in ["fat", "generic"] {
+        let out = temp.path().join(command);
+        let args = ["extract", text(&image), "-o", text(&out)];
+        match command {
+            "fat" => local("fat", &args),
+            _ => local("extract", &args[1..]),
+        }
+        let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(modified(&out.join("f")), modified(&source.join("f")));
+    }
+}
+
+#[test]
+fn source_date_epoch_makes_fat_images_reproducible() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = dated_source(temp.path());
+    for kind in ["fat12", "fat16", "fat32", "exfat"] {
+        let build = |name: &str, zone: &str| {
+            let image = temp.path().join(format!("{kind}-{name}"));
+            // The previous build's reads may have changed the access times.
+            set_times(&source);
+            let output = hadris("fat")
+                .env("SOURCE_DATE_EPOCH", "1000000000")
+                .env("TZ", zone)
+                .args(["create", text(&source), "--fat-type", kind])
+                .args(["-o", text(&image)])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            std::fs::read(image).unwrap()
+        };
+        let first = build("first", "XXX-8");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(first == build("second", "YYY5"), "{kind}");
+    }
+}

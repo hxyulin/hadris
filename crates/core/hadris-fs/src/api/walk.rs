@@ -13,11 +13,17 @@ io_transform! {
 ///
 /// The walk pins nothing. It lists directories by the ids `readdir`
 /// returned, which stay valid while the tree does not change; a change
-/// during the walk may give [`ErrorKind::NotFound`]. A directory whose id
-/// equals one of its ancestors' fails with [`ErrorKind::Corrupt`], so a
-/// loop in a damaged image ends instead of repeating. Going deeper than
-/// the stack allows fails with [`ErrorKind::LimitExceeded`]. After an
-/// error `next` returns `None`.
+/// during the walk may give [`ErrorKind::NotFound`]. Going deeper than the
+/// stack allows fails with [`ErrorKind::LimitExceeded`]. After an error
+/// `next` returns `None`.
+///
+/// A directory whose id equals one of its ancestors' fails with
+/// [`ErrorKind::Corrupt`], so a loop in a damaged image ends instead of
+/// repeating. A walk from [`new`](Self::new) remembers every directory it
+/// entered and fails the same way on one it meets again: a small hostile
+/// image can otherwise list each directory under many names, which
+/// multiplies the walk at every level. One on a lent stack has no room to
+/// remember them, so bound the entries it takes from an untrusted image.
 #[derive(Debug)]
 pub struct Walk<'s> {
     frames: Frames<'s>,
@@ -31,7 +37,10 @@ pub struct Walk<'s> {
 enum Frames<'s> {
     Lent(&'s mut [WalkFrame]),
     #[cfg(feature = "alloc")]
-    Heap(alloc::vec::Vec<WalkFrame>),
+    Heap {
+        frames: alloc::vec::Vec<WalkFrame>,
+        entered: alloc::collections::BTreeSet<NodeId>,
+    },
 }
 
 impl Frames<'_> {
@@ -39,7 +48,7 @@ impl Frames<'_> {
         match self {
             Self::Lent(frames) => frames.len(),
             #[cfg(feature = "alloc")]
-            Self::Heap(_) => MAX_DEPTH,
+            Self::Heap { .. } => MAX_DEPTH,
         }
     }
 
@@ -47,7 +56,17 @@ impl Frames<'_> {
         match self {
             Self::Lent(frames) => frames.get(index).and_then(|frame| frame.0),
             #[cfg(feature = "alloc")]
-            Self::Heap(frames) => frames.get(index).and_then(|frame| frame.0),
+            Self::Heap { frames, .. } => frames.get(index).and_then(|frame| frame.0),
+        }
+    }
+
+    /// Records `dir` as entered, or returns false when it was already. The
+    /// first `len` frames are its ancestors.
+    fn enter(&mut self, dir: NodeId, len: usize) -> bool {
+        match self {
+            Self::Lent(frames) => !frames[..len].iter().any(|frame| frame.0.is_some_and(|(id, _)| id == dir)),
+            #[cfg(feature = "alloc")]
+            Self::Heap { entered, .. } => entered.insert(dir),
         }
     }
 
@@ -55,7 +74,7 @@ impl Frames<'_> {
         match self {
             Self::Lent(frames) => frames[index] = WalkFrame(Some(frame)),
             #[cfg(feature = "alloc")]
-            Self::Heap(frames) => {
+            Self::Heap { frames, .. } => {
                 if index == frames.len() {
                     frames.push(WalkFrame(Some(frame)));
                 } else {
@@ -71,7 +90,10 @@ impl Walk<'static> {
     /// Walks everything below `dir`, which is not itself returned, on a
     /// heap stack of up to 1024 levels.
     pub fn new(dir: NodeId) -> Self {
-        let mut frames = Frames::Heap(alloc::vec::Vec::new());
+        let mut frames = Frames::Heap {
+            frames: alloc::vec::Vec::new(),
+            entered: alloc::collections::BTreeSet::from([dir]),
+        };
         frames.set(0, (dir, DirCursor::START));
         Self {
             frames,
@@ -113,7 +135,7 @@ impl<'s> Walk<'s> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::LimitExceeded`] when the frame storage is exhausted,
-    /// [`ErrorKind::Corrupt`] for a directory cycle or invalid traversal state,
+    /// [`ErrorKind::Corrupt`] for a repeated directory or invalid traversal state,
     /// or errors from [`FileSystem::readdir`]. The walk ends after an error.
     pub async fn next<F: FileSystem + ?Sized>(&mut self, fs: &mut F) -> FsResult<Option<WalkEntry>, F::DeviceError> {
         if self.done {
@@ -164,9 +186,7 @@ impl<'s> Walk<'s> {
     pub(super) fn descend(&mut self, limit_first: bool) -> Result<(), ErrorKind> {
         let Some(dir) = self.pending.take() else { return Ok(()) };
         let full = self.len >= self.frames.capacity();
-        if (!limit_first || !full)
-            && (0..self.len).any(|index| self.frames.get(index).is_some_and(|(id, _)| id == dir))
-        {
+        if (!limit_first || !full) && !self.frames.enter(dir, self.len) {
             return Err(ErrorKind::Corrupt);
         }
         if full {

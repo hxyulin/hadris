@@ -67,6 +67,12 @@ def build(target):
         CARGO_PROFILE_RELEASE_PANIC="abort",
         CARGO_PROFILE_RELEASE_DEBUG="false",
     )
+    # Cargo does not replay the sizes rustc prints for a binary it has cached.
+    subprocess.run(
+        ["cargo", "clean", "-q", "--release", "-p", "hadris-example-firmware",
+         "--target", target, "--target-dir", str(TARGET_DIR)],
+        check=True, env=env, cwd=ROOT,
+    )
     state = {}
     for name in BINS:
         out = subprocess.run(

@@ -18,6 +18,13 @@ the shared `hadris_fs::Tree` input of the other Hadris writers.
 
 ## Reading an archive
 
+```toml
+[dependencies]
+hadris-cpio = "3.0.0"
+hadris-fs = "3.0.0"
+hadris-io = "3.0.0"
+```
+
 ```rust,no_run
 use std::fs::File;
 use std::io::BufReader;

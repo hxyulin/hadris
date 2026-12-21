@@ -154,21 +154,32 @@ impl<T: crate::sync::Seek + ?Sized> std::io::Seek for ToStd<T> {
     }
 }
 
+/// Repeats `operation` while the host interrupts it.
+#[cfg(feature = "sync")]
+fn retry<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    loop {
+        match operation() {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 #[cfg(feature = "sync")]
 impl<T: std::io::Read + ?Sized> crate::sync::Read for StdIo<T> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+        retry(|| self.0.read(buf))
     }
 }
 
 #[cfg(feature = "sync")]
 impl<T: std::io::Write + ?Sized> crate::sync::Write for StdIo<T> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
+        retry(|| self.0.write(buf))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        retry(|| self.0.flush())
     }
 }
 

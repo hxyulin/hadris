@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{Device, Locate, Negative, Target, build_time, format_size, read_source};
+use crate::common::{
+    Device, Locate, Negative, Target, build_mount_options, build_time, format_size, read_source,
+};
 use crate::vfs::{self, WalkEvent, list_dir, resolve, walk_listed, with_node};
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
@@ -18,7 +20,7 @@ use hadris_storage::sync::BlockDevice;
 use hadris_fs::TreeEntry;
 use hadris_fs::sync::{FileSystem, copy_tree};
 use hadris_fs::{
-    FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity, SystemClock,
+    ErrorKind, FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity,
 };
 
 #[derive(clap::Args)]
@@ -143,7 +145,7 @@ impl Image {
     }
 
     fn options(&self) -> MountOptions {
-        let options = MountOptions::new().with_clock(&SystemClock).read_only();
+        let options = hadris::host::mount_options().read_only();
         if self.backup_boot {
             options.backup_boot()
         } else {
@@ -769,7 +771,7 @@ fn format_image(
     label: &str,
 ) -> Result<Volume<FileDevice>> {
     let time = build_time()?;
-    let mount = MountOptions::new().with_clock(&SystemClock);
+    let mount = build_mount_options()?;
     if fat_type == KindArg::Exfat {
         let label = exfat::VolumeLabel::new(label)
             .map_err(|kind| anyhow::anyhow!("Invalid volume label {label:?}: {kind}"))?;
@@ -810,7 +812,10 @@ fn cmd_create(
 
     let (file, pending) = target.create()?;
     if pending.is_regular() {
-        let size = requested_size.unwrap_or_else(|| estimate_image_size(bytes, entries, fat_type));
+        let size = requested_size
+            .unwrap_or_else(|| estimate_image_size(bytes, entries, fat_type))
+            .checked_next_multiple_of(512)
+            .context("--size is too large")?;
         file.set_len(size)
             .with_context(|| format!("Failed to size image to {size} bytes"))?;
     } else if requested_size.is_some() {
@@ -832,9 +837,13 @@ fn cmd_create(
     })?;
     let kind = type_name(&volume);
     let root = volume.root();
-    copy_tree(&tree, &mut volume, root).with_context(
-        || "Failed to import source tree; increase --size if the image is out of space",
-    )?;
+    copy_tree(&tree, &mut volume, root).map_err(|err| {
+        let context = match err.kind() {
+            ErrorKind::NoSpace => "Failed to import source tree; increase --size",
+            _ => "Failed to import source tree",
+        };
+        anyhow::Error::new(err).context(context)
+    })?;
     volume.sync().context("Failed to write the image")?;
     drop(volume);
     pending

@@ -223,7 +223,10 @@ fn partition_tables_are_listed_but_not_opened() {
     assert_eq!(formats(table(&[0xEE], false), 512), []);
     assert_eq!(
         refusal(table(&[0x83], false)),
-        (ErrorKind::NotRecognized, "partition table")
+        (
+            ErrorKind::NotRecognized,
+            "a partition table, not a filesystem"
+        )
     );
 }
 
@@ -287,7 +290,13 @@ fn ntfs_is_detected_but_not_opened() {
     image[3..11].copy_from_slice(b"NTFS    ");
     image[510..512].copy_from_slice(&[0x55, 0xAA]);
     assert_eq!(formats(image.clone(), 512), [(ImageFormat::Ntfs, None)]);
-    assert_eq!(refusal(image), (ErrorKind::NotRecognized, "ntfs"));
+    assert_eq!(
+        refusal(image),
+        (
+            ErrorKind::NotRecognized,
+            "an NTFS volume, which is not mounted here"
+        )
+    );
 }
 
 #[test]
@@ -304,7 +313,10 @@ fn cpio_archives_are_detected_but_not_opened() {
             formats(image.clone(), 512),
             [(ImageFormat::Cpio(format), None)]
         );
-        assert_eq!(refusal(image), (ErrorKind::NotRecognized, "archive"));
+        assert_eq!(
+            refusal(image),
+            (ErrorKind::NotRecognized, "an archive, not a filesystem")
+        );
     }
 }
 
@@ -664,5 +676,5 @@ fn apfs_is_detected_but_not_opened_without_the_preview_feature() {
     .unwrap_err();
     let (err, _) = err.into_parts();
     assert_eq!(err.kind(), ErrorKind::NotRecognized);
-    assert_eq!(err.message(), "apfs");
+    assert!(err.message().contains("unstable-apfs"));
 }

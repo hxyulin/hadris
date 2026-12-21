@@ -1,11 +1,14 @@
 //! Flags and helpers every format's commands share.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use hadris_fs::host::{self, OnError, TreeOptions};
-use hadris_fs::{Clock, DateTime, FileType, NodeId, Report, SystemClock, Tree, WarningKind};
+use hadris_fs::{
+    Clock, DateTime, FileType, MountOptions, NodeId, Report, SystemClock, Tree, WarningKind,
+};
 use hadris_storage::Partition;
 use hadris_storage::host::FileDevice;
 use hadris_storage::sync::BlockDevice;
@@ -136,39 +139,67 @@ pub fn build_time() -> Result<DateTime> {
     Ok(host::source_date_epoch()?.unwrap_or_else(|| SystemClock.now()))
 }
 
+struct BuildClock(DateTime);
+
+impl Clock for BuildClock {
+    fn now(&self) -> DateTime {
+        self.0
+    }
+}
+
+/// How new FAT and exFAT images are mounted: in UTC at `SOURCE_DATE_EPOCH`
+/// when set, so that a build repeats on any host, else with the host's
+/// clock and time zone.
+pub fn build_mount_options() -> Result<MountOptions> {
+    Ok(match host::source_date_epoch()? {
+        Some(time) => MountOptions::new().with_clock(Box::leak(Box::new(BuildClock(time)))),
+        None => host::mount_options(),
+    })
+}
+
 /// The deepest directory level a recursive walk enters, the limit of
 /// `hadris_fs::read_tree` and `hadris_fs::Walk`.
 pub const MAX_WALK_DEPTH: usize = 1024;
 
 /// The directories from the top of a recursive walk down to the one being
-/// listed, so that a damaged image whose directory leads back to one of them
-/// fails instead of looping, and a walk stops at [`MAX_WALK_DEPTH`] levels.
+/// listed, and every directory it entered, so that a damaged image that
+/// leads back to one of them fails instead of looping or multiplying the
+/// walk, and a walk stops at [`MAX_WALK_DEPTH`] levels.
 #[derive(Debug)]
-pub struct Ancestors(Vec<NodeId>);
+pub struct Ancestors {
+    path: Vec<NodeId>,
+    entered: BTreeSet<NodeId>,
+}
 
 impl Ancestors {
     /// The ancestors of a walk starting from the directory `top`.
     pub fn new(top: NodeId) -> Self {
-        Self(vec![top])
+        Self {
+            path: vec![top],
+            entered: BTreeSet::from([top]),
+        }
     }
 
-    /// Descends into the directory `node` at `path`, failing when it is
-    /// already on the walk's path or the walk is too deep. A successful
+    /// Descends into the directory `node` at `path`, failing when the
+    /// walk already entered it or is too deep. A successful
     /// call is paired with [`Ancestors::leave`].
     pub fn enter(&mut self, node: NodeId, path: &str) -> Result<()> {
-        if self.0.contains(&node) {
+        if self.path.contains(&node) {
             bail!("Directory loop at {path}: corrupt filesystem data");
         }
-        if self.0.len() >= MAX_WALK_DEPTH {
+        if self.path.len() >= MAX_WALK_DEPTH {
             bail!("Directory nesting exceeds {MAX_WALK_DEPTH} levels at {path}: limit exceeded");
         }
-        self.0.push(node);
+        if !self.entered.insert(node) {
+            bail!("Directory listed twice at {path}: corrupt filesystem data");
+        }
+        self.path.push(node);
         Ok(())
     }
 
     /// Returns from the directory the last [`Ancestors::enter`] entered.
     pub fn leave(&mut self) {
-        self.0.pop();
+        self.path.pop();
     }
 }
 

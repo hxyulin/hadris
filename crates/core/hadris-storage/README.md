@@ -73,6 +73,12 @@ FreeBSD (`FileDevice::with_physical_block_size` sets it for an image). `FileDevi
 size; use an explicit block-size constructor when the size is known but the
 OS query is unavailable:
 
+```toml
+[dependencies]
+hadris-storage = "3.0.0"
+hadris-io = "3.0.0"
+```
+
 ```rust,no_run
 use hadris_storage::{BlockIndex, Partition};
 use hadris_storage::host::FileDevice;
@@ -84,7 +90,7 @@ assert_eq!(partition.disk_offset(), 2048 * 512);
 
 let mut sector = [0_u8; 512];
 partition.read_blocks(BlockIndex::new(0), &mut sector)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 Any seekable stream works through `StreamDevice`, with any block size:
@@ -97,7 +103,7 @@ use hadris_storage::sync::{BlockDevice, StreamDevice};
 let image = StdIo::new(std::io::Cursor::new(vec![0_u8; 1024 * 1024]));
 let mut disk = StreamDevice::new(image, BlockSize::new(2048).unwrap())?;
 disk.write_blocks(BlockIndex::new(16), &[1; 2048]).unwrap();
-# Ok::<(), std::io::Error>(())
+Ok::<(), std::io::Error>(())
 ```
 
 ## Features
@@ -121,7 +127,7 @@ use hadris_storage::host::FileDevice;
 use hadris_storage::sync::ReadAhead;
 
 let device = ReadAhead::new(FileDevice::open("disk.img")?, 128);
-# Ok::<(), std::io::Error>(())
+Ok::<(), std::io::Error>(())
 ```
 
 For 512-byte blocks, 128 blocks bound the two buffers together to 64 KiB.

@@ -124,7 +124,7 @@ def check_current_versions(files: list[Path], root: Path = ROOT) -> list[str]:
                             name = dependency.get("package", name)
                             dependency = dependency.get("version")
                         if isinstance(dependency, str):
-                            references.append((name, dependency.lstrip("=^")))
+                            references.append((name, dependency.lstrip("=^~")))
         for name, version in references:
             if name in versions and version not in (versions[name], "latest"):
                 errors.append(

@@ -621,3 +621,47 @@ fn an_image_without_rock_ridge_mounts_without_a_warning() {
     let iso = IsoFs::mount(dev, MountOptions::new()).unwrap();
     assert_eq!(iso.mount_warning(), None);
 }
+
+#[test]
+fn directories_are_limited_only_by_the_parents_the_path_table_can_name() {
+    let mut tree = Tree::new();
+    for index in 0..66_000 {
+        tree.insert(format!("d{index:05}").as_str(), Node::dir())
+            .unwrap();
+    }
+    let options = IsoOptions::default();
+    let mut fs = IsoFs::mount(image(&tree, &options), MountOptions::new()).unwrap();
+    let last = fs.resolve_path("/D65999").unwrap();
+    assert_eq!(fs.parent(last).unwrap(), fs.root());
+
+    tree.insert("d65999/child", Node::dir()).unwrap();
+    assert_eq!(
+        refused(&tree, &options),
+        (ErrorKind::InvalidInput, Some(Detail::DirectoryCount))
+    );
+}
+
+#[test]
+fn joliet_warnings_tell_repeated_names_from_case() {
+    let long = "x".repeat(80);
+    let mut tree = Tree::new();
+    for name in [
+        format!("{long}1"),
+        format!("{long}2"),
+        "a".into(),
+        "A".into(),
+    ] {
+        tree.insert(&name, Node::file(Content::empty())).unwrap();
+    }
+    let report = hadris_iso::plan(&tree, &IsoOptions::default().with_joliet()).unwrap();
+    let found = |text: &str| -> Vec<String> {
+        report
+            .warnings()
+            .iter()
+            .filter(|warning| warning.to_string().contains(text))
+            .map(|warning| String::from_utf8(warning.path().unwrap().to_vec()).unwrap())
+            .collect()
+    };
+    assert_eq!(found("repeats a sibling"), [format!("{long}2")]);
+    assert_eq!(found("only in case").len(), 1);
+}

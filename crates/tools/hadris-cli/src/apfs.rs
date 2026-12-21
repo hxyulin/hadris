@@ -114,6 +114,21 @@ fn open_device(args: &ImageArgs) -> Result<Device> {
     }
 }
 
+/// Names the options that select a partition when `args` selected none and
+/// the image starts with a partition table.
+fn hint(args: &ImageArgs, err: anyhow::Error) -> anyhow::Error {
+    let whole = !args.gpt && args.partition.is_none();
+    if whole
+        && open_device(args).is_ok_and(|mut device| hadris::part::sync::read(&mut device).is_ok())
+    {
+        return err.context(format!(
+            "{} holds a partition table; select its APFS partition with --gpt or --partition",
+            args.image.display()
+        ));
+    }
+    err
+}
+
 fn parse_uuid(value: &str) -> Result<[u8; 16], String> {
     if value.len() != 36
         || ![8, 13, 18, 23]
@@ -173,13 +188,16 @@ fn mount(args: &PathArgs) -> Result<ApfsFs<Device>> {
             None => ApfsFs::mount(device, options),
         }
     };
-    mounted.with_context(|| format!("cannot mount APFS in {}", args.image.image.display()))
+    mounted
+        .with_context(|| format!("cannot mount APFS in {}", args.image.image.display()))
+        .map_err(|err| hint(&args.image, err))
 }
 
 pub fn run(args: Args) -> Result<()> {
     match args.command {
         Command::Info(image) => {
-            let mut container = Container::open(open_device(&image)?)?;
+            let mut container =
+                Container::open(open_device(&image)?).map_err(|err| hint(&image, err.into()))?;
             let latest = container.latest_superblock()?;
             println!("Block size: {}", latest.block_size);
             println!("Block count: {}", latest.block_count);

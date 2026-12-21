@@ -130,7 +130,7 @@ let (tree, skipped) = host::read_tree("image-root", &options)?;
 for error in skipped {
     eprintln!("skipped: {error}");
 }
-# Ok::<(), hadris::fs::PathError>(())
+Ok::<(), hadris::fs::PathError>(())
 ```
 
 `host::read_tree` records host paths, not contents, so the writer streams

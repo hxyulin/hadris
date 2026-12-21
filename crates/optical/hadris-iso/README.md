@@ -45,6 +45,13 @@ enhanced tree are always available.
 
 ### Reading an image
 
+```toml
+[dependencies]
+hadris-iso = "3.0.0"
+hadris-fs = "3.0.0"
+hadris-storage = "3.0.0"
+```
+
 ```rust,no_run
 use std::io::Read;
 
@@ -52,22 +59,22 @@ use hadris_fs::sync::Volume;
 use hadris_fs::{MountOptions, OpenOptions};
 use hadris_iso::sync::IsoFs;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-// Rock Ridge if present, then Joliet, the enhanced tree, the primary tree.
-let iso = IsoFs::mount(hadris_storage::host::FileDevice::open("image.iso")?, MountOptions::new())?;
-println!("trees: {:?}", iso.namespaces().iter().collect::<Vec<_>>());
-let vol = Volume::new(iso);
-for item in vol.read_dir("/")? {
-    let item = item?;
-    println!("{:?} {}", item.file_type(), String::from_utf8_lossy(item.name().as_bytes()));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Rock Ridge if present, then Joliet, the enhanced tree, the primary tree.
+    let iso = IsoFs::mount(hadris_storage::host::FileDevice::open("image.iso")?, MountOptions::new())?;
+    println!("trees: {:?}", iso.namespaces().iter().collect::<Vec<_>>());
+    let vol = Volume::new(iso);
+    for item in vol.read_dir("/")? {
+        let item = item?;
+        println!("{:?} {}", item.file_type(), String::from_utf8_lossy(item.name().as_bytes()));
+    }
+    let mut config = String::new();
+    vol.open("/boot/grub/grub.cfg", OpenOptions::new().read())?.read_to_string(&mut config)?;
+    let tree = hadris_fs::sync::read_tree(&vol, "/")?;
+    std::fs::create_dir_all("out")?;
+    hadris_fs::host::write_tree("out", &tree)?;
+    Ok(())
 }
-let mut config = String::new();
-vol.open("/boot/grub/grub.cfg", OpenOptions::new().read())?.read_to_string(&mut config)?;
-let tree = hadris_fs::sync::read_tree(&vol, "/")?;
-std::fs::create_dir_all("out")?;
-hadris_fs::host::write_tree("out", &tree)?;
-# Ok(())
-# }
 ```
 
 In the primary and enhanced trees, `lookup` tries the exact name first and
@@ -102,31 +109,31 @@ use hadris_fs::host::{self, TreeOptions};
 use hadris_fs::{Content, NoClock, Node};
 use hadris_iso::{IsoId, IsoOptions};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let (mut tree, _skipped) = host::read_tree("rootfs", &TreeOptions::new())?;
-tree.insert("README.txt", Node::file(Content::bytes("Built with hadris-iso\n")))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut tree, _skipped) = host::read_tree("rootfs", &TreeOptions::new())?;
+    tree.insert("README.txt", Node::file(Content::bytes("Built with hadris-iso\n")))?;
 
-let options = IsoOptions::default()
-    .with_id(IsoId::Volume, "MY_DISC")
-    .with_id(IsoId::Publisher, "Example")
-    .with_joliet()
-    .with_rock_ridge()
-    .with_time(host::source_date_epoch()?.unwrap_or(NoClock::TIME));
+    let options = IsoOptions::default()
+        .with_id(IsoId::Volume, "MY_DISC")
+        .with_id(IsoId::Publisher, "Example")
+        .with_joliet()
+        .with_rock_ridge()
+        .with_time(host::source_date_epoch()?.unwrap_or(NoClock::TIME));
 
-let size = hadris_iso::plan(&tree, &options)?.size();
-let file = std::fs::File::options()
-    .read(true)
-    .write(true)
-    .create(true)
-    .truncate(true)
-    .open("out.iso")?;
-let report = hadris_iso::sync::write(hadris_storage::host::FileDevice::new(file)?, &tree, &options)?;
-assert_eq!(report.size(), size);
-for warning in report.warnings() {
-    eprintln!("warning: {warning}");
+    let size = hadris_iso::plan(&tree, &options)?.size();
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("out.iso")?;
+    let report = hadris_iso::sync::write(hadris_storage::host::FileDevice::new(file)?, &tree, &options)?;
+    assert_eq!(report.size(), size);
+    for warning in report.warnings() {
+        eprintln!("warning: {warning}");
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 `IsoLevel` (`L1`, `L2`, `L3`) sets the primary tree's name rules and file
@@ -145,22 +152,22 @@ read once while the image is written.
 use hadris_fs::Content;
 use hadris_iso::{AppendedPartition, BootEntry, BootInfo, ElTorito, Hybrid, IsoOptions};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let esp = Content::bytes(std::fs::read("efi.img")?);
-let options = IsoOptions::default()
-    .with_el_torito(
-        ElTorito::new()
-            .with_entry(
-                BootEntry::bios("boot/bios.img")
-                    .with_load_size(4)
-                    .with_boot_info(BootInfo::Table),
-            )
-            .with_entry(BootEntry::uefi_appended(0))
-            .with_catalog_path("boot/boot.cat"),
-    )
-    .with_hybrid(Hybrid::gpt_hybrid_mbr().with_appended(AppendedPartition::esp(esp)));
-# Ok(())
-# }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let esp = Content::bytes(std::fs::read("efi.img")?);
+    let options = IsoOptions::default()
+        .with_el_torito(
+            ElTorito::new()
+                .with_entry(
+                    BootEntry::bios("boot/bios.img")
+                        .with_load_size(4)
+                        .with_boot_info(BootInfo::Table),
+                )
+                .with_entry(BootEntry::uefi_appended(0))
+                .with_catalog_path("boot/boot.cat"),
+        )
+        .with_hybrid(Hybrid::gpt_hybrid_mbr().with_appended(AppendedPartition::esp(esp)));
+    Ok(())
+}
 ```
 
 `Hybrid::mbr`, `gpt` and `gpt_hybrid_mbr` add partition tables for USB
@@ -177,15 +184,15 @@ use hadris_fs::{Content, Node};
 use hadris_iso::SessionMode;
 use hadris_iso::sync::Session;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let file = std::fs::File::options().read(true).write(true).open("image.iso")?;
-let mut session = Session::open(hadris_storage::host::FileDevice::new(file)?)?;
-session.tree_mut().insert("notes.txt", Node::file(Content::bytes("added later")))?;
-session.tree_mut().remove("old.log")?;
-let options = session.options();
-session.write(&options, SessionMode::Append)?;
-# Ok(())
-# }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::fs::File::options().read(true).write(true).open("image.iso")?;
+    let mut session = Session::open(hadris_storage::host::FileDevice::new(file)?)?;
+    session.tree_mut().insert("notes.txt", Node::file(Content::bytes("added later")))?;
+    session.tree_mut().remove("old.log")?;
+    let options = session.options();
+    session.write(&options, SessionMode::Append)?;
+    Ok(())
+}
 ```
 
 `Append` writes a new descriptor set and the new files after the old

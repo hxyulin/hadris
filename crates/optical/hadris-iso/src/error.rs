@@ -74,10 +74,13 @@ pub enum Detail {
     /// A session cannot be appended or rewritten: the image is not the one
     /// the session was opened on, or its layout leaves no room.
     Session = 23,
+    /// The path table numbers the parents of directories with 16 bits, and
+    /// a directory after the first 65,535 holds others.
+    DirectoryCount = 24,
 }
 
 impl Detail {
-    const DETAILS: [(Self, &'static str); 23] = [
+    const DETAILS: [(Self, &'static str); 24] = [
         (Self::DescriptorHeader, "invalid volume descriptor header"),
         (Self::NoPrimaryDescriptor, "no primary volume descriptor"),
         (Self::Terminator, "invalid volume descriptor set terminator"),
@@ -116,6 +119,10 @@ impl Detail {
             "output block size does not divide 2048",
         ),
         (Self::Session, "session cannot be written on this image"),
+        (
+            Self::DirectoryCount,
+            "too many directories for a 16-bit path table",
+        ),
     ];
 
     const fn description(self) -> &'static str {
@@ -204,6 +211,7 @@ mod tests {
             (Detail::StoredContent, 21),
             (Detail::OutputBlockSize, 22),
             (Detail::Session, 23),
+            (Detail::DirectoryCount, 24),
         ];
         assert_eq!(pinned.len(), Detail::DETAILS.len());
         for (detail, number) in pinned {

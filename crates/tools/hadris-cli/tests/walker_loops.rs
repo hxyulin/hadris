@@ -245,3 +245,44 @@ fn bridge_compare_fails_on_a_directory_loop() {
     assert_loop_fails(&["udf", "compare", text(&patched(&image, loop_iso))]);
     assert_loop_fails(&["udf", "compare", text(&patched(&image, loop_udf))]);
 }
+
+/// Gives every directory `Y` the first cluster of the directory `X` listed
+/// before it.
+fn alias_fat(image: &mut [u8]) {
+    let mut patched = 0;
+    for at in (0..image.len() - 64).step_by(32) {
+        let dir =
+            |at: usize, name: &[u8; 11]| image[at..at + 11] == *name && image[at + 11] & 0x10 != 0;
+        if dir(at, b"X          ") && dir(at + 32, b"Y          ") {
+            image.copy_within(at + 26..at + 28, at + 58);
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 30);
+}
+
+#[test]
+fn a_directory_with_two_names_does_not_multiply_the_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let mut dir = source.clone();
+    for _ in 0..30 {
+        std::fs::create_dir_all(dir.join("X")).unwrap();
+        std::fs::create_dir(dir.join("Y")).unwrap();
+        dir.push("X");
+    }
+    let image = temp.path().join("disk.img");
+    build(&["fat", "create", text(&source), "-o", text(&image)]);
+    let aliased = patched(&image, alias_fat);
+    let output = temp.path().join("out");
+    for args in [
+        &["fat", "stat", text(&aliased)][..],
+        &["extract", text(&aliased), "-o", text(&output)],
+        &["fat", "extract", text(&aliased), "-o", text(&output)],
+    ] {
+        let (success, output) = run(args);
+        assert!(!success, "{args:?}: {output}");
+        assert!(output.contains("corrupt"), "{args:?}: {output}");
+    }
+    assert!(!output.exists());
+}

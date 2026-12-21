@@ -107,6 +107,31 @@ mod sync {
     }
 
     #[test]
+    fn a_directory_with_two_names_is_corrupt() {
+        let mut fs = MemFs::new();
+        let mut path = String::new();
+        for _ in 0..40 {
+            let parent = if path.is_empty() { "/" } else { &path };
+            fs.add(parent, "a", FileType::Dir, b"");
+            let child = format!("{path}/a");
+            fs.alias(parent, "b", &child);
+            path = child;
+        }
+        let mut walk = Walk::new(fs.root());
+        let mut entries = 0;
+        let err = loop {
+            match walk.next(&mut fs) {
+                Ok(Some(_)) => entries += 1,
+                Ok(None) => panic!("the walk ended"),
+                Err(err) => break err,
+            }
+            assert!(entries < 1000, "the walk multiplies");
+        };
+        assert_eq!(err.kind(), ErrorKind::Corrupt);
+        assert!(walk.next(&mut fs).unwrap().is_none());
+    }
+
+    #[test]
     fn a_device_error_fuses() {
         let mut fs = fixture();
         let mut walk = Walk::new(fs.root());

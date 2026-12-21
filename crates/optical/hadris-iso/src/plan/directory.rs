@@ -44,6 +44,10 @@ impl Planner<'_> {
             builder.append_file(file, &mut records)?;
         }
         dedup(&mut records, rules);
+        for record in &mut records {
+            let space = inline_space(record.name.len());
+            record.split = core::mem::take(&mut record.system_use).split(space);
+        }
         records.sort_by(|a, b| {
             let rank = |name: &[u8]| match name {
                 [0] => 0,
@@ -86,7 +90,7 @@ impl DirectoryBuilder<'_, '_> {
         } else {
             dir
         };
-        let split = if self.rock_ridge {
+        let system_use = if self.rock_ridge {
             let mut b = SuBuilder::default();
             if !parent && dir == 0 {
                 b.sp();
@@ -103,13 +107,14 @@ impl DirectoryBuilder<'_, '_> {
                     b.er();
                 }
             }
-            b.split(inline_space(1))
+            b
         } else {
-            SplitSu::default()
+            SuBuilder::default()
         };
         PendingRecord {
             name: vec![u8::from(parent)],
-            split,
+            system_use,
+            split: SplitSu::default(),
             extent: p.dir_ref(target, self.tree),
             flags: FileFlags::DIRECTORY,
             time: p.record_time(&p.dirs[target].meta),
@@ -125,7 +130,7 @@ impl DirectoryBuilder<'_, '_> {
             &c.iso_name
         };
         let name = self.rules.directory(source);
-        let split = if self.rock_ridge {
+        let system_use = if self.rock_ridge {
             let mut b = SuBuilder::default();
             self.directory_posix(&mut b, child);
             b.nm(&c.raw);
@@ -141,13 +146,14 @@ impl DirectoryBuilder<'_, '_> {
             } else if c.moved_to.is_some() {
                 b.re();
             }
-            b.split(inline_space(name.len()))
+            b
         } else {
-            SplitSu::default()
+            SuBuilder::default()
         };
         PendingRecord {
             name,
-            split,
+            system_use,
+            split: SplitSu::default(),
             extent: p.dir_ref(child, self.tree),
             flags: if placeholder {
                 FileFlags::empty()
@@ -166,7 +172,7 @@ impl DirectoryBuilder<'_, '_> {
             return Ok(());
         }
         let name = self.rules.file(&f.name);
-        let split = if self.rock_ridge {
+        let system_use = if self.rock_ridge {
             let mut b = SuBuilder::default();
             let (type_mode, default) = match f.kind {
                 FileKind::Symlink { .. } => (S_IFLNK, 0o777),
@@ -195,9 +201,9 @@ impl DirectoryBuilder<'_, '_> {
                 FileKind::Device { number, .. } => b.pn(number.major(), number.minor()),
                 _ => {}
             }
-            b.split(inline_space(name.len()))
+            b
         } else {
-            SplitSu::default()
+            SuBuilder::default()
         };
         let extents = p.file_extents(f);
         let extents = if extents.is_empty() {
@@ -210,7 +216,8 @@ impl DirectoryBuilder<'_, '_> {
         for (index, &(block, len)) in extents.iter().enumerate() {
             records.push(PendingRecord {
                 name: name.clone(),
-                split: split.clone(),
+                system_use: system_use.clone(),
+                split: SplitSu::default(),
                 extent: (block, u32::try_from(len).map_err(|_| too_large())?),
                 flags: if index == last {
                     FileFlags::empty()
@@ -228,6 +235,8 @@ impl DirectoryBuilder<'_, '_> {
 #[derive(Debug, Clone)]
 pub(super) struct PendingRecord {
     pub(super) name: Vec<u8>,
+    system_use: SuBuilder,
+    /// `system_use` laid out for the final length of `name`.
     split: SplitSu,
     pub(super) extent: (u32, u32),
     pub(super) flags: FileFlags,
@@ -413,6 +422,7 @@ mod tests {
             .iter()
             .map(|name| PendingRecord {
                 name: name.clone(),
+                system_use: SuBuilder::default(),
                 split: SplitSu::default(),
                 extent: (0, 0),
                 flags: FileFlags::empty(),

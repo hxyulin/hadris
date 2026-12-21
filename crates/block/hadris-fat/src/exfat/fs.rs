@@ -2711,6 +2711,9 @@ impl<D: BlockDevice> ExFatFs<D> {
         }
     }
 
+    /// Writes a file's data and publishes its sizes. Bytes between
+    /// `ValidDataLength` and the end of its sector are zeroed first, because
+    /// macOS reads them from the disk.
     async fn write_or_extend(
         &mut self, id: Option<NodeId>, state: &Node, end: u64, write: Option<(u64, &[u8])>,
     ) -> FsResult<(), D::Error> {
@@ -2729,7 +2732,19 @@ impl<D: BlockDevice> ExFatFs<D> {
             }
             valid = valid.max(end);
         }
-        if let Err(err) = self.publish(id, state, growth.alloc, state.len.max(end), valid, hint).await {
+        let len = state.len.max(end);
+        if (len, valid) != (state.len, state.valid) {
+            let sector = self.vol.geometry().sector_size();
+            let tail = valid.checked_next_multiple_of(sector).unwrap_or(len).min(len).saturating_sub(valid);
+            match self.fill(growth.alloc, hint, valid, None, tail).await {
+                Ok(last) => hint = last,
+                Err(err) => {
+                    self.undo_growth(growth).await;
+                    return Err(err);
+                }
+            }
+        }
+        if let Err(err) = self.publish(id, state, growth.alloc, len, valid, hint).await {
             self.undo_growth(growth).await;
             return Err(err);
         }
@@ -3115,7 +3130,8 @@ impl<D: BlockDevice> ExFatFs<D> {
     }
 
     /// Truncates or extends a file. Growth allocates clusters and raises
-    /// `DataLength` only, so it reads as zeros without writing them.
+    /// `DataLength`, so it reads as zeros without writing them, apart from
+    /// the rest of the sector the data ends in.
     /// Shrinking writes the new sizes at once and frees the clusters past
     /// them. A changed size sets the archive attribute. A contiguous
     /// allocation that runs past the cluster heap, or that the bitmap does

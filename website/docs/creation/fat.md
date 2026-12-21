@@ -122,7 +122,7 @@ tree.insert("DOCS/README.TXT", Node::file(Content::bytes("hello")))?;
 let mut image = Vec::new();
 let report = write(&mut image, &tree, &FatOptions::new().with_size(4 << 20))?;
 assert_eq!(image.len() as u64, report.size());
-# Ok::<(), hadris::fs::PathError>(())
+Ok::<(), hadris::fs::PathError>(())
 ```
 
 The same `format` and `write` exist in `hadris::fat::async_` when the crate
@@ -150,7 +150,7 @@ let vol = Volume::new(ExFatFs::mount(dev, MountOptions::new())?);
 let mut file = vol.open("/hello.txt", OpenOptions::new().write().create())?;
 file.write(b"hello")?;
 file.close()?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 `ExFatOptions::with_fat_count(2)` formats a TexFAT volume. From the command
@@ -171,12 +171,12 @@ write outside it, and records the partition's start as the hidden sectors
 ```rust
 use hadris::fat::sync::check;
 
-# fn validate<D: hadris::storage::sync::BlockDevice>(dev: &mut D) -> hadris::fs::FsResult<(), D::Error> {
-let mut scratch = [0u8; 4096];
-let report = check(dev, &mut scratch, |finding| eprintln!("{finding}"))?;
-assert!(report.is_clean());
-# Ok(())
-# }
+fn validate<D: hadris::storage::sync::BlockDevice>(dev: &mut D) -> hadris::fs::FsResult<(), D::Error> {
+    let mut scratch = [0u8; 4096];
+    let report = check(dev, &mut scratch, |finding| eprintln!("{finding}"))?;
+    assert!(report.is_clean());
+    Ok(())
+}
 ```
 
 `check` reads an unmounted device; call `unmount` or `into_inner` on a
