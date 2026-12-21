@@ -1088,8 +1088,8 @@ impl Planner<'_> {
             }
         };
         push(&mut out, &[0], self.dir_ref(0, ti).0, 1);
-        let mut queue = VecDeque::from([(0usize, 1u16)]);
-        let mut number = 1u16;
+        let mut queue = VecDeque::from([(0usize, 1u32)]);
+        let mut number = 1u32;
         while let Some((dir, own)) = queue.pop_front() {
             let mut children: Vec<(Vec<u8>, usize)> = self
                 .subdirs_in(dir, ti)
@@ -1106,8 +1106,12 @@ impl Planner<'_> {
                 })
                 .collect();
             children.sort_by(|a, b| a.0.cmp(&b.0));
+            if children.is_empty() {
+                continue;
+            }
+            let own = u16::try_from(own).map_err(|_| invalid(Detail::DirectoryCount))?;
             for (name, child) in children {
-                number = number.checked_add(1).ok_or(too_large())?;
+                number += 1;
                 push(&mut out, &name, self.dir_ref(child, ti).0, own);
                 queue.push_back((child, number));
             }
@@ -1644,7 +1648,16 @@ impl Planner<'_> {
                             .with_stored_as(&joliet),
                     );
                 }
-                if folded.insert(joliet.to_lowercase(), path).is_some() {
+                let siblings: &mut Vec<String> = folded.entry(joliet.to_lowercase()).or_default();
+                if siblings.contains(&joliet) {
+                    report.push_warning(
+                        Warning::new(
+                            WarningKind::Deduplicated,
+                            "the Joliet name repeats a sibling's; a number tells them apart",
+                        )
+                        .with_path(path),
+                    );
+                } else if !siblings.is_empty() {
                     report.push_warning(
                         Warning::new(
                             WarningKind::Renamed,
@@ -1653,6 +1666,7 @@ impl Planner<'_> {
                         .with_path(path),
                     );
                 }
+                siblings.push(joliet);
             }
         }
     }
