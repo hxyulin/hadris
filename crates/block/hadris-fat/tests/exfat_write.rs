@@ -2517,3 +2517,52 @@ fn zero_length_contiguous_claim_cannot_link_another_files_cluster() {
     forge_run(&mut image, &geo, b, 0);
     reject_overlapping_mutations(&image);
 }
+
+#[test]
+fn bytes_past_the_valid_length_are_zero_to_the_end_of_the_sector() {
+    for block in [512usize, 4096] {
+        let options = hadris_fat::exfat::ExFatOptions::new().with_cluster_size(4096);
+        let mut dev = common::device(vec![0u8; 8 << 20], block as u32);
+        hadris_fat::exfat::sync::format(&mut dev, &options).unwrap();
+        let mut fs = ExFatFs::mount(dev, MountOptions::new()).unwrap();
+        let root = fs.root();
+        let old = create(&mut fs, root, "old", FileType::File);
+        let free = fs.statfs().unwrap().free_bytes().unwrap() as usize;
+        common::append(&mut fs, old, 0, &vec![b'S'; free]);
+        fs.forget(old, 1);
+        fs.unlink(root, name("old")).unwrap();
+
+        let shrunk = common::write(&mut fs, root, "shrunk", &[b'A'; 3000]);
+        fs.truncate(shrunk, 2351).unwrap();
+        fs.truncate(shrunk, 3227).unwrap();
+        let front = create(&mut fs, root, "front", FileType::File);
+        fs.truncate(front, 20_000).unwrap();
+        fs.write(front, 0, &[b'B'; 5000]).unwrap();
+        let middle = create(&mut fs, root, "middle", FileType::File);
+        fs.truncate(middle, 20_000).unwrap();
+        fs.write(middle, 9000, &[b'C'; 100]).unwrap();
+        let grown = common::write(&mut fs, root, "grown", b"0123456789");
+        fs.truncate(grown, 100_000).unwrap();
+        fs.sync().unwrap();
+
+        for (node, valid, len) in [
+            (shrunk, 2351, 3227),
+            (front, 5000, 20_000),
+            (middle, 9100, 20_000),
+            (grown, 10, 100_000),
+        ] {
+            let mut extent = [hadris_fs::Extent::new(0, 0)];
+            assert_eq!(fs.extents(node, valid - 1, &mut extent).unwrap(), 1);
+            let end = valid.next_multiple_of(block as u64).min(len);
+            let mut tail = vec![0xFF; (end - valid) as usize];
+            let at = extent[0].offset() + valid - extent[0].file_offset();
+            fs.read_raw(at, &mut tail).unwrap();
+            assert!(
+                tail.iter().all(|&byte| byte == 0),
+                "{block}-byte sectors, valid length {valid}"
+            );
+            let data = read_all(&mut fs, node);
+            assert!(data[valid as usize..].iter().all(|&byte| byte == 0));
+        }
+    }
+}
