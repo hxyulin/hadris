@@ -105,7 +105,7 @@ fn create_and_mkisofs_preserve_their_boot_flag_defaults() {
     };
     let output = mkisofs(&["--efi-boot", "boot\\image.img"]);
     assert!(output.status.success(), "{output:?}");
-    assert!(!info(&mkisofs_image).contains("Boot Catalog:"));
+    assert!(info(&mkisofs_image).contains("Efi NoEmulation:"));
 
     let bios = ["-b", "boot\\image.img", "--boot-load-size", "0", "--force"];
     let output = create(&source, &create_image, &bios);

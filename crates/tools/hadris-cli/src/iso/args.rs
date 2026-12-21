@@ -165,7 +165,7 @@ pub struct MkisofsArgs {
     /// Boot image (El-Torito)
     #[arg(short = 'b')]
     pub boot_image: Option<String>,
-    /// No emulation boot
+    /// Accepted for compatibility; boot images never use emulation
     #[arg(long = "no-emul-boot")]
     pub no_emul_boot: bool,
     /// Boot load size in sectors
