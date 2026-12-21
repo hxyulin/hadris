@@ -1500,6 +1500,10 @@ These behaviours changed too:
   one over `AnyFs` could overflow a Tokio worker's stack in debug builds.
 - Embedded FAT and exFAT binaries no longer link a 64-bit division routine for
   block arithmetic, which saves 0.6 to 1.1 KB of flash.
+- Dropping an async device operation no longer writes to it. A device whose
+  `cancel` does nothing needs no cleanup code in the futures above it, which
+  saves 9 to 12 KB of flash and up to 0.5 KB of stack in the embedded async
+  FAT session.
 - `hadris iso`, `udf`, `cpio` and `fat create`, `iso mkisofs` and `udf bridge`
   fail with status 3 on a source directory they cannot read. They left out its
   contents and exited with 0.
