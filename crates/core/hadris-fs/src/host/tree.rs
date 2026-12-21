@@ -1032,7 +1032,13 @@ mod tests {
 
     #[test]
     fn times_round_trip() {
-        for (seconds, nanos) in [(0, 0), (1_709_164_800, 5), (-1, 999_999_999), (-86_400, 0)] {
+        // Windows keeps times in steps of 100 ns.
+        for (seconds, nanos) in [
+            (0, 0),
+            (1_709_164_800, 500),
+            (-1, 999_999_900),
+            (-86_400, 0),
+        ] {
             let time = DateTime::new(seconds, nanos).unwrap();
             assert_eq!(from_system_time(to_system_time(time).unwrap()), Some(time));
         }

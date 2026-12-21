@@ -420,14 +420,34 @@ fn dated_source(temp: &Path) -> PathBuf {
     let source = temp.join("source");
     std::fs::create_dir_all(source.join("dir")).unwrap();
     std::fs::write(source.join("f"), b"f").unwrap();
+    set_times(&source);
+    source
+}
+
+fn set_times(source: &Path) {
     let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let times = std::fs::FileTimes::new()
+        .set_accessed(time)
+        .set_modified(time);
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
     for path in ["f", "dir"] {
-        std::fs::File::open(source.join(path))
+        options
+            .open(source.join(path))
             .unwrap()
-            .set_modified(time)
+            .set_times(times)
             .unwrap();
     }
-    source
 }
 
 #[cfg(unix)]
@@ -474,6 +494,8 @@ fn source_date_epoch_makes_fat_images_reproducible() {
     for kind in ["fat12", "fat16", "fat32", "exfat"] {
         let build = |name: &str, zone: &str| {
             let image = temp.path().join(format!("{kind}-{name}"));
+            // The previous build's reads may have changed the access times.
+            set_times(&source);
             let output = hadris("fat")
                 .env("SOURCE_DATE_EPOCH", "1000000000")
                 .env("TZ", zone)
