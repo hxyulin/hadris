@@ -4,7 +4,7 @@
 //! writes the [`Region`]s it returns in ascending order. Every structure is
 //! computed here, so the writer writes each block once and in order.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1648,7 +1648,8 @@ impl Planner<'_> {
                             .with_stored_as(&joliet),
                     );
                 }
-                let siblings: &mut Vec<String> = folded.entry(joliet.to_lowercase()).or_default();
+                let siblings: &mut BTreeSet<String> =
+                    folded.entry(joliet.to_lowercase()).or_default();
                 if siblings.contains(&joliet) {
                     report.push_warning(
                         Warning::new(
@@ -1666,7 +1667,7 @@ impl Planner<'_> {
                         .with_path(path),
                     );
                 }
-                siblings.push(joliet);
+                siblings.insert(joliet);
             }
         }
     }

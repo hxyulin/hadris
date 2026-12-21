@@ -880,11 +880,10 @@ async fn read_session<D: BlockDevice>(iso: &mut IsoFs<D>) -> Result<(Tree, IsoOp
             path.push(b'/');
             path.extend_from_slice(entry.name().as_bytes());
             let node = entry.node();
-            let meta = if entry.has_complete_metadata() {
-                *entry.metadata()
-            } else {
-                view.stat(node).await?
-            };
+            if !entry.has_complete_metadata() {
+                return Err(Detail::SystemUse.corrupt());
+            }
+            let meta = *entry.metadata();
             if meta.file_type() != FileType::Dir {
                 if let Some(target) = links.get(&node) {
                     tree.link(target, &path).map_err(tree_error)?;

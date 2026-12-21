@@ -1411,3 +1411,16 @@ fn a_damaged_rock_ridge_entry_is_refused() {
     let err = Session::open(MemDevice::new(bytes, common::SECTOR)).unwrap_err();
     assert_eq!(err.kind(), hadris_fs::ErrorKind::Corrupt);
 }
+
+#[test]
+fn a_damaged_rock_ridge_directory_entry_is_refused() {
+    let mut tree = hadris_fs::Tree::new();
+    tree.insert("victim-dir/f", Node::file(Content::bytes(pattern(10))))
+        .unwrap();
+    let mut bytes = image(&tree, &IsoOptions::default().with_rock_ridge()).into_inner();
+    let at = bytes.windows(10).position(|w| w == b"victim-dir").unwrap();
+    assert_eq!(&bytes[at - 5..at - 3], b"NM");
+    bytes[at - 2] = 9;
+    let err = Session::open(MemDevice::new(bytes, common::SECTOR)).unwrap_err();
+    assert_eq!(err.kind(), hadris_fs::ErrorKind::Corrupt);
+}
