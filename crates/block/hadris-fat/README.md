@@ -94,7 +94,9 @@ The default `Durability::Ordered` flushes dependencies before publishing
 references or freeing clusters. `Durability::Buffered` skips those barriers
 but retains dirty-marker ordering and explicit flushes. Set it with
 `MountOptions::with_durability` or `embedded::Options::with_durability`.
-Publish a buffered image only after a successful `sync` or `unmount`.
+Publish a buffered image only after a successful `sync` or `unmount`. The tree
+writers `write` and `exfat::write` always buffer, since a new image has nothing
+to protect until it is complete.
 
 A live mount recovers interrupted writes and dropped futures on the next
 writing call or `sync`. A reset loses that recovery state. Interrupted

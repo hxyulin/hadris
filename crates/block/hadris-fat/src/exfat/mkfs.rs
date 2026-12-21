@@ -390,7 +390,7 @@ async_only! {
 
 alloc_tree! {
 mod tree {
-    use hadris_fs::{MountOptions, PathError, Report, Tree};
+    use hadris_fs::{Durability, MountOptions, PathError, Report, Tree};
 
     use super::super::ExFatFs;
     use super::super::fatmkfs::{Capacity, check_capacity, check_contents, populate, tree_seed};
@@ -421,6 +421,10 @@ mod tree {
     /// this check; changed sources or later I/O failures can still leave a
     /// partially formatted or copied volume.
     ///
+    /// The copy uses [`Durability::Buffered`], so the number of device flushes
+    /// does not grow with the tree. If the machine crashes during the copy, the
+    /// output can be corrupt, not just incomplete: write it again.
+    ///
     /// # Errors
     ///
     /// Returns option, name, content-mode or advertised-capacity errors before formatting.
@@ -440,7 +444,7 @@ mod tree {
             max_dir_entries: hadris_fat_raw::exfat::MAX_DIRECTORY_SIZE / 32, max_file: u64::MAX,
         }, |name| hadris_fat_raw::exfat::NameUnits::encode(name).map(|name| 2 + name.entries() as u32))?;
         let (_, volume) = format_prepared(&mut out, &options, prepared).await?;
-        let fs = ExFatFs::mount(out, MountOptions::new()).await?;
+        let fs = ExFatFs::mount(out, MountOptions::new().with_durability(Durability::Buffered)).await?;
         let (fs, mut report) = populate(tree, fs, options.time).await?;
         fs.unmount().await?;
         report.set_size(volume);
