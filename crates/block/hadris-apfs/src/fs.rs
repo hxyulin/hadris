@@ -1104,11 +1104,13 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// device read errors propagate.
     pub async fn open(&mut self, node: NodeId, mode: OpenMode) -> FsResult<(), D::Error> {
         let inode = self.file_inode(node).await?;
-        if mode == OpenMode::Write {
+        match mode {
+            OpenMode::Read => {}
             #[cfg(feature = "write")]
-            self.require_writable()?;
+            OpenMode::Write => self.require_writable()?,
             #[cfg(not(feature = "write"))]
-            return Err(ErrorKind::ReadOnly.into());
+            OpenMode::Write => return Err(ErrorKind::ReadOnly.into()),
+            _ => return Err(ErrorKind::Unsupported.into()),
         }
         if inode.is_compressed() {
             #[cfg(not(feature = "compression"))]

@@ -216,8 +216,13 @@ impl<V> Table<V> {
         match self.nodes.get_mut(&id) {
             Some(node) if node.unlinked => Err(ErrorKind::NotFound),
             Some(node) if node.dir => Err(ErrorKind::IsADirectory),
-            Some(_) if mode == OpenMode::Write && read_only => Err(ErrorKind::ReadOnly),
             Some(node) => {
+                match mode {
+                    OpenMode::Read => {}
+                    OpenMode::Write if read_only => return Err(ErrorKind::ReadOnly),
+                    OpenMode::Write => {}
+                    _ => return Err(ErrorKind::Unsupported),
+                }
                 node.opens = node.opens.saturating_add(1);
                 Ok(())
             }

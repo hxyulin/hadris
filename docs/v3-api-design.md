@@ -22,7 +22,8 @@ Contents:
 6. [Options and policies](#options-and-policies)
 7. [Features](#features)
 8. [Semver and previews](#semver-and-previews)
-9. [Planned additions](#planned-additions)
+9. [Growing the API](#growing-the-api)
+10. [Planned additions](#planned-additions)
 
 ## Purpose
 
@@ -75,7 +76,10 @@ RNG; `Guid::random` exists only with `std`.
 
 - **R1. User-facing enums are `#[non_exhaustive]`.** Errors, kinds, options,
   entry kinds and partition types. Closed on-disk code sets are the
-  exception and live in raw layers (R4).
+  exception and live in raw layers (R4). Drivers match shared enums such as
+  `RenameMode` and `OpenMode` and refuse the `_` arm with `Unsupported`,
+  never with an `==` test: Cargo can pair an old driver with a newer
+  `hadris-fs`.
 - **R2. User-facing structs have private fields.** Options implement
   `Default`, take consuming `with_*` setters, and offer presets as associated
   functions. Results and entries expose getters. Complete plain values
@@ -103,14 +107,17 @@ RNG; `Guid::random` exists only with `std`.
 - **R8. Sizes and offsets are `u64`** on every target. On-disk narrowing is
   checked and fails with `LimitExceeded`.
 - **R9. No bool parameters.** Use an enum, flags or an options struct.
-  Functions with more than four parameters take a struct.
+  Functions with more than four parameters take a struct. `FileSystem`
+  methods that mirror a system call, such as `rename`, are exempt.
 - **R10. User-implemented traits can grow.** `FileSystem`, `SendFileSystem`,
   `BlockDevice`, `MemBuffer`, the async `Stream`, `ErrorType`, `Read`,
   `Write`, `Seek`, `Clock` and `CodePage` are not sealed. A method added in
-  3.x has a default body that returns `Unsupported` (`ReadOnly` for writes)
-  or composes existing methods, with a matching `Capabilities` flag that
-  defaults to off. `AnyFs` forwards every method, enforced by a test. Traits
-  only Hadris implements are sealed.
+  3.x has a default body that composes existing methods or returns
+  `Unsupported`, or `ReadOnly` for a write on a filesystem that is not
+  writable. A matching `Capabilities` flag defaults to off. Tests check that
+  `AnyFs`, `Sendable`, pointers and the forwarding macro know every method.
+  Traits only Hadris implements are sealed. See [Growing the
+  API](#growing-the-api).
 - **R11. CI enforces the rules.** `cargo semver-checks`
   (`scripts/check-semver.sh`), the non-exhaustive and raw re-export lint
   (`scripts/check-non-exhaustive.py`), the feature matrix, and sync/async
@@ -264,7 +271,7 @@ follow R2 and take `with_time` and `with_seed` for reproducible output.
 | `hadris-cpio` | `std`, `sync`, `write` | `alloc` (heap: `read_tree` into a `Tree`); `write` (the streaming `Writer`, `plan`, `write`); `async`; `tracing` |
 | `hadris-iso-raw`, `hadris-udf-raw`, `hadris-cpio-raw` | none | none |
 | `hadris-ntfs` (preview) | `std`, `sync` | `alloc`; `async`; `tracing` |
-| `hadris-apfs` (preview) | `std`, `sync` | `alloc` (mounting); `encryption` (software unlocking); `async`; `tracing` |
+| `hadris-apfs` (preview) | `std`, `sync` | `alloc` (mounting); `compression` and `lzfse` (compressed files; `lzfse` needs `std`); `encryption` (software unlocking); `write` (experimental); `async`; `tracing` |
 | `hadris` | `std`, `sync`, `write`, `fat`, `iso`, `cpio`, `detect` | `alloc`; `async`; `tracing`; `fat`, `part`, `iso`, `udf`, `cpio` (one per format); `write` (forwards `write` to the FAT, ISO, UDF and CPIO crates and `bridge` to UDF); `detect` (`detect`, `open`, `AnyFs`, and `format` with `write`; enables `fat`, `part`, `iso`, `udf`, `cpio`); `unstable-ntfs`; `unstable-apfs`; `unstable-apfs-encryption` |
 
 `hadris-common` (default `bytemuck`) and `hadris-macros` are internal. The
@@ -284,8 +291,10 @@ platform, mode and `tracing` features forward to the crates below.
 - Raw crates stay at 0.x and are never re-exported wholesale. Items a format
   crate re-exports are frozen for that crate's major, and the format crate
   stays on one 0.x line of the raw crate for its whole major. The rest of a
-  raw crate may break in any 0.x minor. Each raw crate has one path per
-  item.
+  raw crate may break in any 0.x minor, but the format crate cannot follow
+  such a break before its own next major. The umbrella calls
+  `hadris-fat-raw` directly and stays on the same line. So a planned feature
+  should only add to a raw crate. Each raw crate has one path per item.
 - `#[doc(hidden)]` items are not for users, but the Hadris crates call them
   across crate boundaries, and Cargo can pair any two 3.x versions. They
   therefore stay compatible within a major too: a hidden item is never
@@ -294,7 +303,8 @@ platform, mode and `tracing` features forward to the crates below.
   frozen, so a new trait method gets a new group, as well as
   `hadris_storage::BlockCache` and the `hadris-macros` procedural macros.
 - `hadris-common` keeps a 3.x version but is exempt from semver; stable
-  crates never expose its types.
+  crates never expose its types. The `hadris-fat-raw` layouts do, so a break
+  in it is a raw break, and it stays on 3.0.x while `hadris-fat` is on 3.x.
 - Preview crates (`hadris-ntfs`, `hadris-apfs`) carry 3.x versions and are
   exempt from semver: a break bumps the minor, patch releases stay
   compatible, and users pin them with `~3.y`. A stable crate depends on a
@@ -305,11 +315,87 @@ platform, mode and `tracing` features forward to the crates below.
 - Removing a feature is a breaking change, so new features are added only
   when they gate whole items users can opt out of.
 
+## Growing the API
+
+These patterns keep an addition compatible in 3.x. Some alternatives look
+compatible and are not.
+
+### Traits
+
+- New `FileSystem` methods take `&mut self`. An async method on `&self` adds
+  a `Sync` supertrait to `SendFileSystem`, which breaks every implementor.
+  Concurrent reads need a new trait, and a `&self` device trait below it.
+- A wrapper, or an `AnyFs` from an older `hadris`, forwards `capabilities()`
+  but answers a newer method with its default. `Unsupported` or `ReadOnly`
+  from the method is final, whatever the flag says.
+- A new `SetAttr` field comes with a new `Field` variant. `Volume`,
+  `copy_tree` and adapters check `stores(field)` first, because an older
+  driver cannot see the field and returns `Ok`.
+- `BlockDevice` additions, such as discard, write-zeroes and vectored I/O,
+  are defaulted methods on both the sync and the async trait. The async
+  `State` type cannot change, so a default with several steps keeps its
+  progress in `Operation`. Zoned devices, queue depth and streams of unknown
+  length need a new trait or adapter.
+- New `CodePage` and `Clock` methods stay dyn-compatible, since
+  `MountOptions` holds trait objects. Double-byte code pages need one,
+  because `decode` takes a single byte.
+- Associated types have no defaults, so no trait gains one.
+
+### Vocabulary
+
+- An existing operation reports a new cause with a new `Detail` code. A new
+  `ErrorKind` comes only from new operations.
+- `Attributes` bits 0 to 7 are the DOS byte; new flags use bits 8 and up.
+- Per-field time resolution needs `resolution(Field) -> Option<Duration>`: a
+  FAT access date has a resolution of one day, which does not fit
+  `timestamp_resolution_ns`.
+- Extended attributes are read at an offset into a caller buffer. Named
+  streams can be nodes that reuse `open`, `read` and `write`.
+
+### Entry points and options
+
+- An operation without an options argument gets a sibling that takes one,
+  such as `copy_tree_with(tree, fs, dir, &CopyOptions)`. Progress and
+  cancellation go there too.
+- `Volume::with_lock` needs a defaulted type parameter,
+  `Volume<F, L = DefaultLock>`, also on the handle types. The existing
+  constructors stay on `Volume<F>` so inference still works.
+- User-supplied `Content` must be `Send + Sync`, or `Tree` loses both.
+- Anything that changes what `read` or `stat` return is opt-in at mount, and
+  anything that changes the bytes a writer produces is an opt-in option. A
+  feature for either breaks R3.
+- `Hybrid` takes custom MBR types and an Apple Partition Map through new
+  setters, without `hadris-part` types. `hadris_part::read` keeps its answer
+  for a disk that also carries an Apple Partition Map.
+- A new `embedded-io` major gets its own feature and wrapper type: one type
+  cannot implement the traits of two majors.
+- Several volumes or snapshots of one container are one `FileSystem` each,
+  over an adapter that shares the device. LUKS, RAID and disk image formats
+  such as qcow2 are device adapters.
+- When a preview becomes stable, `hadris` gains a plain feature that
+  `detect` enables, and the `unstable-*` feature stays as an alias. `open`
+  then mounts what it refused with `NotRecognized`.
+
+### Left for 4.0
+
+- `NodeId` stays 64 bits. A format with wider ids mounts one subvolume per
+  `FileSystem`, or keeps an id table as FAT does.
+- `FileSystem` has no handle type. State per open file would be an opaque
+  integer from a new method.
+- `Owner` is two `u32` values. NTFS SIDs and APFS UUIDs go through extended
+  attributes.
+- `check` callbacks return nothing, so a sync check cannot be cancelled. A
+  sibling that takes options can be added before 4.0.
+- `MountOptions` holds `&'static` clocks and code pages, so one built at run
+  time has to be leaked.
+
 ## Planned additions
 
-Each of these fits an existing 3.0 shape (a defaulted trait method, a new
-entry point, a new variant of a non-exhaustive enum, or a new option), so
-none needs a break.
+These fit the 3.0 shapes: a defaulted trait method, a new entry point, a new
+variant of a non-exhaustive enum, or a new option. Three need more:
+`Volume::with_lock` needs a defaulted type parameter, orphan tracking uses the
+exception the `FileSystem` contract makes for `Busy`, and CPIO writing without
+`alloc` cannot sit under the `write` feature, which implies `alloc`.
 
 | Area | Addition |
 |---|---|
@@ -317,7 +403,7 @@ none needs a break.
 | Vocabulary | `FsStats` available blocks and free file slots; per-field time resolution in `Capabilities`; `DateTime` and `SystemTime` conversions; `Errno::darwin()` |
 | Shared tier | `Volume::with_lock` for `no_std` sync users; `Content::source` for user-supplied lazy content; `copy_tree` merge and overwrite policies; `write_planned` |
 | FAT and exFAT | `repair` and analysis after `check`; embedded exFAT write through a new entry point; an embedded FAT-or-exFAT type |
-| ISO 9660 | `check`; Joliet beyond the BMP and long Joliet names; zisofs read and write; RRIP SF and RR; Apple Partition Map in hybrid images; `iso::SystemArea`; a two-pass `write_stream` to non-seekable sinks; `Session::plan`; raw record, Rock Ridge and descriptor decoders in `hadris-iso-raw` |
+| ISO 9660 | `check`; opt-in Joliet beyond the BMP and long Joliet names; zisofs and RRIP SF, opt-in at mount, and zisofs write; opt-in RRIP RR; Apple Partition Map in hybrid images; `iso::SystemArea`; a two-pass `write_stream` to non-seekable sinks; `Session::plan`; raw record, Rock Ridge and descriptor decoders in `hadris-iso-raw` |
 | UDF | `UdfFs::mount_writable` (`mount` stays read-only); VAT, sparing tables, metadata partitions, stream directories; `check`; UDF 2.50 and 2.60 |
 | CPIO | write without `alloc`; `Entry::link_id()` |
 | NTFS | Promotion once its read side passes a conformance slice, then write support and an `AnyFs::Ntfs` variant |

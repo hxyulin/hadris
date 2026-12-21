@@ -116,12 +116,14 @@ impl Capabilities {
         self.writable
     }
 
-    /// Returns whether symbolic links are supported.
+    /// Returns whether the format can hold symbolic links and the driver
+    /// reports them. It does not promise that they can be created.
     pub const fn symlinks(&self) -> bool {
         self.symlinks
     }
 
-    /// Returns whether hard links are supported.
+    /// Returns whether the format can hold hard links and the driver reports
+    /// them. It does not promise that they can be created.
     pub const fn hard_links(&self) -> bool {
         self.hard_links
     }

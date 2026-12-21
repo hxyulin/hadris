@@ -2831,6 +2831,11 @@ impl<D: BlockDevice> FatFs<D> {
         self.prepare().await?;
         from.check()?;
         to.check()?;
+        let replace = match mode {
+            RenameMode::Replace => true,
+            RenameMode::NoReplace => false,
+            _ => return Err(ErrorKind::Unsupported.into()),
+        };
         let from_start = self.dir_start(from_dir).await?;
         let to_start = self.dir_start(to_dir).await?;
         let from_text = entry_name(from, ErrorKind::NotFound)?;
@@ -2862,7 +2867,7 @@ impl<D: BlockDevice> FatFs<D> {
         match self.find_entry(to_start, to_text).await? {
             Some(target) if target.offset == src.offset && target.exact => return Ok(()),
             Some(target) if target.offset != src.offset => {
-                if mode == RenameMode::NoReplace {
+                if !replace {
                     return Err(ErrorKind::AlreadyExists.into());
                 }
                 return self

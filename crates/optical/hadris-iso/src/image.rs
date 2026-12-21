@@ -1551,8 +1551,11 @@ impl<D: BlockDevice> FileSystem for IsoFs<D> {
         match meta.file_type() {
             FileType::Dir => Err(ErrorKind::IsADirectory.into()),
             FileType::Symlink => Err(ErrorKind::Symlink.into()),
-            _ if mode == OpenMode::Write => Err(ErrorKind::ReadOnly.into()),
-            _ => Ok(()),
+            _ => match mode {
+                OpenMode::Read => Ok(()),
+                OpenMode::Write => Err(ErrorKind::ReadOnly.into()),
+                _ => Err(ErrorKind::Unsupported.into()),
+            },
         }
     }
 

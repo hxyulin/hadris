@@ -2256,8 +2256,10 @@ impl<D: BlockDevice> NtfsFs<D> {
         if header.is_dir() {
             return Err(ErrorKind::IsADirectory.into());
         }
-        if mode == OpenMode::Write {
-            return Err(ErrorKind::ReadOnly.into());
+        match mode {
+            OpenMode::Read => {}
+            OpenMode::Write => return Err(ErrorKind::ReadOnly.into()),
+            _ => return Err(ErrorKind::Unsupported.into()),
         }
         #[cfg(feature = "alloc")]
         if reparse.is_none() {

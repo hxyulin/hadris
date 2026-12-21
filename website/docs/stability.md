@@ -47,7 +47,8 @@ trait, but their native APIs may still change.
   lists NTFS volumes and APFS containers as `ImageFormat::Ntfs` and
   `ImageFormat::Apfs` from their signatures, and `open` fails on them with
   `NotRecognized`. `AnyFs` is non-exhaustive, so a variant is added in a
-  3.x minor when a preview becomes stable.
+  3.x minor when a preview becomes stable. `open` then mounts that format
+  instead of refusing it.
 
 ## Compatibility policy
 

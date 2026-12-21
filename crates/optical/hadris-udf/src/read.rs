@@ -1715,8 +1715,11 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
             Some(FileType::Dir) => Err(ErrorKind::IsADirectory.into()),
             Some(FileType::Symlink) => Err(ErrorKind::Symlink.into()),
             None => Err(Detail::Icb.corrupt()),
-            _ if mode == OpenMode::Write => Err(ErrorKind::ReadOnly.into()),
-            _ => Ok(()),
+            _ => match mode {
+                OpenMode::Read => Ok(()),
+                OpenMode::Write => Err(ErrorKind::ReadOnly.into()),
+                _ => Err(ErrorKind::Unsupported.into()),
+            },
         }
     }
 
