@@ -803,13 +803,30 @@ impl Plan<'_> {
     }
 }
 
-/// Measures every file of `tree` without I/O: the length of content to
+/// Fails with the path of the first name too long to store.
+fn check_names(tree: &Tree) -> Result<(), PathError> {
+    let mut pending = vec![(tree.root(), Vec::new())];
+    while let Some((dir, path)) = pending.pop() {
+        for (name, child) in dir.children() {
+            let encoded = name::encode_cs0(&String::from_utf8_lossy(name.as_bytes()));
+            let child_path = join(&path, name);
+            fid_len(&encoded).map_err(|err| PathError::from(err).with_path(&child_path))?;
+            if child.node().file_type() == FileType::Dir {
+                pending.push((child, child_path));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks the names and measures every file of `tree` without I/O: the length of content to
 /// write, or the extents of stored content in a bridge volume. Nonempty
 /// files without stored extents are skipped during bridge sizing.
 pub(crate) fn measure(
     tree: &Tree,
     bridge: bool,
 ) -> Result<BTreeMap<usize, ContentInfo>, PathError> {
+    check_names(tree)?;
     tree.collect_file_contents(|content, path| {
         let stored = match content.stored_extents() {
             Some(extents) if bridge => Some(extents.to_vec()),

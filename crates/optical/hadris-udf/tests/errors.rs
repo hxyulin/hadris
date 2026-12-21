@@ -763,3 +763,39 @@ fn an_unreadable_integrity_sequence_leaves_the_state_unknown() {
     reseal(&mut unknown, 289, 118);
     assert_eq!(open(unknown).was_dirty(), None, "integrity type 2");
 }
+
+#[test]
+fn a_plain_text_symlink_target_reads_as_macos_writes_it() {
+    let (bytes, node, payload) = symlink_image();
+    let at = payload as usize * 2048;
+    for (text, valid) in [
+        (&b"hello/world"[..], true),
+        (b"/etc/passwd", true),
+        ("d\u{e9}j\u{e0} vu.t".as_bytes(), true),
+        (b"nul\0inside!", false),
+        (b"\xFF\xFE bad utf8", false),
+    ] {
+        let mut bytes = bytes.clone();
+        assert_eq!(text.len(), 11);
+        bytes[at..at + 11].copy_from_slice(text);
+        let mut udf = open(bytes);
+        let mut buf = [0; 64];
+        if valid {
+            assert_eq!(udf.readlink(node, &mut buf).unwrap(), text);
+            assert_eq!(udf.stat(node).unwrap().len(), 11);
+        } else {
+            let err = udf.readlink(node, &mut buf).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt);
+        }
+    }
+}
+
+#[test]
+fn a_name_too_long_is_named() {
+    let mut tree = Tree::new();
+    let path = format!("/dir/{}\u{6f22}", "a".repeat(133));
+    tree.insert(&path, Node::dir()).unwrap();
+    let err = hadris_udf::plan(&tree, &UdfOptions::default()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NameTooLong);
+    assert_eq!(err.path(), Some(path.as_bytes()));
+}

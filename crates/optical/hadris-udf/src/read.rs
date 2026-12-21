@@ -1294,7 +1294,14 @@ fn fid_name<E>(fid: &Fid, out: &mut [u8]) -> Result<usize, Error<E>> {
     crate::name::decode_name(&fid.name[..fid.name_len], out).ok_or(Detail::FileIdentifier.corrupt())
 }
 
-/// Writes the target of the symlink `icb` into `out`.
+/// Whether `text` can be a symlink target stored as plain text.
+fn plain_target(text: &[u8]) -> bool {
+    core::str::from_utf8(text).is_ok_and(|text| !text.chars().any(char::is_control))
+}
+
+/// Writes the target of the symlink `icb` into `out`. macOS stores the bare
+/// UTF-8 path instead of path components; its first byte is never one of
+/// the component types.
 async fn link_target<D: BlockDevice>(info: &Info, dev: &mut D, icb: &Icb, out: &mut [u8]) -> FsResult<usize, D::Error> {
     let mut resume = Resume::default();
     let mut len = 0usize;
@@ -1310,6 +1317,19 @@ async fn link_target<D: BlockDevice>(info: &Info, dev: &mut D, icb: &Icb, out: &
         *len += bytes.len();
         Ok(())
     };
+    if icb.size > 0 {
+        let mut first = [0u8; 1];
+        read_exact(info, dev, icb, &mut resume, 0, &mut first, Detail::PathComponent).await?;
+        if !(1..=5).contains(&first[0]) {
+            if first[0].is_ascii_control() {
+                return Err(Detail::PathComponent.corrupt());
+            }
+            let size = usize::try_from(icb.size).map_err(|_| ErrorKind::LimitExceeded)?;
+            let text = out.get_mut(..size).ok_or(ErrorKind::LimitExceeded)?;
+            read_exact(info, dev, icb, &mut resume, 0, text, Detail::PathComponent).await?;
+            return if plain_target(text) { Ok(size) } else { Err(Detail::PathComponent.corrupt()) };
+        }
+    }
     while pos < icb.size {
         let mut head = [0u8; 4];
         read_exact(info, dev, icb, &mut resume, pos, &mut head, Detail::PathComponent).await?;
@@ -1696,7 +1716,8 @@ impl<D: BlockDevice> FileSystem for UdfFs<D> {
         Ok(Some(if complete { entry.with_complete_metadata() } else { entry }))
     }
 
-    /// The target's path components joined with `/`.
+    /// The target's path components joined with `/`, or the plain path
+    /// macOS stores in their place.
     /// [`ErrorKind::InvalidInput`] for other nodes.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all, fields(node = ?node, bytes = buf.len())))]
     async fn readlink<'b>(&mut self, node: NodeId, buf: &'b mut [u8]) -> FsResult<&'b [u8], D::Error> {
