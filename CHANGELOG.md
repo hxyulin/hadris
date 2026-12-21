@@ -10,6 +10,13 @@ Each published package owns its version and may be released independently.
 
 ### Changed
 
+- **hadris-fat, hadris-cli:** The FAT and exFAT tree writers and
+  `hadris fat create` flush the filesystem four times at most instead of
+  several times per file. The command still syncs the finished file once before
+  moving it into place. The FAT32 image of the peer benchmark takes 28 ms instead of
+  642 ms on an Apple SSD. A crash of the machine while writing can leave a
+  corrupt image rather than a partial one, so write it again. Mounts keep the
+  `Durability::Ordered` default.
 - **hadris-fat, hadris-storage:** Embedded FAT and exFAT binaries no longer
   link a 64-bit division routine for block arithmetic, which saves 0.6 to
   1.1 KB of flash.
