@@ -13,7 +13,7 @@ const ER_DESCRIPTOR: &str =
 const ER_SOURCE: &str = "PLEASE CONTACT DISC PUBLISHER FOR SPECIFICATION SOURCE. SEE PUBLISHER IDENTIFIER IN PRIMARY VOLUME DESCRIPTOR FOR CONTACT INFORMATION.";
 
 /// The entries of one system use area, most important first.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SuBuilder {
     entries: Vec<Vec<u8>>,
 }

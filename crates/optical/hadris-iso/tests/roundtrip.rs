@@ -1479,3 +1479,31 @@ fn prepared_layout_matches_the_ordinary_writer() {
     let expected = image(&tree, &options);
     assert_eq!(output.get_ref(), expected.get_ref());
 }
+
+#[test]
+fn colliding_identifiers_keep_their_rock_ridge_names() {
+    for level in [IsoLevel::L1, IsoLevel::L2, IsoLevel::L3] {
+        for copies in [2, 11] {
+            for len in 1..=245 {
+                let mut tree = Tree::new();
+                let names: Vec<String> = (0..copies)
+                    .map(|copy| format!("a.{}{copy:02}", "x".repeat(len)))
+                    .collect();
+                for name in &names {
+                    tree.insert(name.as_str(), Node::file(Content::bytes(name.as_bytes())))
+                        .unwrap();
+                }
+                let options = IsoOptions::default().with_rock_ridge().with_level(level);
+                let mut fs = IsoFs::mount(image(&tree, &options), MountOptions::new()).unwrap();
+                for name in &names {
+                    assert_eq!(
+                        fs.read_to_vec(&format!("/{name}")).unwrap(),
+                        name.as_bytes(),
+                        "{level:?} {copies} names of {}",
+                        name.len()
+                    );
+                }
+            }
+        }
+    }
+}
