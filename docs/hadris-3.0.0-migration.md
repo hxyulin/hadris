@@ -1473,6 +1473,13 @@ These behaviours changed too:
   keeps those bytes until it is written again.
 - `Session::open` fails with `Corrupt` on a damaged Rock Ridge entry instead
   of reading the file as empty.
+- ISO images can hold more than 65,535 directories, as long as those after
+  the first 65,535 hold none. Beyond that, planning fails with
+  `hadris_iso::Detail::DirectoryCount`.
+- `UdfFs` reads the symlink targets macOS `hdiutil makehybrid` stores as plain
+  text. They failed with `Corrupt`, which stopped extraction.
+- `hadris iso verify` reports unreadable Rock Ridge entries without
+  `--strict`.
 - Rock Ridge images can hold files whose shortened names collide at any name
   length. Some lengths failed with "invalid directory record".
 - `hadris fat create` and `extract` use local time for FAT12/16/32, as other
