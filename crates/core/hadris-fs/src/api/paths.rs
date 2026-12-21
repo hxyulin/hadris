@@ -198,6 +198,9 @@ async fn posix<F: FileSystem + ?Sized>(
         let len = pins.fs.readlink(child, &mut buf[..room]).await?.len();
         pins.child = None;
         pins.fs.forget(child, 1);
+        if len == 0 {
+            return Err(ErrorKind::NotFound.into());
+        }
         let start = room - len;
         buf.copy_within(..len, start);
         if sep == 1 {

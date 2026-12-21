@@ -172,7 +172,12 @@ impl<'a> ContentReader<'a> {
                 same_mode(true)?;
                 let file = self.file.as_mut().ok_or_else(|| PathError::new(ErrorKind::InvalidHandle, "the host file is not open"))?;
                 file.seek(std::io::SeekFrom::Start(offset))
-                    .and_then(|_| file.read(buf))
+                    .and_then(|_| loop {
+                        match file.read(buf) {
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                            read => break read,
+                        }
+                    })
                     .map_err(|err| host_error(err, path))
             }
             #[cfg(feature = "sync")]

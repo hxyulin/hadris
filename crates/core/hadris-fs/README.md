@@ -84,7 +84,7 @@ for entry in vol.walk("/")? {
 
 `Volume` also has `read`, `write` and `exists` as in `std::fs`, and `walk`,
 which yields every entry below a directory with its path and stops at a
-directory loop. `open_node` opens an entry a listing returned without a path,
+directory it already entered. `open_node` opens an entry a listing returned without a path,
 pinning it by a lookup of its name, and `OpenOptions::with_attr` gives a
 created file its initial attributes. `File` has `read_at`, `write_at` and
 `set_attr`.

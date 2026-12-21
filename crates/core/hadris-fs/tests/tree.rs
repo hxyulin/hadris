@@ -257,3 +257,14 @@ fn read_tree_fails_at_an_entry_listed_as_damaged() {
         assert_eq!(vol.into_inner().ok().unwrap().open_nodes(), 1);
     }
 }
+
+#[test]
+fn read_tree_refuses_a_directory_with_two_names() {
+    let mut fs = fixture();
+    fs.alias("/", "zz", "/etc");
+    let vol = Volume::new(fs);
+    let err = read_tree(&vol, "/").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert_eq!(err.path(), Some(&b"/zz"[..]));
+    assert_eq!(vol.into_inner().ok().unwrap().open_nodes(), 1);
+}

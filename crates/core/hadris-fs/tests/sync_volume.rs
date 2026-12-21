@@ -591,3 +591,18 @@ fn create_dir_all_resolves_symlink_components() {
     );
     assert_eq!(open_nodes(vol), 1);
 }
+
+#[test]
+fn an_empty_symlink_target_is_not_found() {
+    let mut fs = fixture();
+    fs.add("/", "secret", FileType::File, b"root");
+    fs.add("/etc", "empty", FileType::Symlink, b"");
+    fs.add("/etc", "secret", FileType::File, b"etc");
+    for path in ["/etc/empty", "/etc/empty/", "/etc/empty/secret"] {
+        let err = fs.resolve(path.as_bytes(), Resolve::Follow).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{path}");
+    }
+    let link = fs.resolve(b"/etc/empty", Resolve::NoFollow).unwrap();
+    fs.forget(link, 1);
+    assert_eq!(fs.open_nodes(), 1);
+}
