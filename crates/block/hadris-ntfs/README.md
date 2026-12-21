@@ -14,6 +14,13 @@ work on it.
 geometry and serial number without device I/O. Both modes return the same
 type. The existing geometry getters remain available.
 
+```toml
+[dependencies]
+hadris-ntfs = "~3.0.0"
+hadris-fs = "3.0.0"
+hadris-storage = "3.0.0"
+```
+
 ```rust,no_run
 use std::io::Read;
 
@@ -28,7 +35,7 @@ for entry in vol.read_dir("/")? {
 }
 let mut data = Vec::new();
 vol.open("/docs/readme.txt", OpenOptions::new().read())?.read_to_end(&mut data)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## Supported scope

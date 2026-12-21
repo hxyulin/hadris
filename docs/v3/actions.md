@@ -122,7 +122,7 @@ Each action has a stable ID. A conformance test in hadris-tests covers each ID. 
 | FILE-READ-07 | Read ISO interleaved files (file unit size, gap) and files that span volumes of a multi-volume set | extra | - | - | Y | - | - | insp | no: obsolete. They must fail with a clear Unsupported, never return garbage |
 | FILE-READ-08 | Read CD-ROM XA Mode 2 Form 2 files (Video CD) | extra | - | - | Y | - | - | insp | no: needs 2336/2352-byte sectors (IO-RAW2352-01) |
 | FILE-WRITE-01 | Write at an offset inside a file, overwriting data in place | core | Y | Y | - | Y (rw) | - | all | 3.0 |
-| FILE-WRITE-02 | Write past the end of the file: the gap reads back as zeros (FAT writes zeros; exFAT may leave the gap past ValidDataLength) | core | Y | Y | - | Y (rw) | - | all | 3.0 |
+| FILE-WRITE-02 | Write past the end of the file: the gap reads back as zeros (FAT writes zeros; exFAT may leave the gap past ValidDataLength, zeroing only the rest of its sector) | core | Y | Y | - | Y (rw) | - | all | 3.0 |
 | FILE-WRITE-03 | Append mode: every write goes to the current end, even with two handles open on the same node | core | Y | Y | - | Y (rw) | Y (stream append) | emb, host | 3.0: data loggers |
 | FILE-WRITE-04 | Grow a FAT file to exactly 4 GiB - 1 bytes; one more byte gives FileTooLarge and changes nothing | core | Y | - | - | - | Y (newc limit) | emb, host | 3.0: edge of the format |
 | FILE-TRUNC-01 | Shrink a file with set_len and free the clusters (including the whole chain when shrinking to 0; the first cluster field is cleared) | core | Y | Y | - | Y (rw) | - | all | 3.0 |

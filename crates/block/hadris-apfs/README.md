@@ -32,6 +32,14 @@ selection. The unified CLI provides `hadris apfs` commands.
 Enable `hadris`'s `unstable-apfs-encryption` feature for password unlocking through its
 native re-export. Ordinary format detection does not enable crypto dependencies.
 
+```toml
+[dependencies]
+hadris-apfs = "~3.0.0"
+hadris-fs = "3.0.0"
+hadris-io = "3.0.0"
+hadris-storage = "3.0.0"
+```
+
 ```rust,no_run
 use hadris_apfs::sync::ApfsFs;
 use hadris_fs::{MountOptions, OpenOptions};
@@ -46,7 +54,7 @@ for entry in volume.read_dir("/")? {
 }
 let mut contents = Vec::new();
 volume.open("/notes.txt", OpenOptions::new().read())?.read_to_end(&mut contents)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 The [V3 use cases](../../../docs/apfs-v3-use-cases.md) explain how inspection,
@@ -306,7 +314,7 @@ for volume in container.volume_superblocks(&latest)? {
         println!("{}: {} bytes", volume.name()?, data.len());
     }
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
+Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 The image must start with the APFS container. For a whole-disk image, open the

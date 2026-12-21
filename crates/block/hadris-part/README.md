@@ -35,25 +35,30 @@ and GUIDs are never generated behind your back: constructors take them, and
 
 ### Reading a disk and opening a partition
 
+```toml
+[dependencies]
+hadris-part = "3.0.0"
+hadris-storage = "3.0.0"
+```
+
 ```rust,no_run
 use hadris_part::sync::{open, read};
 use hadris_part::PartitionKind;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let mut disk = hadris_storage::host::FileDevice::open("disk.img")?;
-let table = read(&mut disk)?;
-for p in table.partitions() {
-    let name = p.name().map(|n| n.to_string()).unwrap_or_default();
-    println!("#{} {} blocks at {} {:?} {name}", p.slot(), p.len(), p.start(), p.kind());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut disk = hadris_storage::host::FileDevice::open("disk.img")?;
+    let table = read(&mut disk)?;
+    for p in table.partitions() {
+        let name = p.name().map(|n| n.to_string()).unwrap_or_default();
+        println!("#{} {} blocks at {} {:?} {name}", p.slot(), p.len(), p.start(), p.kind());
+    }
+    let esp = table
+        .partitions()
+        .find(|p| p.kind() == PartitionKind::Gpt(hadris_part::gpt::types::EFI_SYSTEM))
+        .expect("an EFI system partition");
+    let esp_device = open(&mut disk, &esp)?; // a hadris_storage Partition
+    Ok(())
 }
-let esp = table
-    .partitions()
-    .find(|p| p.kind() == PartitionKind::Gpt(hadris_part::gpt::types::EFI_SYSTEM))
-    .expect("an EFI system partition");
-let esp_device = open(&mut disk, &esp)?; // a hadris_storage Partition
-# let _ = esp_device;
-# Ok(())
-# }
 ```
 
 `Partition::slot` is the entry's slot in its table: the GPT entry index, or the
@@ -66,19 +71,18 @@ MBR slot (0 to 3, logicals from 4). `Disk::partition(slot)` and the `Gpt` and
 use hadris_part::gpt::types;
 use hadris_part::{Alignment, DiskLayout, Guid, PartitionSpec, Size};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let file = std::fs::File::options().read(true).write(true).open("disk.img")?;
-let mut disk = hadris_storage::host::FileDevice::new(file)?;
-let layout = DiskLayout::gpt(Guid::random())
-    .with_alignment(Alignment::MiB1)
-    .partition(PartitionSpec::new(types::EFI_SYSTEM, Size::MiB(100)).with_name("EFI"))
-    .partition(PartitionSpec::new(types::LINUX_FILESYSTEM, Size::Remaining));
-let table = hadris_part::sync::create(&mut disk, &layout)?;
-let esp = hadris_part::sync::open(&mut disk, &table.partition(0).unwrap())?;
-// hadris_fat::sync::format(&mut esp, &hadris_fat::FatOptions::new())?;
-# let _ = esp;
-# Ok(())
-# }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::fs::File::options().read(true).write(true).open("disk.img")?;
+    let mut disk = hadris_storage::host::FileDevice::new(file)?;
+    let layout = DiskLayout::gpt(Guid::random())
+        .with_alignment(Alignment::MiB1)
+        .partition(PartitionSpec::new(types::EFI_SYSTEM, Size::MiB(100)).with_name("EFI"))
+        .partition(PartitionSpec::new(types::LINUX_FILESYSTEM, Size::Remaining));
+    let table = hadris_part::sync::create(&mut disk, &layout)?;
+    let esp = hadris_part::sync::open(&mut disk, &table.partition(0).unwrap())?;
+    // hadris_fat::sync::format(&mut esp, &hadris_fat::FatOptions::new())?;
+    Ok(())
+}
 ```
 
 ### Editing a table
@@ -98,22 +102,22 @@ rebuilds its MBR with the same mirrors.
 use hadris_part::sync::{read, write};
 use hadris_part::{GptEntry, Guid, PartitionTable};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let file = std::fs::File::options().read(true).write(true).open("disk.img")?;
-let mut dev = hadris_storage::host::FileDevice::new(file)?;
-let mut disk = read(&mut dev)?;
-if let PartitionTable::Gpt(gpt) = disk.table_mut() {
-    gpt.resize(1, 409_600)?;
-    gpt.add(GptEntry::new(
-        hadris_part::gpt::types::LINUX_SWAP,
-        Guid::random(),
-        2_000_000,
-        1_048_576,
-    ))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::fs::File::options().read(true).write(true).open("disk.img")?;
+    let mut dev = hadris_storage::host::FileDevice::new(file)?;
+    let mut disk = read(&mut dev)?;
+    if let PartitionTable::Gpt(gpt) = disk.table_mut() {
+        gpt.resize(1, 409_600)?;
+        gpt.add(GptEntry::new(
+            hadris_part::gpt::types::LINUX_SWAP,
+            Guid::random(),
+            2_000_000,
+            1_048_576,
+        ))?;
+    }
+    write(&mut dev, &disk)?;
+    Ok(())
 }
-write(&mut dev, &disk)?;
-# Ok(())
-# }
 ```
 
 ### Without an allocator

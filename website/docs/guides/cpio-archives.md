@@ -57,22 +57,22 @@ the returned stream. `into_inner()` discards it.
 ## Read a file payload
 
 ```rust,no_run
-# use hadris::cpio::sync::CpioReader;
-# use hadris::io::StdIo;
-# use hadris::io::sync::Read;
-# use std::{fs::File, io::BufReader};
-# fn run() -> Result<(), Box<dyn std::error::Error>> {
-let mut archive = CpioReader::new(StdIo::new(BufReader::new(File::open("archive.cpio")?)));
-while let Some(mut entry) = archive.next_entry()? {
-    if entry.path() == b"etc/hostname" {
-        let mut bytes = vec![0; entry.len() as usize];
-        entry.read_exact(&mut bytes)?;
-        println!("{}", String::from_utf8_lossy(&bytes));
-        break;
+use hadris::cpio::sync::CpioReader;
+use hadris::io::StdIo;
+use hadris::io::sync::Read;
+use std::{fs::File, io::BufReader};
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut archive = CpioReader::new(StdIo::new(BufReader::new(File::open("archive.cpio")?)));
+    while let Some(mut entry) = archive.next_entry()? {
+        if entry.path() == b"etc/hostname" {
+            let mut bytes = vec![0; entry.len() as usize];
+            entry.read_exact(&mut bytes)?;
+            println!("{}", String::from_utf8_lossy(&bytes));
+            break;
+        }
     }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 ## Create an archive
