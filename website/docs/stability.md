@@ -4,12 +4,12 @@ title: Stability and compatibility
 
 # Stability and compatibility
 
-These pages document Hadris 3.0.0-rc.5, the current release candidate of
-the V3 API.
-Hadris 2.5.0 is the current stable release of V2, whose source is retained at the
-[`v2.5.0` tag](https://github.com/hxyulin/hadris/tree/v2.5.0).
-See [installation](./getting-started.md) for the release candidate.
-Archived V2 pages are available in the version selector. Released stable APIs follow Semantic Versioning: within a major series,
+These pages document Hadris 3.0.0, the first stable release of the V3 API.
+The last V2 release is 2.5.0, whose source is retained at the
+[`v2.5.0` tag](https://github.com/hxyulin/hadris/tree/v2.5.0) and whose pages
+are in the version selector. See [installation](./getting-started.md).
+
+Released stable APIs follow Semantic Versioning: within a major series,
 breaking changes require a new major version, minor releases add
 backward-compatible functionality, and patch releases carry correctness
 fixes, interoperability qualification, and documentation.
@@ -56,6 +56,8 @@ trait, but their native APIs may still change.
 - New format support and additive APIs may arrive in minor releases. Traits
   that users implement grow only through methods with default bodies.
 - Correctness and interoperability fixes may arrive in patch releases.
+- The minimum supported Rust version is 1.89. A minor release may raise it,
+  and a patch release never does.
 - APIs behind an `unstable-*` feature are outside semver and can change in
   any release before they are declared stable. No other feature changes
   what an item does.

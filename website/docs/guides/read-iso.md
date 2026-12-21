@@ -6,7 +6,7 @@ title: Read ISO images
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["std", "sync", "iso"]
 ```

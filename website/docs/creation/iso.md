@@ -14,7 +14,7 @@ block device, in the sync and `Send` async APIs.
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["std", "sync", "write", "iso"]
 ```

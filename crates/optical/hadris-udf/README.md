@@ -24,8 +24,8 @@ DVD-Video, Blu-ray and many large removable drives.
 
 ```toml
 [dependencies]
-hadris-udf = "3.0.0-rc.5"
-hadris-fs = { version = "3.0.0-rc.5", features = ["std", "sync"] }
+hadris-udf = "3.0.0"
+hadris-fs = { version = "3.0.0", features = ["std", "sync"] }
 ```
 
 ```rust,no_run
@@ -224,7 +224,7 @@ both capabilities; the reader still works without an allocator.
 
 - [Read and extract UDF](https://hxyulin.github.io/hadris/guides/read-udf)
 - [Create UDF filesystems](https://hxyulin.github.io/hadris/creation/udf)
-- [API reference](https://docs.rs/hadris-udf/3.0.0-rc.5)
+- [API reference](https://docs.rs/hadris-udf/3.0.0)
 
 ## License
 

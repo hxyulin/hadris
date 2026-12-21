@@ -2,7 +2,7 @@
 title: Migrate from 2.x
 ---
 
-# Migrate from 2.x to 3.0.0-rc.5
+# Migrate from 2.x to 3.0.0
 
 This page gives the implementation order for a 2.4/2.5 application. The
 [full migration guide and symbol tables](https://github.com/hxyulin/hadris/blob/main/docs/hadris-3.0.0-migration.md)
@@ -10,14 +10,14 @@ cover individual replacements, CLI flags and APFS additions in 2.5.
 
 ## Select one dependency
 
-Follow the [installation recipe](./getting-started.md#get-the-release-candidate).
+Follow the [installation recipe](./getting-started.md#install).
 The umbrella reaches the same native APIs as individual format crates, including
 `hadris::fat`, `hadris::iso`, `hadris::fs`, `hadris::storage` and `hadris::io`.
 A known FAT image needs only `std`, `sync` and `fat`; add `write` for formatting.
 
-Select `3.0.0-rc.5` explicitly in Cargo dependencies. Disable default features when
-selecting formats or targeting `no_std`; do so for every direct Hadris dependency
-if individual crates are used, because Cargo unifies their features.
+Disable default features when selecting formats or targeting `no_std`. Do so for
+every direct Hadris dependency if you use individual crates, because Cargo
+unifies their features.
 
 ## Replace storage, then filesystem calls
 

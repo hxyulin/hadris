@@ -6,14 +6,13 @@ enabled format driver, with detection and opening of unknown images.
 
 ```toml
 [dependencies.hadris]
-version = "3.0.0-rc.5"
+version = "3.0.0"
 default-features = false
 features = ["std", "sync", "fat"]
 ```
 
-Specify the prerelease version explicitly; `version = "3"` does not select a
-release candidate. Disable the defaults and select only the formats and I/O
-mode an application needs.
+Disable the defaults and select only the formats and I/O mode an application
+needs.
 
 - `hadris::io`, `hadris::storage` and `hadris::fs`: portable I/O traits,
   block devices with caching and partition windows, and the shared
@@ -57,7 +56,7 @@ managed separately.
 
 - [Hadris documentation](https://hxyulin.github.io/hadris/)
 - [Choosing a crate](https://hxyulin.github.io/hadris/crates)
-- [API reference](https://docs.rs/hadris/3.0.0-rc.5)
+- [API reference](https://docs.rs/hadris/3.0.0)
 - [Project README](../../../README.md) and [changelog](../../../CHANGELOG.md)
 - [Migration guide from 2.x](../../../docs/hadris-3.0.0-migration.md)
 

@@ -312,6 +312,8 @@ platform, mode and `tracing` features forward to the crates below.
   follows semver from its next major.
 - Everything an `unstable-*` feature adds is outside semver and may change in
   any release. Users who enable one pin `hadris` with `=` or `~`.
+- A minor release may raise the minimum supported Rust version. A patch
+  release never does.
 - Removing a feature is a breaking change, so new features are added only
   when they gate whole items users can opt out of.
 
