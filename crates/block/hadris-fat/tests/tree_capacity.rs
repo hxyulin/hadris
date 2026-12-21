@@ -295,7 +295,8 @@ macro_rules! flush_cases {
                 }
                 let (one, many) = flushes.split_at(4);
                 assert_eq!(one, many, "flushes grow with the tree");
-                assert!(many.iter().all(|&count| count <= 4), "{many:?}");
+                // The format, the final sync, and two for the dirty marker FAT12 lacks.
+                assert_eq!(many, [2, 4, 4, 4]);
             });
         }
     };
