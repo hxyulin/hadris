@@ -15,6 +15,7 @@
 //! [`ChainPos`], [`DirStart`] and [`DirWalk`].
 
 use hadris_fs::ErrorKind;
+use hadris_storage::ByteCursor;
 
 use crate::boot::{Geometry, RootLocation};
 use crate::chain::ChainGuard;
@@ -47,6 +48,14 @@ impl<const N: usize> BlockBuf<[u8; N]> {
             cached: None,
             data: [0; N],
         })
+    }
+}
+
+impl<B: ?Sized> BlockBuf<B> {
+    /// The device block holding byte `offset`, and the offset within it.
+    pub(crate) fn locate(&self, offset: u64) -> (u64, usize) {
+        let (index, part) = ByteCursor::new(offset, self.size).take(1, self.size, 1);
+        (index.get(), part.start)
     }
 }
 

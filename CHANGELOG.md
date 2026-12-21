@@ -8,6 +8,12 @@ Each published package owns its version and may be released independently.
 
 ## [Unreleased]
 
+### Changed
+
+- **hadris-fat, hadris-storage:** Embedded FAT and exFAT binaries no longer
+  link a 64-bit division routine for block arithmetic, which saves 0.6 to
+  1.1 KB of flash.
+
 ## [3.0.0] - 2026-12-21
 
 The first stable release of the 3.0 API, described here against 2.5.0. It is a
