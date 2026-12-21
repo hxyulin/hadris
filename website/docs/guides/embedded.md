@@ -107,26 +107,26 @@ them with `scripts/firmware-size.py` at `opt-level = "s"` with fat LTO:
 - `exfat`: the exFAT reader. It reads the label and free space, lists the
   root and reads a file.
 
-Measured on 2026-09-26 with `nightly-2026-09-04`. Sizes are in bytes and
+Measured on 2026-12-22 with `nightly-2026-09-04`. Sizes are in bytes and
 exclude the device driver:
 
 | Target | Session | Flash | Driver state | Mount stack | Worst stack |
 |---|---|---|---|---|---|
-| thumbv6m-none-eabi (Cortex-M0+) | fat-log | 40268 | 936 | 1944 | 4632 |
-| | fat | 45216 | 936 | 1944 | 4608 |
-| | fat-unicode | 47288 | 936 | 1944 | 4608 |
-| | fat-async | 68728 | 936 | - | 11432 |
-| | exfat | 13828 | 1016 | 1952 | 4440 |
-| thumbv7em-none-eabihf (Cortex-M4F, M7) | fat-log | 39940 | 936 | 1880 | 4408 |
-| | fat | 44824 | 936 | 1880 | 4384 |
-| | fat-unicode | 46908 | 936 | 1880 | 4384 |
-| | fat-async | 63848 | 936 | - | 10720 |
-| | exfat | 13680 | 1016 | 1864 | 4312 |
-| riscv32imc-unknown-none-elf (ESP32-C3 class) | fat-log | 46624 | 936 | 1856 | 4288 |
-| | fat | 53530 | 936 | 1856 | 4304 |
-| | fat-unicode | 55648 | 936 | 1856 | 4304 |
-| | fat-async | 73748 | 936 | - | 10624 |
-| | exfat | 15994 | 1016 | 1856 | 4288 |
+| thumbv6m-none-eabi (Cortex-M0+) | fat-log | 45300 | 1088 | 1960 | 4960 |
+| | fat | 50516 | 1088 | 1960 | 4920 |
+| | fat-unicode | 52592 | 1088 | 1960 | 4920 |
+| | fat-async | 94408 | 1088 | - | 13728 |
+| | exfat | 13908 | 1016 | 1960 | 4448 |
+| thumbv7em-none-eabihf (Cortex-M4F, M7) | fat-log | 44290 | 1088 | 1896 | 4776 |
+| | fat | 49750 | 1088 | 1896 | 4752 |
+| | fat-unicode | 51840 | 1088 | 1896 | 4752 |
+| | fat-async | 91056 | 1088 | - | 12944 |
+| | exfat | 13646 | 1016 | 1872 | 4320 |
+| riscv32imc-unknown-none-elf (ESP32-C3 class) | fat-log | 53712 | 1088 | 1888 | 4624 |
+| | fat | 60836 | 1088 | 1888 | 4624 |
+| | fat-unicode | 62954 | 1088 | 1888 | 4624 |
+| | fat-async | 104494 | 1088 | - | 12752 |
+| | exfat | 16024 | 1016 | 1856 | 4304 |
 
 - **Flash** is text, rodata and data of the whole image, which is the
   session and the driver.
@@ -148,13 +148,14 @@ What fits, going by the thumbv6m and thumbv7em rows:
 | Part | Fits |
 |---|---|
 | Cortex-M0+, 32 KB flash | The exFAT reader, not FAT |
-| Cortex-M0+, 64 KB flash, 8 KB RAM | Sync FAT read and write, with about 3.5 KB of RAM left beside the worst stack |
+| Cortex-M0+, 64 KB flash, 8 KB RAM | Sync FAT read and write, with about 3.2 KB of RAM left beside the worst stack |
 | Cortex-M4F, 256 KB flash, 64 KB RAM | Sync or async FAT and the exFAT reader together |
 
 CI fails when a mount stack reaches 2 KB or driver state reaches 2 KB
 (NF-STACK-01 in `docs/v3/actions.md`), when a Hadris stack frame exceeds
 1 KB (NF-STACK-02), or when the `fat-log` flash on thumbv7em grows past its
-44 KB ceiling. The 20 KB flash target of NF-FLASH-01 is a goal for 3.x,
+44 KB ceiling. It also fails when a flash size in the table above is more than
+5% off. The 20 KB flash target of NF-FLASH-01 is a goal for 3.x,
 not a 3.0 requirement.
 
 To measure locally:

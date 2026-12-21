@@ -20,26 +20,27 @@ const UNKNOWN_FREE: u32 = u32::MAX;
 
 /// Whether the entries of `a` and `b` lie in one device block of every FAT
 /// copy written.
-fn same_fat_block(fat: &Fat, size: u64, a: u32, b: u32) -> bool {
+fn same_fat_block(fat: &Fat, block: &BlockBuf, a: u32, b: u32) -> bool {
     let geo = &fat.geo;
     let kind = geo.kind();
     (0..geo.copies()).all(|step| {
         let base = geo.fat_copy(geo.active_fat() ^ step);
         let a = base + kind.entry_offset(a);
         let b = base + kind.entry_offset(b);
-        a / size == b / size
-            && (a + kind.entry_len() as u64 - 1) / size == a / size
-            && (b + kind.entry_len() as u64 - 1) / size == b / size
+        let index = |at| block.locate(at).0;
+        index(a) == index(b)
+            && index(a + kind.entry_len() as u64 - 1) == index(a)
+            && index(b + kind.entry_len() as u64 - 1) == index(b)
     })
 }
 
 /// The first cluster whose entry lies in the active copy's device block
 /// holding the entry of `cluster`.
-fn block_base(fat: &Fat, size: u64, cluster: u32) -> u32 {
+fn block_base(fat: &Fat, block: &BlockBuf, cluster: u32) -> u32 {
     let geo = &fat.geo;
     let base = geo.fat_copy(geo.active_fat());
     let at = base + geo.kind().entry_offset(cluster);
-    let start = (at / size * size).saturating_sub(base);
+    let start = (at - block.locate(at).1 as u64).saturating_sub(base);
     (start / geo.kind().entry_len() as u64) as u32
 }
 
@@ -190,8 +191,7 @@ async fn write_clean_bit<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, fat:
     let mask = (kind.clean_bit() >> (byte * 8)) as u8;
     for step in 0..fat.geo.copies() {
         let at = fat.geo.fat_copy(fat.geo.active_fat() ^ step) + kind.entry_offset(1) + byte as u64;
-        let index = at / block.size as u64;
-        let within = (at % block.size as u64) as usize;
+        let (index, within) = block.locate(at);
         load(dev, block, index).await?;
         let before = block.contents()[within];
         let after = if clean { before | mask } else { before & !mask };
@@ -344,7 +344,7 @@ async fn put_entry<D: BlockDevice>(
     let at = fat.geo.fat_copy(copy) + kind.entry_offset(cluster);
     let mut bytes = [0u8; 4];
     read_bytes(dev, block, at, &mut bytes[..len]).await?;
-    let split = step == 0 && at % block.size as u64 + len as u64 > block.size as u64;
+    let split = step == 0 && block.locate(at).1 + len > block.size;
     let was_free = fat.split.filter(|&(pending, _, _)| pending == cluster)
         .map_or_else(|| kind.decode(cluster as u64, &bytes) & kind.mask() == 0, |(_, _, free)| free);
     kind.encode(cluster as u64, value, &mut bytes);
@@ -492,7 +492,7 @@ pub async fn allocate_after<D: BlockDevice>(
     let cluster = order.at(step);
     held.head = cluster;
     let end = fat.geo.kind().end_of_chain();
-    if same_fat_block(fat, block.size as u64, tail, cluster) {
+    if same_fat_block(fat, block, tail, cluster) {
         let mut group = ClusterGroup::new(cluster);
         group.add(cluster);
         patch(dev, block, fat, &group, Some(end), Some(tail)).await?;
@@ -604,7 +604,6 @@ async fn allocate_run_inner<D: BlockDevice>(
 ) -> FsResult<u32, D::Error> {
     let (order, last) = find_free(dev, block, fat, count).await?;
     let kind = fat.geo.kind();
-    let size = block.size as u64;
     let end = kind.end_of_chain();
     let mut head = end;
     let mut top = last + 1;
@@ -612,7 +611,7 @@ async fn allocate_run_inner<D: BlockDevice>(
     let mut linked = false;
     while top > 0 {
         let high = order.at(top - 1);
-        if !same_fat_block(fat, size, high, high) {
+        if !same_fat_block(fat, block, high, high) {
             if get(dev, block, fat, high).await? & kind.mask() == 0 {
                 if let Some(held) = held.as_deref_mut() {
                     held.head = if head == end { 0 } else { head };
@@ -632,7 +631,7 @@ async fn allocate_run_inner<D: BlockDevice>(
         let mut group = ClusterGroup::new(high.saturating_sub(ClusterGroup::SPAN - 1));
         while top > 0 {
             let cluster = order.at(top - 1);
-            if cluster > high || !group.spans(cluster) || !same_fat_block(fat, size, cluster, high) {
+            if cluster > high || !group.spans(cluster) || !same_fat_block(fat, block, cluster, high) {
                 break;
             }
             let free = get(dev, block, fat, cluster).await? & kind.mask() == 0;
@@ -644,7 +643,7 @@ async fn allocate_run_inner<D: BlockDevice>(
         if group.count == 0 {
             continue;
         }
-        let link = tail.filter(|&tail| left == group.count && same_fat_block(fat, size, tail, group.lowest()));
+        let link = tail.filter(|&tail| left == group.count && same_fat_block(fat, block, tail, group.lowest()));
         if let Some(held) = held.as_deref_mut() {
             held.head = if head == end { 0 } else { head };
             held.extra = group.lowest();
@@ -701,10 +700,9 @@ pub async fn free_chain<D: BlockDevice>(
             }
         }
     }
-    let size = block.size as u64;
     loop {
         let start = cluster;
-        let base = block_base(fat, size, cluster);
+        let base = block_base(fat, block, cluster);
         let mut group = ClusterGroup::new(base);
         let next = loop {
             if group.has(cluster) {
@@ -715,7 +713,7 @@ pub async fn free_chain<D: BlockDevice>(
                 group.add(cluster);
             }
             match next {
-                Ok(Some(next)) if next >= base && same_fat_block(fat, size, cluster, next) => cluster = next,
+                Ok(Some(next)) if next >= base && same_fat_block(fat, block, cluster, next) => cluster = next,
                 other => break other,
             }
         };
@@ -766,7 +764,7 @@ async fn patch<D: BlockDevice>(
     }
     for step in 0..copies {
         let base = fat.geo.fat_copy(fat.geo.active_fat() ^ step);
-        let index = (base + kind.entry_offset(group.lowest())) / size;
+        let (index, _) = block.locate(base + kind.entry_offset(group.lowest()));
         load(dev, block, index).await?;
         let data = block.contents_mut();
         let mut value = chain.unwrap_or(0);
@@ -890,9 +888,8 @@ pub async fn slot_offset<D: BlockDevice>(
 /// Returns [`ErrorKind::InvalidInput`] if the slot crosses a block boundary, or propagates
 /// the device error loading its block.
 pub async fn read_slot<D: BlockDevice>(dev: &mut D, block: &mut BlockBuf, offset: u64) -> FsResult<Slot, D::Error> {
-    let size = block.size as u64;
-    load(dev, block, offset / size).await?;
-    let at = (offset % size) as usize;
+    let (index, at) = block.locate(offset);
+    load(dev, block, index).await?;
     let raw = block
         .contents()
         .get(at..at + ENTRY_SIZE)

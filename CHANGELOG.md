@@ -17,6 +17,9 @@ Each published package owns its version and may be released independently.
   642 ms on an Apple SSD. A crash of the machine while writing can leave a
   corrupt image rather than a partial one, so write it again. Mounts keep the
   `Durability::Ordered` default.
+- **hadris-fat, hadris-storage:** Embedded FAT and exFAT binaries no longer
+  link a 64-bit division routine for block arithmetic, which saves 0.6 to
+  1.1 KB of flash.
 
 ## [3.0.0] - 2026-12-21
 

@@ -10,9 +10,25 @@ pub struct ByteCursor {
 impl ByteCursor {
     /// Starts at `offset` using a nonzero block size.
     pub fn new(offset: u64, size: usize) -> Self {
+        if size.is_power_of_two() {
+            return Self {
+                index: offset >> size.trailing_zeros(),
+                within: offset as usize & (size - 1),
+            };
+        }
+        // `/` would link a 64-bit division routine into 32-bit firmware, for
+        // sizes that no `BlockSize` has.
+        let (mut index, mut within) = (0, 0);
+        for bit in (0..u64::BITS).rev() {
+            within = within << 1 | (offset >> bit) & 1;
+            if within >= size as u64 {
+                within -= size as u64;
+                index |= 1 << bit;
+            }
+        }
         Self {
-            index: offset / size as u64,
-            within: (offset % size as u64) as usize,
+            index,
+            within: within as usize,
         }
     }
 

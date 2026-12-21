@@ -18,7 +18,8 @@ With --check, fails when a budget of docs/v3/actions.md is exceeded:
 NF-STACK-01 (mount under 2 KB of stack, driver state under 2 KB) and
 NF-STACK-02 (no frame over 1 KB in Hadris code), or when the FAT logger's flash on thumbv7em grows past
 FLASH_CEILING. NF-FLASH-01's 20 KB target is a tracked goal, not a 3.0
-requirement; the ceiling only guards against growth.
+requirement; the ceiling only guards against growth. It also fails when a
+flash size in the embedded guide is more than GUIDE_TOLERANCE off.
 """
 
 import os
@@ -38,9 +39,11 @@ FLASH_CEILING = 44 * 1024
 MOUNT_LIMIT = 2048
 STATE_LIMIT = 2048
 FRAME_LIMIT = 1024
+GUIDE_TOLERANCE = 0.05
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET_DIR = ROOT / "target" / "firmware"
+GUIDE = ROOT / "website" / "docs" / "guides" / "embedded.md"
 
 
 def run(args, **kwargs):
@@ -227,11 +230,23 @@ def measure(path):
     }
 
 
+def documented():
+    """Flash by target and session from the embedded guide's table."""
+    out, target = {}, None
+    for line in GUIDE.read_text().splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) == 6 and cells[1] in BINS:
+            target = cells[0].split(" ")[0] or target
+            out[target, cells[1]] = int(cells[2])
+    return out
+
+
 def main():
     args = sys.argv[1:]
     check = "--check" in args
     targets = [a for a in args if a != "--check"] or TARGETS
     rows, failures, open_items, notes = [], [], [], set()
+    guide = documented()
     for target in targets:
         state = build(target)
         for name in BINS:
@@ -245,6 +260,9 @@ def main():
                 f"| {r['frame'][0]} |"
             )
             notes.update(r["unknown"])
+            listed = guide.get((target, name))
+            if listed is None or abs(total - listed) > listed * GUIDE_TOLERANCE:
+                failures.append(f"{target} {name}: flash {total}, but {GUIDE.relative_to(ROOT)} says {listed}: update its table")
             if r["recursive"]:
                 failures.append(f"{target} {name}: recursion through {', '.join(r['recursive'])}")
             if state[name] is None or state[name] >= STATE_LIMIT:

@@ -36,6 +36,7 @@ jobs:
     # commit covers everything, not only the paths that push changed.
     outputs:
       rust: ${{ github.event_name == 'push' || steps.scope.outputs.rust == 'true' }}
+      firmware_guide: ${{ github.event_name == 'push' || steps.scope.outputs.firmware_guide == 'true' }}
       suite: ${{ github.event_name == 'push' || steps.scope.outputs.suite == 'true' }}
       native: ${{ github.event_name == 'push' || steps.scope.outputs.native == 'true' }}
       spec: ${{ github.event_name == 'push' || steps.scope.outputs.spec == 'true' }}
@@ -70,6 +71,8 @@ jobs:
               - 'scripts/{ci-features.json,check-features.py,check-targets.sh,firmware-size.py}'
               - '.github/workflows/rust.yml'
               - '!**/README.md'
+            firmware_guide:
+              - 'website/docs/guides/embedded.md'
             async_contract:
               - 'crates/core/{hadris,hadris-io,hadris-storage,hadris-fs,hadris-macros}/**'
               - 'crates/optical/{hadris-iso,hadris-iso-raw,hadris-udf,hadris-udf-raw}/**'
@@ -314,7 +317,7 @@ jobs:
 
   firmware-size:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.firmware_guide == 'true'
     name: Embedded flash and stack
     runs-on: ubuntu-latest
     timeout-minutes: 30
