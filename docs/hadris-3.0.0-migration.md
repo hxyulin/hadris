@@ -474,7 +474,7 @@ Common V2 calls:
 | `rename` | `vol.rename(from, to)` (replaces an existing target); `fs.rename(.., RenameMode)` |
 | `truncate`, `set_times`, `set_attributes` | `File::set_len`, `vol.set_attr(path, &SetAttr)`; `fs.truncate`, `fs.setattr` |
 | `flush()`, `sync()` | `fs.sync()` or `vol.lock()?.sync()`; `File::sync_all()` for one file |
-| `into_inner()` | `unmount()` (syncs) or `into_inner()`; on a volume, first `vol.into_inner().map_err(\|_| "volume still in use")?`, which gives the volume back while clones or handles of it exist |
+| `into_inner()` | `unmount()` (syncs) or `into_inner()`; on a volume, first `vol.into_inner()`, which returns the driver, or the volume itself as the error while clones or handles of it exist |
 | `volume_info()`, `fat_type()`, `read_root_label()` | `fs.info()` (`Geometry`: `kind()`, `volume_serial()`, `cluster_size()`), `fs.label(&mut buf)` |
 | `set_root_label` | `fs.set_label(Some(VolumeLabel::new("DATA")?))` |
 | `read_status_flags()` | `fs.was_dirty()` |
@@ -1470,7 +1470,8 @@ These behaviours changed too:
 - A path through a symlink with an empty target fails with `NotFound`.
 - `ExFatFs` zeroes the rest of the sector a file's data ends in when the file
   is longer. macOS showed what the disk held there before. A file rc.5 wrote
-  keeps those bytes until it is written again.
+  keeps those bytes until a write makes it longer or goes past the data already
+  written.
 - `Session::open` fails with `Corrupt` on a damaged Rock Ridge entry instead
   of reading the file as empty.
 - ISO images can hold more than 65,535 directories, as long as those after
@@ -1484,7 +1485,8 @@ These behaviours changed too:
   length. Some lengths failed with "invalid directory record".
 - `hadris fat create` and `extract` use local time for FAT12/16/32, as other
   systems and `hadris extract` do. With `SOURCE_DATE_EPOCH` set, `create` uses
-  UTC and gives the same image on every host.
+  UTC and a fixed clock, so sources with the same contents and file times give
+  the same image in every time zone.
 
 ## APFS added in V2 2.5
 
