@@ -471,9 +471,11 @@ mod tests {
         assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(format!("{io}"), "gone");
 
-        let err = Error::device(std::io::Error::from_raw_os_error(30), "");
+        // EROFS or ERROR_WRITE_PROTECT.
+        let read_only = if cfg!(windows) { 19 } else { 30 };
+        let err = Error::device(std::io::Error::from_raw_os_error(read_only), "");
         let io: std::io::Error = err.with_kind(ErrorKind::ReadOnly).into();
-        assert_eq!(io.raw_os_error(), Some(30));
+        assert_eq!(io.raw_os_error(), Some(read_only));
     }
 
     #[cfg(feature = "std")]
