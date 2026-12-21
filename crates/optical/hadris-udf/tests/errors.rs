@@ -799,3 +799,18 @@ fn a_name_too_long_is_named() {
     assert_eq!(err.kind(), ErrorKind::NameTooLong);
     assert_eq!(err.path(), Some(path.as_bytes()));
 }
+
+#[test]
+fn a_skipped_entry_may_have_a_name_too_long() {
+    let name = format!("{}\u{6f22}", "a".repeat(133));
+    for node in [
+        Node::special(hadris_fs::FileType::Fifo, None),
+        Node::symlink(b"\xff"),
+    ] {
+        let mut tree = Tree::new();
+        tree.insert(&name, node).unwrap();
+        let report = hadris_udf::plan(&tree, &UdfOptions::default()).unwrap();
+        assert_eq!(report.warnings().len(), 1);
+        assert_eq!(report.warnings()[0].kind(), hadris_fs::WarningKind::Skipped);
+    }
+}

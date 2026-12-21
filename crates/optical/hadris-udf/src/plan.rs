@@ -803,11 +803,24 @@ impl Plan<'_> {
     }
 }
 
-/// Fails with the path of the first name too long to store.
+/// Fails with the path of the first name too long to store. Entries `add_dir`
+/// skips may have any name.
 fn check_names(tree: &Tree) -> Result<(), PathError> {
     let mut pending = vec![(tree.root(), Vec::new())];
     while let Some((dir, path)) = pending.pop() {
         for (name, child) in dir.children() {
+            let stored = match child.node().file_type() {
+                FileType::Dir | FileType::File => true,
+                FileType::Symlink => child
+                    .node()
+                    .target()
+                    .and_then(name::encode_symlink)
+                    .is_some(),
+                _ => false,
+            };
+            if !stored {
+                continue;
+            }
             let encoded = name::encode_cs0(&String::from_utf8_lossy(name.as_bytes()));
             let child_path = join(&path, name);
             fid_len(&encoded).map_err(|err| PathError::from(err).with_path(&child_path))?;
