@@ -226,7 +226,7 @@ mod tree {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use hadris_fs::{DateTime, FileType, MountOptions, PathError, Report, Tree};
+    use hadris_fs::{DateTime, FileType, Durability, MountOptions, PathError, Report, Tree};
 
     use super::super::FatFs;
     use super::super::fsapi::{ContentReader, FileSystem, copy_tree_with_default_time};
@@ -385,6 +385,10 @@ mod tree {
     /// this check; changed sources or later I/O failures can still leave a
     /// partially formatted or copied volume.
     ///
+    /// The copy uses [`Durability::Buffered`], so the number of device flushes
+    /// does not grow with the tree. If the machine crashes during the copy, the
+    /// output can be corrupt, not just incomplete: write it again.
+    ///
     /// # Errors
     ///
     /// Returns option, name, content-mode or advertised-capacity errors before formatting.
@@ -405,7 +409,7 @@ mod tree {
             max_dir_entries: u64::from(hadris_fat_raw::MAX_DIR_ENTRIES), max_file: u64::from(u32::MAX),
         }, |name| crate::names::NewName::new(name, MountOptions::new().code_page(), hadris_fat_raw::fold_unicode).map(|name| name.slots()))?;
         let (_, volume) = format_prepared(&mut out, &options, prepared).await?;
-        let fs = FatFs::mount(out, MountOptions::new()).await?;
+        let fs = FatFs::mount(out, MountOptions::new().with_durability(Durability::Buffered)).await?;
         let (fs, mut report) = populate(tree, fs, options.time).await?;
         fs.unmount().await?;
         report.set_size(volume);

@@ -20,7 +20,7 @@ use hadris_storage::sync::BlockDevice;
 use hadris_fs::TreeEntry;
 use hadris_fs::sync::{FileSystem, copy_tree};
 use hadris_fs::{
-    ErrorKind, FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity,
+    Durability, ErrorKind, FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity,
 };
 
 #[derive(clap::Args)]
@@ -771,7 +771,7 @@ fn format_image(
     label: &str,
 ) -> Result<Volume<FileDevice>> {
     let time = build_time()?;
-    let mount = build_mount_options()?;
+    let mount = build_mount_options()?.with_durability(Durability::Buffered);
     if fat_type == KindArg::Exfat {
         let label = exfat::VolumeLabel::new(label)
             .map_err(|kind| anyhow::anyhow!("Invalid volume label {label:?}: {kind}"))?;

@@ -8,6 +8,15 @@ Each published package owns its version and may be released independently.
 
 ## [Unreleased]
 
+### Changed
+
+- **hadris-fat, hadris-cli:** The FAT and exFAT tree writers and
+  `hadris fat create` flush the device four times at most instead of several
+  times per file. The FAT32 image of the peer benchmark takes 28 ms instead of
+  642 ms on an Apple SSD. A crash of the machine while writing can leave a
+  corrupt image rather than a partial one, so write it again. Mounts keep the
+  `Durability::Ordered` default.
+
 ## [3.0.0] - 2026-12-21
 
 The first stable release of the 3.0 API, described here against 2.5.0. It is a

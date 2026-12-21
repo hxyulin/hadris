@@ -259,6 +259,59 @@ cases!(sync, capacity_boundaries_sync, sync_case);
 #[cfg(feature = "async")]
 cases!(async_, capacity_boundaries_async, async_case);
 
+macro_rules! flush_cases {
+    ($mode:ident, $name:ident, $run:ident) => {
+        #[test]
+        fn $name() {
+            $run!(async {
+                use hadris_fat::{FatKind, FatOptions, exfat::ExFatOptions};
+                let mut flushes = Vec::new();
+                for files in [1, 40] {
+                    let mut tree = Tree::new();
+                    for index in 0..files {
+                        tree.insert(
+                            format!("dir{}/long name {index}", index % 4),
+                            Node::file(Content::bytes(vec![index as u8; 5000])),
+                        )
+                        .unwrap();
+                    }
+                    for (kind, size) in [
+                        (FatKind::Fat12, 2 << 20),
+                        (FatKind::Fat16, 8 << 20),
+                        (FatKind::Fat32, 40 << 20),
+                    ] {
+                        let mut out = Counted::new(size);
+                        let options = FatOptions::new().with_kind(kind);
+                        hadris_fat::$mode::write(&mut out, &tree, &options)
+                            .await
+                            .unwrap();
+                        flushes.push(out.flushes);
+                    }
+                    let mut out = Counted::new(8 << 20);
+                    hadris_fat::exfat::$mode::write(&mut out, &tree, &ExFatOptions::new())
+                        .await
+                        .unwrap();
+                    flushes.push(out.flushes);
+                }
+                let (one, many) = flushes.split_at(4);
+                assert_eq!(one, many, "flushes grow with the tree");
+                assert!(many.iter().all(|&count| count <= 4), "{many:?}");
+            });
+        }
+    };
+}
+flush_cases!(
+    sync,
+    write_flushes_do_not_grow_with_the_tree_sync,
+    sync_case
+);
+#[cfg(feature = "async")]
+flush_cases!(
+    async_,
+    write_flushes_do_not_grow_with_the_tree_async,
+    async_case
+);
+
 #[test]
 fn fixed_root_accounts_for_labels_and_long_names() {
     use hadris_fat::{FatKind, FatOptions, VolumeLabel};
