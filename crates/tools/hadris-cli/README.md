@@ -152,7 +152,9 @@ remain unsupported.
   `create` leaves no partial output. cpio also writes to standard output with
   `-o -`.
 - Unreadable source entries are skipped with a warning, and images are dated
-  with `SOURCE_DATE_EPOCH` when it is set.
+  with `SOURCE_DATE_EPOCH` when it is set. FAT12/16/32 store local times
+  without a zone: `create` and `extract` use the host's zone, or UTC when
+  `create` sees `SOURCE_DATE_EPOCH`.
 - `extract` writes into `-o/--output` (default `.`), and `-p/--path` picks
   one file or directory. The image root is merged into it and any other path
   lands at `<output>/<name>`. Existing directories

@@ -83,7 +83,7 @@ pub struct IsoFlags {
     /// Volume name (max 32 characters)
     #[arg(short = 'V', long, default_value = "CDROM")]
     pub volume_name: String,
-    /// ISO level (1, 2, 3, 1l, or 2l; the `l` variants preserve lowercase)
+    /// ISO level (1, 2, 3, 1l, or 2l; 3 and the `l` variants preserve lowercase)
     #[arg(short, long, default_value = "1")]
     pub level: ArgLevel,
     /// Enable Joliet extension for Windows compatibility

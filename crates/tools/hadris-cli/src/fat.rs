@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{Device, Locate, Negative, Target, build_time, format_size, read_source};
+use crate::common::{
+    Device, Locate, Negative, Target, build_mount_options, build_time, format_size, read_source,
+};
 use crate::vfs::{self, WalkEvent, list_dir, resolve, walk_listed, with_node};
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
@@ -17,9 +19,7 @@ use hadris_storage::sync::BlockDevice;
 
 use hadris_fs::TreeEntry;
 use hadris_fs::sync::{FileSystem, copy_tree};
-use hadris_fs::{
-    FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity, SystemClock,
-};
+use hadris_fs::{FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -143,7 +143,7 @@ impl Image {
     }
 
     fn options(&self) -> MountOptions {
-        let options = MountOptions::new().with_clock(&SystemClock).read_only();
+        let options = hadris::host::mount_options().read_only();
         if self.backup_boot {
             options.backup_boot()
         } else {
@@ -769,7 +769,7 @@ fn format_image(
     label: &str,
 ) -> Result<Volume<FileDevice>> {
     let time = build_time()?;
-    let mount = MountOptions::new().with_clock(&SystemClock);
+    let mount = build_mount_options()?;
     if fat_type == KindArg::Exfat {
         let label = exfat::VolumeLabel::new(label)
             .map_err(|kind| anyhow::anyhow!("Invalid volume label {label:?}: {kind}"))?;
