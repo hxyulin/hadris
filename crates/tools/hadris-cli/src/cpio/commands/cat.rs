@@ -21,6 +21,7 @@ pub fn cat(archive: PathBuf, path: &str) -> Result<()> {
     };
     let want = normalize(path.as_bytes());
     let mut found = None;
+    let mut is_dir = false;
     let mut link: Option<(usize, GroupKey)> = None;
     let mut with_data: HashMap<(usize, GroupKey), Place> = HashMap::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -43,6 +44,7 @@ pub fn cat(archive: PathBuf, path: &str) -> Result<()> {
         }
         if named {
             link = None;
+            is_dir = entry.file_type() == FileType::Dir;
             found = Some(place);
             if is_file && entry.is_empty() && entry.nlink() > 1 {
                 link = Some(group);
@@ -59,6 +61,9 @@ pub fn cat(archive: PathBuf, path: &str) -> Result<()> {
     let Some((offset, len)) = found else {
         bail!("File not found in archive: {path}");
     };
+    if is_dir {
+        bail!("Is a directory: {path}");
+    }
     let source = spool.or(file).context("Failed to read entry data")?;
     copy_data(source, offset, len, &mut io::stdout().lock())
 }

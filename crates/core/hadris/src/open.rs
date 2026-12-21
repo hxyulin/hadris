@@ -359,19 +359,19 @@ pub async fn open<D: BlockDevice>(mut dev: D, options: MountOptions) -> Result<A
             ImageFormat::Apfs => ApfsFs::mount(dev, options.clone()).await.map(AnyFs::Apfs),
             #[cfg(not(feature = "unstable-apfs"))]
             ImageFormat::Apfs => {
-                other.get_or_insert("apfs");
+                other.get_or_insert("an APFS container needs the unstable-apfs feature");
                 continue;
             }
             ImageFormat::Ntfs => {
-                other.get_or_insert("ntfs");
+                other.get_or_insert("an NTFS volume, which is not mounted here");
                 continue;
             }
             ImageFormat::Mbr | ImageFormat::Gpt => {
-                other.get_or_insert("partition table");
+                other.get_or_insert("a partition table, not a filesystem");
                 continue;
             }
             ImageFormat::Cpio(_) => {
-                other.get_or_insert("archive");
+                other.get_or_insert("an archive, not a filesystem");
                 continue;
             }
         };

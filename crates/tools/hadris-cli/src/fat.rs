@@ -19,7 +19,9 @@ use hadris_storage::sync::BlockDevice;
 
 use hadris_fs::TreeEntry;
 use hadris_fs::sync::{FileSystem, copy_tree};
-use hadris_fs::{FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity};
+use hadris_fs::{
+    ErrorKind, FileType, Finding, FsStats, Metadata, MountError, MountOptions, Severity,
+};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -810,7 +812,10 @@ fn cmd_create(
 
     let (file, pending) = target.create()?;
     if pending.is_regular() {
-        let size = requested_size.unwrap_or_else(|| estimate_image_size(bytes, entries, fat_type));
+        let size = requested_size
+            .unwrap_or_else(|| estimate_image_size(bytes, entries, fat_type))
+            .checked_next_multiple_of(512)
+            .context("--size is too large")?;
         file.set_len(size)
             .with_context(|| format!("Failed to size image to {size} bytes"))?;
     } else if requested_size.is_some() {
@@ -832,9 +837,13 @@ fn cmd_create(
     })?;
     let kind = type_name(&volume);
     let root = volume.root();
-    copy_tree(&tree, &mut volume, root).with_context(
-        || "Failed to import source tree; increase --size if the image is out of space",
-    )?;
+    copy_tree(&tree, &mut volume, root).map_err(|err| {
+        let context = match err.kind() {
+            ErrorKind::NoSpace => "Failed to import source tree; increase --size",
+            _ => "Failed to import source tree",
+        };
+        anyhow::Error::new(err).context(context)
+    })?;
     volume.sync().context("Failed to write the image")?;
     drop(volume);
     pending

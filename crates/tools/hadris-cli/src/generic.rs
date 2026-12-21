@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use hadris::fs::sync::FileSystem;
 use hadris::fs::{FileType, MountError, Resolve};
 use hadris::host::FileDevice;
@@ -82,6 +82,12 @@ fn open(source: &Source) -> Result<AnyFs<Device>> {
     let mut dev = source.locate.select(dev)?;
     let found = hadris::sync::detect(&mut dev)
         .with_context(|| format!("cannot read {}", image.display()))?;
+    if found
+        .first()
+        .is_some_and(|c| matches!(c.format(), ImageFormat::Cpio(_)))
+    {
+        bail!("{} is a cpio archive; use `hadris cpio`", image.display());
+    }
     let table = found
         .first()
         .is_some_and(|c| matches!(c.format(), ImageFormat::Mbr | ImageFormat::Gpt));

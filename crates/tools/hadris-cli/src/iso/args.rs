@@ -140,7 +140,7 @@ pub struct VerifyArgs {
     /// Verbose output
     #[arg(short, long)]
     pub verbose: bool,
-    /// Enable strict checks (path table consistency, extent bounds, RRIP field validation)
+    /// Enable strict checks (path table consistency, extent bounds, RRIP field values)
     #[arg(short, long)]
     pub strict: bool,
 }

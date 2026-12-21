@@ -320,10 +320,13 @@ fn check_extent_bounds(
     }
 }
 
+/// Reports entries whose Rock Ridge fields cannot be read and, when
+/// `strict`, fields that contradict the image.
 fn check_rrip_fields(
     view: &mut View<'_>,
     entries: &[(String, NodeId, FileType)],
     volume_blocks: u32,
+    strict: bool,
     verbose: bool,
     issues: &mut Issues,
 ) {
@@ -341,6 +344,9 @@ fn check_rrip_fields(
                 continue;
             }
         };
+        if !strict {
+            continue;
+        }
         let is_dir = match record(view, *node) {
             Some(record) => record.header().is_directory(),
             None => kind.is_dir(),
@@ -411,20 +417,19 @@ pub fn verify(args: VerifyArgs) -> Result<()> {
             );
         }
     }
-    if args.strict {
-        if has_rrip {
-            let mut view = view(&mut dev, Namespace::RockRidge)?;
-            let entries = walk(&mut view, &mut issues)?;
-            check_rrip_fields(
-                &mut view,
-                &entries,
-                volume_blocks,
-                args.verbose,
-                &mut issues,
-            );
-        } else if args.verbose {
-            println!("  No Rock Ridge detected, skipping RRIP checks");
-        }
+    if has_rrip {
+        let mut view = view(&mut dev, Namespace::RockRidge)?;
+        let entries = walk(&mut view, &mut issues)?;
+        check_rrip_fields(
+            &mut view,
+            &entries,
+            volume_blocks,
+            args.strict,
+            args.verbose,
+            &mut issues,
+        );
+    } else if args.verbose {
+        println!("  No Rock Ridge detected, skipping RRIP checks");
     }
 
     println!();

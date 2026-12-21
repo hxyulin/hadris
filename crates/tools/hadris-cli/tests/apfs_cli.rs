@@ -102,6 +102,12 @@ fn whole_disk_partition_selection_is_explicit_when_ambiguous() {
     hadris::part::sync::write(&mut device, &Disk::new(gpt)).unwrap();
     std::fs::write(&image, device.into_inner()).unwrap();
     assert!(!run(&image, "info", &["--gpt"]).status.success());
+    for command in ["info", "ls"] {
+        let output = run(&image, command, &[]);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(message.contains("--gpt or --partition"), "{message}");
+    }
     let cat = run(&image, "cat", &["/file0.txt", "--partition", "1"]);
     assert!(cat.status.success(), "{cat:?}");
     assert_eq!(cat.stdout, common::file_contents(0));
