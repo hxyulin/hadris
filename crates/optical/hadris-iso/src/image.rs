@@ -1135,10 +1135,30 @@ impl View {
         let record = self.record_at(dev, link.get()).await.map_err(|err| handle(err, link, self))?;
         let mut scan = Scan::new().with_link(buf);
         self.scan(dev, &record, skip, &mut scan).await?;
-        if !scan.info.is_symlink() {
+        if scan.info.is_symlink() {
+            return Ok(scan.link_len()?);
+        }
+        if record.header().is_directory() || scan.info.file_type() != Some(FileType::Symlink) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        Ok(scan.link_len()?)
+        // macOS `hdiutil makehybrid` writes no `SL` entry and stores the
+        // target as the file's data.
+        let len = self.file_len(dev, link.get(), &record).await?;
+        let target = usize::try_from(len)
+            .ok()
+            .and_then(|len| buf.get_mut(..len))
+            .ok_or(ErrorKind::LimitExceeded)?;
+        let mut done = 0;
+        while done < target.len() {
+            match self.read(dev, link, done as u64, &mut target[done..]).await? {
+                0 => return Err(Detail::SystemUse.corrupt()),
+                n => done += n,
+            }
+        }
+        if target.is_empty() || target.iter().any(u8::is_ascii_control) {
+            return Err(Detail::SystemUse.corrupt());
+        }
+        Ok(target.len())
     }
 
     async fn rock_ridge_info<D: BlockDevice>(&mut self, dev: &mut D, node: NodeId) -> Result<Option<RockRidgeInfo>, Error<D::Error>> {
