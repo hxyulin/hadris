@@ -62,7 +62,8 @@ lists what changed after rc.5.
 - **hadris-fat:** Short names use CP437 by default, and FAT times are local
   time with the UTC offset from `MountOptions`. `close` does not flush the
   device; call `fsync` or `sync`. `format` starts the data of FAT16 and FAT32
-  volumes on a 4096-byte boundary unless the options say otherwise.
+  volumes on a 4096-byte boundary if the volume has room, unless the options
+  say otherwise.
 - **hadris-part:** Partition tables work on block devices, `open` returns a
   `hadris_storage::Partition`, and the caller passes in GUIDs.
 - **hadris-cpio:** `CpioReader` streams entries with caller-chosen name

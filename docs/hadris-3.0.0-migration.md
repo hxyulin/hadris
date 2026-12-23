@@ -1497,8 +1497,8 @@ These behaviours changed too:
   than 440 bytes, and rewriting a GPT keeps the active flag of its protective
   MBR entry.
 - `format` starts the data region of FAT16 and FAT32 volumes on a 4096-byte
-  boundary by default, by adding reserved sectors. `with_alignment(512)` gives
-  the old layout on 512-byte sectors.
+  boundary by default, by adding reserved sectors, if the volume has room.
+  `with_alignment(512)` gives the old layout on 512-byte sectors.
 - `write_bridge` pads the image to `UdfOptions::with_min_blocks`, which it
   ignored.
 - Embedded `ExFat::open_node` fails with `InvalidHandle` for an entry of
