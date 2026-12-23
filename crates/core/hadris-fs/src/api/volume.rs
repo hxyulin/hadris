@@ -189,15 +189,18 @@ async_only! {
         }
     }
 
-    pub(super) async fn watch_poll<T>(failed: &AtomicBool, call: impl core::future::Future<Output = T>) -> T {
-        let mut call = core::pin::pin!(call);
-        core::future::poll_fn(|cx| {
-            let armed = Unwinding(failed);
-            let polled = call.as_mut().poll(cx);
-            core::mem::forget(armed);
-            polled
-        })
-        .await
+    /// Polls `call`, setting `failed` if the poll unwinds. It takes a pinned
+    /// reference because an async function taking the future by value would
+    /// store it twice.
+    pub(super) fn poll_watched<T>(
+        failed: &AtomicBool,
+        call: core::pin::Pin<&mut impl core::future::Future<Output = T>>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<T> {
+        let armed = Unwinding(failed);
+        let polled = call.poll(cx);
+        core::mem::forget(armed);
+        polled
     }
 }
 
@@ -389,8 +392,12 @@ impl<F: FileSystem> Volume<F> {
     /// Polls `call`, marking the volume failed if a poll of it unwinds. A
     /// call dropped between polls, as by a cancelled future, is not a
     /// failure.
-    pub(super) async fn watch<T>(&self, call: impl core::future::Future<Output = T>) -> T {
-        watch_poll(&self.shared.failed, call).await
+    pub(super) fn poll_watched<T>(
+        &self,
+        call: core::pin::Pin<&mut impl core::future::Future<Output = T>>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<T> {
+        poll_watched(&self.shared.failed, call, cx)
     }
     }
 

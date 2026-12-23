@@ -220,8 +220,8 @@ impl<'a> ContentReader<'a> {
                 if failed.load(core::sync::atomic::Ordering::Acquire) {
                     return Err(crate::Detail::VolumeFailed.error::<core::convert::Infallible>().into());
                 }
-                let read = self.read_scoped(&mut **guard, Some(scope), offset, buf);
-                super::volume::watch_poll(failed, read).await
+                let mut read = core::pin::pin!(self.read_scoped(&mut **guard, Some(scope), offset, buf));
+                core::future::poll_fn(|cx| super::volume::poll_watched(failed, read.as_mut(), cx)).await
             } else {
                 self.read_at(offset, buf).await
             }
