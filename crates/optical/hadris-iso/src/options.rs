@@ -595,7 +595,7 @@ pub struct IsoOptions {
     iso1999: bool,
     el_torito: Option<ElTorito>,
     hybrid: Option<Hybrid>,
-    min_blocks: u64,
+    first_data_block: u64,
     min_image_blocks: u64,
     time: DateTime,
     seed: Option<u64>,
@@ -618,7 +618,7 @@ impl Default for IsoOptions {
             iso1999: false,
             el_torito: None,
             hybrid: None,
-            min_blocks: 0,
+            first_data_block: 0,
             min_image_blocks: 0,
             time: NoClock::TIME,
             seed: None,
@@ -725,9 +725,9 @@ impl IsoOptions {
     /// leaving room for another format's structures after the descriptors,
     /// as the ISO 9660 and UDF bridge writer does.
     #[must_use]
-    pub fn with_min_blocks(self, blocks: u64) -> Self {
+    pub fn with_first_data_block(self, blocks: u64) -> Self {
         Self {
-            min_blocks: blocks,
+            first_data_block: blocks,
             ..self
         }
     }
@@ -825,8 +825,8 @@ impl IsoOptions {
     }
 
     /// The first logical block available to directories and files.
-    pub fn min_blocks(&self) -> u64 {
-        self.min_blocks
+    pub fn first_data_block(&self) -> u64 {
+        self.first_data_block
     }
 
     /// The fewest logical blocks the image takes.

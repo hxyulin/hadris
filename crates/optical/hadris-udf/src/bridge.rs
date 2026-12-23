@@ -60,7 +60,7 @@ pub(crate) fn plan_both<'tree>(
     )?;
     let iso = iso
         .clone()
-        .with_min_blocks(iso.min_blocks().max(first.allocated_end));
+        .with_first_data_block(iso.first_data_block().max(first.allocated_end));
     let natural = hadris_iso::plan(tree, &iso)?;
     let files_end = natural
         .files()
@@ -69,7 +69,8 @@ pub(crate) fn plan_both<'tree>(
         .fold(first.allocated_end, u64::max);
     let total = (natural.size() / SECTOR as u64 + TAIL)
         .max(files_end + SLACK + TAIL)
-        .max(iso.min_image_blocks());
+        .max(iso.min_image_blocks())
+        .max(udf.min_blocks());
     let iso = iso.with_min_image_blocks(total);
     let iso = PreparedIso::new(tree, &iso)?;
     let contents = stored_contents(tree, iso.report())?;
@@ -104,9 +105,10 @@ impl BridgePlan<'_> {
 ///
 /// Both file systems point at the same file data. `iso` and `udf` set each
 /// volume as `hadris_iso::plan` and [`plan`](crate::plan) take them; the
-/// writer raises [`IsoOptions::with_min_blocks`] to leave room for the UDF
-/// metadata, sizes the UDF volume itself and raises
-/// [`IsoOptions::with_min_image_blocks`] to the whole image. The report has the image size,
+/// writer raises [`IsoOptions::with_first_data_block`] to leave room for the
+/// UDF metadata. The image is at least as long as
+/// [`IsoOptions::with_min_image_blocks`] and [`UdfOptions::with_min_blocks`]
+/// ask for. The report has the image size,
 /// the warnings of the ISO 9660 writer then those of the UDF writer, and
 /// the extents of each file.
 ///
