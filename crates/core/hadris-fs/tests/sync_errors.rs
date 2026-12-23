@@ -9,7 +9,10 @@ use common::MemError;
 use common::files::{read, write};
 use common::sync::{MemFs, fixture};
 use hadris_fs::sync::{FileSystem, Volume};
-use hadris_fs::{ErrorKind, Name, OpenOptions, PathError, Resolve};
+use hadris_fs::{
+    Capabilities, DirCursor, DirEntry, ErrorKind, FsResult, FsStats, Metadata, Name, NodeId,
+    OpenMode, OpenOptions, PathError, Resolve,
+};
 
 #[test]
 fn kernels_get_their_device_error_back() {
@@ -90,4 +93,62 @@ fn code_mixing_devices_uses_path_error() {
         err.downcast_device::<MemError>(),
         Some(&MemError::Timeout { lba: 3 })
     );
+}
+
+/// A wrapper that forwards the required methods only.
+struct ReadHalf(MemFs);
+
+impl FileSystem for ReadHalf {
+    type DeviceError = MemError;
+
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    fn root(&self) -> NodeId {
+        self.0.root()
+    }
+    fn statfs(&mut self) -> FsResult<FsStats, MemError> {
+        self.0.statfs()
+    }
+    fn label<'b>(&mut self, buf: &'b mut [u8]) -> FsResult<Option<&'b str>, MemError> {
+        self.0.label(buf)
+    }
+    fn lookup(&mut self, dir: NodeId, name: &Name) -> FsResult<NodeId, MemError> {
+        self.0.lookup(dir, name)
+    }
+    fn forget(&mut self, node: NodeId, count: u64) {
+        self.0.forget(node, count);
+    }
+    fn parent(&mut self, dir: NodeId) -> FsResult<NodeId, MemError> {
+        self.0.parent(dir)
+    }
+    fn stat(&mut self, node: NodeId) -> FsResult<Metadata, MemError> {
+        self.0.stat(node)
+    }
+    fn readdir(&mut self, dir: NodeId, from: DirCursor) -> FsResult<Option<DirEntry>, MemError> {
+        self.0.readdir(dir, from)
+    }
+    fn readlink<'b>(&mut self, node: NodeId, buf: &'b mut [u8]) -> FsResult<&'b [u8], MemError> {
+        self.0.readlink(node, buf)
+    }
+    fn open(&mut self, node: NodeId, mode: OpenMode) -> FsResult<(), MemError> {
+        self.0.open(node, mode)
+    }
+    fn close(&mut self, node: NodeId) -> FsResult<(), MemError> {
+        self.0.close(node)
+    }
+    fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, MemError> {
+        self.0.read(node, offset, buf)
+    }
+}
+
+#[test]
+fn the_default_sync_never_claims_durability_it_cannot_give() {
+    let mut fs = ReadHalf(fixture());
+    let root = fs.root();
+    assert_eq!(fs.sync().unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(fs.fsync(root).unwrap_err().kind(), ErrorKind::Unsupported);
+    let mut fs = ReadHalf(fixture().read_only());
+    fs.sync().unwrap();
+    fs.fsync(root).unwrap();
 }
