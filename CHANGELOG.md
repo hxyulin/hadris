@@ -61,7 +61,8 @@ lists what changed after rc.5.
   the same input gives the same image.
 - **hadris-fat:** Short names use CP437 by default, and FAT times are local
   time with the UTC offset from `MountOptions`. `close` does not flush the
-  device; call `fsync` or `sync`.
+  device; call `fsync` or `sync`. `format` starts the data of FAT16 and FAT32
+  volumes on a 4096-byte boundary unless the options say otherwise.
 - **hadris-part:** Partition tables work on block devices, `open` returns a
   `hadris_storage::Partition`, and the caller passes in GUIDs.
 - **hadris-cpio:** `CpioReader` streams entries with caller-chosen name
@@ -71,7 +72,8 @@ lists what changed after rc.5.
 - **Command line:** One `hadris` binary from `hadris-cli` replaces the
   per-format binaries, as `hadris <format> <command>`. `create` refuses an
   existing output without `--force`, and `extract` never replaces an existing
-  file. A failed command exits with status 3, status 1 means that `verify`,
+  file. `create` fails on a source entry it cannot read instead of skipping
+  it. A failed command exits with status 3, status 1 means that `verify`,
   `compare` or `detect` found a problem, a difference or nothing, and invalid
   arguments exit with 2.
 
