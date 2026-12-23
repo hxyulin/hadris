@@ -808,7 +808,8 @@ impl Writer<'_> {
 /// No existing symlink under `dir` is followed: an existing symlink or file
 /// in the way fails with [`ErrorKind::AlreadyExists`], files are created
 /// with `create_new`, and existing directories are merged. Symlinks from
-/// the tree are created last, on Unix only.
+/// the tree are created last, on Unix only, with their targets unchanged: a
+/// link from an untrusted tree can point outside `dir`.
 ///
 /// Permissions (Unix) and modification and access times are kept,
 /// directories' after their children, and hard links become host hard
