@@ -605,6 +605,7 @@ macro_rules! plain_symlinks {
 
                 let mut control = bytes;
                 control[90 * 2048 + 2] = 0;
+                let split = area.clone();
                 let (empty, _) = files(&[(b"LINK;1", area, 0)]);
                 for bytes in [control, empty] {
                     let mut fs = IsoFs::mount(mount(bytes), MountOptions::new())
@@ -613,6 +614,25 @@ macro_rules! plain_symlinks {
                     let err = fs.readlink(nodes[0], &mut buf).await.unwrap_err();
                     assert_eq!(err.kind(), ErrorKind::Corrupt);
                 }
+
+                let extent = |len| (&b"LINK;1"[..], split.clone(), len);
+                let (mut bytes, nodes) = files(&[extent(5), extent(0), extent(2)]);
+                for node in &nodes[..2] {
+                    bytes[node.get() as usize + 25] |= 0x80;
+                }
+                let mut fs = IsoFs::mount(mount(bytes.clone()), MountOptions::new())
+                    .await
+                    .unwrap();
+                assert_eq!(fs.readlink(nodes[0], &mut buf).await.unwrap(), b"hellohe");
+                let err = fs.readlink(nodes[0], &mut buf[..6]).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+
+                bytes[nodes[2].get() as usize + 26] = 1;
+                let mut fs = IsoFs::mount(mount(bytes), MountOptions::new())
+                    .await
+                    .unwrap();
+                let err = fs.readlink(nodes[0], &mut buf).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::Unsupported);
             });
         }
     };
