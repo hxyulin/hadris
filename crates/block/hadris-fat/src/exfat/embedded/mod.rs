@@ -66,18 +66,38 @@ impl Dir {
     }
 }
 
-/// Where a listed entry set is: its directory and slot, valid for
-/// `open_node` until the directory changes. Use it only with its originating
-/// mount; node locators do not check mount identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Node {
+/// Where a listed entry set is on one mount: its directory and slot, valid
+/// for `open_node` until the directory changes.
+#[derive(Debug, Clone, Copy)]
+pub struct Node<'mount> {
+    owner: &'mount MountToken,
     dir: Dir,
     slot: u32,
 }
 
-impl Node {
-    pub(crate) const fn new(dir: Dir, slot: u32) -> Self {
-        Self { dir, slot }
+impl PartialEq for Node<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.belongs_to(other.owner) && self.dir == other.dir && self.slot == other.slot
+    }
+}
+
+impl Eq for Node<'_> {}
+
+impl core::hash::Hash for Node<'_> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::ptr::hash(self.owner, state);
+        self.dir.hash(state);
+        self.slot.hash(state);
+    }
+}
+
+impl<'mount> Node<'mount> {
+    pub(crate) const fn new(owner: &'mount MountToken, dir: Dir, slot: u32) -> Self {
+        Self { owner, dir, slot }
+    }
+
+    pub(crate) fn belongs_to(&self, owner: &MountToken) -> bool {
+        core::ptr::eq(self.owner, owner)
     }
 
     pub(crate) const fn dir(self) -> Dir {
@@ -132,17 +152,23 @@ impl Head {
     }
 }
 
-/// One directory entry set, lent to the callback of `list`.
+/// One directory entry set of the mount `'mount`, lent to the callback of
+/// `list`.
 #[derive(Debug)]
-pub struct Entry<'a> {
+pub struct Entry<'a, 'mount> {
     name: &'a [u16],
     head: Head,
-    node: Node,
+    node: Node<'mount>,
     zone: Option<i16>,
 }
 
-impl<'a> Entry<'a> {
-    pub(crate) const fn new(name: &'a [u16], head: Head, node: Node, zone: Option<i16>) -> Self {
+impl<'a, 'mount> Entry<'a, 'mount> {
+    pub(crate) const fn new(
+        name: &'a [u16],
+        head: Head,
+        node: Node<'mount>,
+        zone: Option<i16>,
+    ) -> Self {
         Self {
             name,
             head,
@@ -200,7 +226,7 @@ impl<'a> Entry<'a> {
     }
 
     /// The entry set's position, for `open_node`.
-    pub fn node(&self) -> Node {
+    pub fn node(&self) -> Node<'mount> {
         self.node
     }
 

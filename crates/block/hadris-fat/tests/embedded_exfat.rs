@@ -360,7 +360,7 @@ fn async_matches_sync() {
         let mut data = vec![0u8; 80_000];
         let n = fat.read(&file, &mut data).await.unwrap();
         data.truncate(n);
-        fat.close(file).unwrap();
+        fat.close(file).await.unwrap();
         (names, data)
     });
     assert_eq!(sync_names, async_names);
@@ -415,6 +415,24 @@ fn mount_identity_survives_moves_and_ignores_disk_serials() {
     let foreign = second
         .open(second.root(), "README.TXT", OpenOptions::new().read())
         .unwrap();
+    let mut node = None;
+    second
+        .list(second.root(), DirCursor::START, |entry| {
+            if entry.is_dir() {
+                return ControlFlow::Continue(());
+            }
+            node = Some(entry.node());
+            ControlFlow::Break(())
+        })
+        .unwrap();
+    let node = node.unwrap();
+    let options = OpenOptions::new().read();
+    assert_eq!(
+        first.open_node(node, options).unwrap_err().kind(),
+        ErrorKind::InvalidHandle
+    );
+    let own = second.open_node(node, options).unwrap();
+    second.close(own).unwrap();
     let mut moved = first;
     let mut buf = [0; 16];
     assert_eq!(
