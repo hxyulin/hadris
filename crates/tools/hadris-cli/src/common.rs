@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
-use hadris_fs::host::{self, OnError, TreeOptions};
+use hadris_fs::host::{self, TreeOptions};
 use hadris_fs::{
     Clock, DateTime, FileType, MountOptions, NodeId, Report, SystemClock, Tree, WarningKind,
 };
@@ -117,19 +117,20 @@ impl Locate {
     }
 }
 
-/// Reads the host directory `source` into a tree. Entries that cannot be
-/// read are skipped with a warning.
+/// Reads the host directory `source` into a tree, with times no later than
+/// `SOURCE_DATE_EPOCH` when it is set. Fails on an entry that cannot be read.
 pub fn read_source(source: &Path) -> Result<Tree> {
     let meta = std::fs::metadata(source)
         .with_context(|| format!("cannot read source {}", source.display()))?;
     if !meta.is_dir() {
         bail!("source is not a directory: {}", source.display());
     }
-    let (tree, skipped) = host::read_tree(source, &TreeOptions::new().with_on_error(OnError::Skip))
-        .with_context(|| format!("cannot read source {}", source.display()))?;
-    for err in skipped {
-        eprintln!("warning: skipped {err}");
+    let mut options = TreeOptions::new();
+    if let Some(epoch) = host::source_date_epoch()? {
+        options = options.with_clamp(epoch);
     }
+    let (tree, _) = host::read_tree(source, &options)
+        .with_context(|| format!("cannot read source {}", source.display()))?;
     Ok(tree)
 }
 
