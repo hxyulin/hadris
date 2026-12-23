@@ -483,6 +483,16 @@ fn rejects_bad_options_and_devices() {
         error(4 * MIB, 512, FatOptions::new().with_alignment(3000)),
         ErrorKind::InvalidInput
     );
+    for offset in [(1 << 32) * 512, u64::MAX - 511] {
+        assert_eq!(
+            error(
+                33 * MIB,
+                512,
+                FatOptions::new().with_partition_offset(offset)
+            ),
+            ErrorKind::LimitExceeded
+        );
+    }
 }
 
 #[test]

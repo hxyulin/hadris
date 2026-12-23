@@ -156,14 +156,14 @@ pub(crate) fn prepare<D: BlockDevice>(
         options.partition_offset.unwrap_or(dev.disk_offset()),
         sector_size as u64,
     )?;
+    let hidden = u32::try_from(hidden).map_err(|_| ErrorKind::LimitExceeded)?;
     let layout = plan(
         request,
         sector_size,
         dev.physical_block_size().get(),
-        hidden * sector_size as u64,
+        hidden as u64 * sector_size as u64,
         options,
     )?;
-    let hidden = u32::try_from(hidden).map_err(|_| ErrorKind::LimitExceeded)?;
     let mut fields = BootFields::new()
         .with_oem_name(options.oem_name)
         .with_media(options.media)
