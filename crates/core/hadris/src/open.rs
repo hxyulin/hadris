@@ -512,9 +512,8 @@ pub async fn open_apfs<D: BlockDevice>(
 }
 
 /// Writes an empty filesystem of the format `options` names to `dev`, so
-/// that [`open`] mounts it: FAT and exFAT with `hadris_fat`'s `format`, and
-/// UDF with its tree writer and an empty tree. Call the format's own
-/// function for its result, such as the FAT geometry.
+/// that [`open`] mounts it. Call the format's own function for its result,
+/// such as the FAT geometry.
 ///
 /// # Errors
 ///
@@ -526,9 +525,6 @@ pub async fn format<D: BlockDevice>(dev: &mut D, options: &crate::FormatOptions)
     match options {
         crate::FormatOptions::Fat(options) => super::fat_format(dev, options).await.map(drop)?,
         crate::FormatOptions::ExFat(options) => super::exfat_format(dev, options).await.map(drop)?,
-        crate::FormatOptions::Udf(options) => {
-            super::udf_write(&mut *dev, &hadris_fs::Tree::new(), options).await.map(drop)?
-        }
     }
     Ok(())
 }

@@ -23,8 +23,6 @@ use hadris_udf::async_::UdfFs;
 
 #[cfg(all(feature = "alloc", feature = "write"))]
 use hadris_fat::{async_::format as fat_format, exfat::async_::format as exfat_format};
-#[cfg(all(feature = "alloc", feature = "write"))]
-use hadris_udf::async_::write as udf_write;
 
 #[cfg(feature = "alloc")]
 use hadris_part::async_::{open as part_open, read as part_read};

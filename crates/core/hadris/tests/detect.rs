@@ -342,11 +342,6 @@ fn format_writes_what_open_mounts() {
             512,
             ImageFormat::ExFat,
         ),
-        (
-            FormatOptions::Udf(hadris::udf::UdfOptions::new()),
-            2048,
-            ImageFormat::Udf,
-        ),
     ] {
         let mut dev = device(vec![0u8; 8 << 20], block);
         hadris::sync::format(&mut dev, &options).unwrap();
