@@ -580,6 +580,20 @@ fn the_data_region_follows_the_physical_block_size() {
 }
 
 #[test]
+fn fat16_and_fat32_align_to_4096_bytes_by_default() {
+    for (kind, size) in [(FatKind::Fat16, 33), (FatKind::Fat32, 64)] {
+        let options = FatOptions::new().with_kind(kind);
+        let image = formatted(size * MIB, 512, options);
+        assert_eq!(data_start(&image) % 4096, 0, "{kind:?}");
+        exercise(image, 512, kind, "default alignment");
+    }
+    let plain = formatted(33 * MIB, 512, FatOptions::new().with_alignment(512));
+    assert_ne!(data_start(&plain) % 4096, 0);
+    let floppy = formatted(1440 * 1024, 512, FatOptions::new());
+    assert_eq!(floppy[14..16], [1, 0]);
+}
+
+#[test]
 fn writes_a_tree() {
     let mut tree = Tree::new();
     tree.insert("Docs/readme.txt", Node::file(Content::bytes("hello")))

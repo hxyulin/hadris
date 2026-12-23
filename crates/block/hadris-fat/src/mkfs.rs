@@ -3,8 +3,8 @@ use hadris_fs::{ErrorKind, FsResult};
 use super::block_io::new_block;
 use super::rawio;
 use super::storage::BlockDevice;
-use hadris_fat_raw::Geometry;
 use hadris_fat_raw::layout::{self, BootFields, Layout, LayoutError, Request};
+use hadris_fat_raw::{FatKind, Geometry};
 
 use crate::FatOptions;
 use crate::options::serial;
@@ -55,12 +55,16 @@ pub(crate) fn offset_sectors(offset: u64, sector_size: u64) -> Result<u64, Error
     Ok(offset / sector_size)
 }
 
-/// Plans the layout, adding reserved sectors until the data region starts
-/// on a multiple of `options.alignment` from the volume start. Without an
-/// explicit alignment or reserved sector count, it aligns the data region
-/// to the device's `physical` block size, when that is larger than a
-/// sector, from the start of the disk, which lies `offset` bytes before
-/// the volume.
+/// The least default alignment of FAT16 and FAT32, the page size of common
+/// flash storage. FAT12 keeps the standard floppy layouts.
+const DEFAULT_ALIGNMENT: u32 = 4096;
+
+/// Plans the layout, with the data region on a multiple of
+/// `options.alignment` from the volume start. Without an explicit alignment
+/// or reserved sector count, it aligns the data region to the larger of
+/// [`DEFAULT_ALIGNMENT`] and the device's `physical` block size, from the
+/// start of the disk, which lies `offset` bytes before the volume. A volume
+/// without room for that stays unaligned.
 fn plan(
     request: Request,
     sector_size: u32,
@@ -68,19 +72,38 @@ fn plan(
     offset: u64,
     options: &FatOptions,
 ) -> Result<Layout, ErrorKind> {
-    let mut layout = layout::plan(&request).map_err(layout_error)?;
-    let device = (options.reserved_sectors.is_none()
-        && physical > sector_size
-        && physical.is_power_of_two())
-    .then_some(physical);
-    let (align, base) = match (options.alignment, device) {
-        (Some(align), _) => (align, 0),
-        (None, Some(physical)) => (physical, offset),
-        (None, None) => return Ok(layout),
-    };
-    if !align.is_power_of_two() || align < sector_size {
-        return Err(ErrorKind::InvalidInput);
+    let layout = layout::plan(&request).map_err(layout_error)?;
+    if let Some(align) = options.alignment {
+        if !align.is_power_of_two() || align < sector_size {
+            return Err(ErrorKind::InvalidInput);
+        }
+        return aligned(request, sector_size, layout, align, 0);
     }
+    if options.reserved_sectors.is_some() {
+        return Ok(layout);
+    }
+    let mut align = sector_size;
+    if physical.is_power_of_two() {
+        align = align.max(physical);
+    }
+    if layout.kind() != FatKind::Fat12 {
+        align = align.max(DEFAULT_ALIGNMENT);
+    }
+    match aligned(request, sector_size, layout, align, offset) {
+        Ok(better) if better.kind() == layout.kind() => Ok(better),
+        _ => Ok(layout),
+    }
+}
+
+/// Adds reserved sectors to `layout` until its data region starts on a
+/// multiple of `align` from `base` bytes before the volume.
+fn aligned(
+    request: Request,
+    sector_size: u32,
+    mut layout: Layout,
+    align: u32,
+    base: u64,
+) -> Result<Layout, ErrorKind> {
     let align = align as u64;
     for _ in 0..8 {
         let short = (align - (base + layout.data_start()) % align) % align;
@@ -423,3 +446,48 @@ mod tree {
 
 alloc_tree! { pub use tree::write; }
 alloc_tree! { pub(crate) use tree::{Capacity, check_capacity, check_contents, populate, tree_seed}; }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_alignment_never_refuses_a_size_or_changes_the_variant() {
+        let kinds = [
+            None,
+            Some(FatKind::Fat12),
+            Some(FatKind::Fat16),
+            Some(FatKind::Fat32),
+        ];
+        // Every size up to 40 MiB in 7 KiB steps, then around the size where
+        // the automatic choice moves to FAT32, and up to 64 GiB.
+        let sizes = (32..40 << 10)
+            .step_by(7)
+            .chain((511 << 10..513 << 10).step_by(1))
+            .chain((1..64).map(|gib| gib << 20));
+        let mut unaligned = 0;
+        for kib in sizes {
+            for kind in kinds {
+                for offset in [0, 63 * 512] {
+                    let mut request = Request::new(512, kib * 2);
+                    if let Some(kind) = kind {
+                        request = request.with_kind(kind);
+                    }
+                    let options = FatOptions::new();
+                    let Ok(natural) = layout::plan(&request) else {
+                        continue;
+                    };
+                    let chosen = plan(request, 512, 512, offset, &options).unwrap();
+                    assert_eq!(chosen.kind(), natural.kind(), "{kib} KiB {kind:?}");
+                    if natural.kind() == FatKind::Fat12 {
+                        assert_eq!(chosen, natural, "{kib} KiB");
+                    } else if (offset + chosen.data_start()) % 4096 != 0 {
+                        assert_eq!(chosen, natural, "{kib} KiB {kind:?}");
+                        unaligned += 1;
+                    }
+                }
+            }
+        }
+        assert!(unaligned < 20, "{unaligned} sizes stayed unaligned");
+    }
+}

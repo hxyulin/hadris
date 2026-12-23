@@ -601,7 +601,7 @@ Option reshape:
 | `BootOptions::write_boot_catalog` | `ElTorito::with_catalog_path(path)` makes the catalog visible as a file |
 | `hybrid_boot: Some(HybridBootOptions { .. })`, `PartitionScheme` | `with_hybrid(Hybrid::mbr() / Hybrid::gpt() / Hybrid::gpt_hybrid_mbr())`, `with_bootstrap(&[u8])` |
 | `HybridBootOptions::with_efi_boot_partition`, `efi_boot_partition` | `Hybrid::with_appended(AppendedPartition::esp(content))` and `BootEntry::uefi_appended(0)` |
-| `IsoImageWriter::create_with_allocation_floor` | `IsoOptions::with_min_blocks` |
+| `IsoImageWriter::create_with_allocation_floor` | `IsoOptions::with_first_data_block` |
 | `estimator::estimate`, `estimate_tree` | `hadris_iso::plan(&tree, &options)?.size()` |
 | `IsoModifier` with `ModifyOp` | `hadris_iso::sync::Session::open(dev)`, `tree_mut()`, `write(&options, SessionMode::{Append, Rewrite})` |
 
@@ -1279,7 +1279,7 @@ Writing:
 | V2 path | V3 path or replacement |
 |---|---|
 | `write::IsoImageWriter::create` | `hadris_iso::sync::write(dev, &tree, &IsoOptions)`; `hadris_iso::plan` without I/O |
-| `IsoImageWriter::create_with_allocation_floor` | `IsoOptions::with_min_blocks` |
+| `IsoImageWriter::create_with_allocation_floor` | `IsoOptions::with_first_data_block` |
 | `write::{InputTree, InputFiles, InputEntry, File}` | `hadris_fs::Tree`, `hadris_fs::Node` |
 | `write::InputEntryKind`, `write::FileSource` (`unstable-streaming`) | `hadris_fs::Content` (`bytes`, `empty`), `hadris_fs::host::file(path)` |
 | `write::InputMetadata` | `hadris_fs::SetAttr` with `Node::with_attrs` |
@@ -1459,6 +1459,10 @@ removed features. These APIs changed between it and 3.0.0:
 | Exhaustive `match` on `hadris_iso::raw::VolumeDescriptor` | Add a `_` arm; the enum is `#[non_exhaustive]` |
 | `hadris_iso_raw::FileFlags` from `bitflags` | A plain type with the same constants, `empty`, `bits`, `from_bits_retain`, `contains`, `union` and `\|`; `without(flags)` replaces `remove` and `difference`. Test and combine other flags through `bits()`; `insert`, `set`, `all`, iteration and the remaining `bitflags` methods are gone |
 | `hadris` feature `apfs-encryption` | `unstable-apfs-encryption` |
+| `hadris::Select::Index(slot)` | `Select::Slot(slot)`; it takes `Partition::slot`, not an index into `detect_partitions` |
+| `IsoOptions::with_min_blocks(n)`, `min_blocks()` | `with_first_data_block(n)`, `first_data_block()`. `with_min_image_blocks` sets the least image size, as `UdfOptions::with_min_blocks` does |
+| `hadris_fat::exfat::embedded::{Node, Entry<'a>}` | `Node<'mount>` and `Entry<'a, 'mount>`, as in `hadris_fat::embedded` |
+| `exfat::embedded::async_::ExFat::close(file)` | `close(file).await` |
 | `hadris::FormatOptions::Udf(options)` | `hadris::udf::sync::write(&mut dev, &Tree::new(), &options)`, which writes the same empty read-only image |
 
 `hadris-iso-raw` moves to 0.3 for the `VolumeDescriptor` and `FileFlags`
@@ -1492,6 +1496,14 @@ These behaviours changed too:
 - `Disk::set_bootstrap` keeps the MBR disk signature unless the code is longer
   than 440 bytes, and rewriting a GPT keeps the active flag of its protective
   MBR entry.
+- `format` starts the data region of FAT16 and FAT32 volumes on a 4096-byte
+  boundary by default, by adding reserved sectors. `with_alignment(512)` gives
+  the old layout on 512-byte sectors.
+- `write_bridge` pads the image to `UdfOptions::with_min_blocks`, which it
+  ignored.
+- Embedded `ExFat::open_node` fails with `InvalidHandle` for an entry of
+  another mount, which it could open as a different file, and for a stale
+  entry, which failed with `NotFound`.
 - The FAT and exFAT tree writers and `hadris fat create` flush the filesystem
   at most four times instead of several times per file. A crash of the machine
   while writing can leave a corrupt image rather than a partial one. Mounts
