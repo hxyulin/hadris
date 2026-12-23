@@ -43,7 +43,8 @@ from one source:
   `close` mark it open, and only the last name of an open node refuses
   removal (`ErrorKind::Busy`). `close` publishes size and times, `fsync`
   and `sync` are durable. The write half defaults to
-  `ErrorKind::ReadOnly`. The trait docs hold the full contract and the
+  `ErrorKind::ReadOnly`, and a driver with writes must implement `sync`.
+  The trait docs hold the full contract and the
   rules for adding methods after 3.0
 - `Volume<F>` (`std` in `sync`, `alloc` in `async_`), which owns a
   filesystem behind a lock and shares it between threads and tasks, with

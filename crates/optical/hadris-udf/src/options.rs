@@ -69,9 +69,9 @@ impl UdfOptions {
         Self { revision, ..self }
     }
 
-    /// Makes the volume at least `blocks` 2048-byte blocks long; the
-    /// partition then runs to the anchor 257 blocks before the end, leaving
-    /// free space after the files.
+    /// Pads the volume to at least `blocks` 2048-byte blocks; the partition
+    /// then runs to the anchor 257 blocks before the end. The volume is
+    /// read-only, so the padding is not recorded as free space.
     pub fn with_min_blocks(self, blocks: u64) -> Self {
         Self {
             min_blocks: blocks,

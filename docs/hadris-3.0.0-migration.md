@@ -894,8 +894,9 @@ prints more.
   level 3 unless `--no-joliet`, and the enhanced tree. To get Joliet back,
   pass `-J`. Symlinks in the source are stored instead of refused.
 - Paths inside an image may start with `/` or `./` in every format.
-- Unreadable source entries are skipped with a warning, and `create` dates
-  images with `SOURCE_DATE_EPOCH` when it is set.
+- A source entry that cannot be read fails `create` with status 3. With
+  `SOURCE_DATE_EPOCH` set, `create` dates images with it and lowers later file
+  times to it.
 - `hadris fat` handles exFAT in every command.
 - `hadris iso ls`, `cat` and `extract` read Rock Ridge or Joliet names first
   and fall back to the primary tree, ignoring ASCII case.
@@ -1458,6 +1459,7 @@ removed features. These APIs changed between it and 3.0.0:
 | Exhaustive `match` on `hadris_iso::raw::VolumeDescriptor` | Add a `_` arm; the enum is `#[non_exhaustive]` |
 | `hadris_iso_raw::FileFlags` from `bitflags` | A plain type with the same constants, `empty`, `bits`, `from_bits_retain`, `contains`, `union` and `\|`; `without(flags)` replaces `remove` and `difference`. Test and combine other flags through `bits()`; `insert`, `set`, `all`, iteration and the remaining `bitflags` methods are gone |
 | `hadris` feature `apfs-encryption` | `unstable-apfs-encryption` |
+| `hadris::FormatOptions::Udf(options)` | `hadris::udf::sync::write(&mut dev, &Tree::new(), &options)`, which writes the same empty read-only image |
 
 `hadris-iso-raw` moves to 0.3 for the `VolumeDescriptor` and `FileFlags`
 changes.
@@ -1482,6 +1484,26 @@ These behaviours changed too:
   `hadris_iso::Detail::DirectoryCount`.
 - `UdfFs` reads the symlink targets macOS `hdiutil makehybrid` stores as plain
   text. They failed with `Corrupt`, which stopped extraction.
+- `IsoFs` and `Session` read the symlinks `hdiutil makehybrid` writes without
+  an `SL` entry. They failed with `InvalidInput`, which stopped extraction.
+- The default `FileSystem::sync` fails with `Unsupported` on a writable
+  filesystem, and the default `fsync` calls `sync`. Both returned `Ok` without
+  flushing. A driver or wrapper with writes must implement `sync`.
+- `Disk::set_bootstrap` keeps the MBR disk signature unless the code is longer
+  than 440 bytes, and rewriting a GPT keeps the active flag of its protective
+  MBR entry.
+- The FAT and exFAT tree writers and `hadris fat create` flush the filesystem
+  at most four times instead of several times per file. A crash of the machine
+  while writing can leave a corrupt image rather than a partial one. Mounts
+  keep the `Durability::Ordered` default.
+- The futures of async `Volume` calls are up to nine times smaller. Spawning
+  one over `AnyFs` could overflow a Tokio worker's stack in debug builds.
+- Embedded FAT and exFAT binaries no longer link a 64-bit division routine for
+  block arithmetic, which saves 0.6 to 1.1 KB of flash.
+- `hadris iso`, `udf`, `cpio` and `fat create`, `iso mkisofs` and `udf bridge`
+  fail with status 3 on a source directory they cannot read. They left out its
+  contents and exited with 0.
+- Those commands lower file times later than `SOURCE_DATE_EPOCH` to it.
 - `hadris iso verify` reports unreadable Rock Ridge entries without
   `--strict`.
 - Rock Ridge images can hold files whose shortened names collide at any name

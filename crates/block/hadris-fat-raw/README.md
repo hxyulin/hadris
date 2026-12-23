@@ -132,7 +132,7 @@ assert_eq!(entry.lfn_checksum(), lfn_checksum(b"README  TXT"));
 
 ## Documentation
 
-- [API reference](https://docs.rs/hadris-fat-raw/0.3.2)
+- [API reference](https://docs.rs/hadris-fat-raw/0.3.3)
 - [`hadris-fat`](../hadris-fat), the drivers built on this crate
 
 ## License
