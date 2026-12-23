@@ -92,7 +92,7 @@ fn round_trip(dev: Dev, select: Select, name: &str, data: &[u8]) -> Dev {
 
 #[test]
 fn an_mbr_partition_round_trips() {
-    let dev = round_trip(mbr_disk(), Select::Index(1), "MBR.TXT", b"through the mbr");
+    let dev = round_trip(mbr_disk(), Select::Slot(1), "MBR.TXT", b"through the mbr");
     let fs = open_partition(dev, Select::First, MountOptions::new().read_only()).unwrap();
     assert!(matches!(fs, AnyFs::Fat(_)));
     let window = fs.into_inner();
@@ -101,7 +101,7 @@ fn an_mbr_partition_round_trips() {
 
 #[test]
 fn a_gpt_partition_round_trips_by_index_and_guid() {
-    let dev = round_trip(gpt_disk(), Select::Index(0), "ESP.TXT", b"esp");
+    let dev = round_trip(gpt_disk(), Select::Slot(0), "ESP.TXT", b"esp");
     let dev = round_trip(dev, Select::Guid(DATA), "DATA.TXT", b"data");
 
     let fs = open_partition(dev, Select::First, MountOptions::new().read_only()).unwrap();
@@ -110,7 +110,7 @@ fn a_gpt_partition_round_trips_by_index_and_guid() {
     let mut fs = open_partition(dev, Select::Guid(ESP), MountOptions::new().read_only()).unwrap();
     assert_eq!(get(&mut fs, "/ESP.TXT"), b"esp");
     let dev = fs.into_inner().into_inner();
-    let fs = open_partition(dev, Select::Index(1), MountOptions::new().read_only()).unwrap();
+    let fs = open_partition(dev, Select::Slot(1), MountOptions::new().read_only()).unwrap();
     assert_eq!(fs.image_format(), ImageFormat::ExFat);
 }
 
@@ -143,13 +143,13 @@ fn detect_partitions_lists_each_partition() {
 
 #[test]
 fn a_missing_partition_or_table_gives_the_device_back() {
-    for select in [Select::Index(7), Select::Guid(Guid::from_bytes([0x44; 16]))] {
+    for select in [Select::Slot(7), Select::Guid(Guid::from_bytes([0x44; 16]))] {
         let err = open_partition(gpt_disk(), select, MountOptions::new()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert_eq!(err.into_parts().1.into_inner().len(), 16 << 20);
     }
 
-    let err = open_partition(mbr_disk(), Select::Index(0), MountOptions::new()).unwrap_err();
+    let err = open_partition(mbr_disk(), Select::Slot(0), MountOptions::new()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotRecognized);
 
     let mut empty = device(8 << 20, 512);
@@ -212,13 +212,13 @@ fn first_prefers_filesystem_errors_to_partitions_past_the_end() {
     assert_eq!(err.into_parts().1.into_inner().len(), 6 << 20);
 
     let err =
-        open_partition(truncated_disk(None), Select::Index(0), MountOptions::new()).unwrap_err();
+        open_partition(truncated_disk(None), Select::Slot(0), MountOptions::new()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
 
 #[test]
 fn any_fs_reaches_format_extras() {
-    let mut fs = open_partition(gpt_disk(), Select::Index(0), MountOptions::new()).unwrap();
+    let mut fs = open_partition(gpt_disk(), Select::Slot(0), MountOptions::new()).unwrap();
     assert_eq!(fs.volume_serial().unwrap(), Some(0x1234_5678));
     put(&mut fs, "RUN.BIN", &[7u8; 3000]);
     let node = fs.resolve(b"/RUN.BIN", Resolve::Lexical).unwrap();
@@ -239,13 +239,13 @@ fn any_fs_reaches_format_extras() {
     );
     let dev = fs.unmount().unwrap().into_inner();
 
-    let mut fs = open_partition(dev, Select::Index(1), MountOptions::new()).unwrap();
+    let mut fs = open_partition(dev, Select::Slot(1), MountOptions::new()).unwrap();
     assert_eq!(fs.volume_serial().unwrap(), Some(0xCAFE_F00D));
     fs.set_label(Some("Data")).unwrap();
     let mut buf = [0u8; 64];
     assert_eq!(fs.label(&mut buf).unwrap(), Some("Data"));
     let dev = fs.unmount().unwrap().into_inner();
-    let mut fs = open_partition(dev, Select::Index(0), MountOptions::new().read_only()).unwrap();
+    let mut fs = open_partition(dev, Select::Slot(0), MountOptions::new().read_only()).unwrap();
     assert_eq!(fs.set_label(None).unwrap_err().kind(), ErrorKind::ReadOnly);
 
     let mut tree = Tree::new();
@@ -319,7 +319,7 @@ mod asynch {
 
         let err = block_on(hadris::async_::open_partition(
             dev,
-            Select::Index(9),
+            Select::Slot(9),
             MountOptions::new(),
         ))
         .unwrap_err();

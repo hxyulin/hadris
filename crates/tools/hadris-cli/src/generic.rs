@@ -75,7 +75,7 @@ fn open(source: &Source) -> Result<AnyFs<Device>> {
     let dev =
         FileDevice::open(image).with_context(|| format!("cannot open {}", image.display()))?;
     if let Some(slot) = source.locate.partition {
-        return hadris::sync::open_partition(dev, Select::Index(slot), options)
+        return hadris::sync::open_partition(dev, Select::Slot(slot), options)
             .map_err(MountError::into_error)
             .with_context(context);
     }

@@ -457,7 +457,7 @@ pub async fn open_partition<D: BlockDevice>(
     let mut unreachable = None;
     for partition in disk.partitions() {
         let chosen = match select {
-            Select::Index(slot) => partition.slot() == slot,
+            Select::Slot(slot) => partition.slot() == slot,
             Select::Guid(guid) => partition.unique_guid() == Some(guid),
             Select::First => true,
         };
