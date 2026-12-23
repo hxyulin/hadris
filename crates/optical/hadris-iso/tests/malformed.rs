@@ -573,3 +573,71 @@ macro_rules! timestamp_regressions {
 timestamp_regressions!(sync, partial_timestamps_sync, sync_case);
 #[cfg(feature = "async")]
 timestamp_regressions!(async_, partial_timestamps_async, async_case);
+
+macro_rules! plain_symlinks {
+    ($mode:ident, $name:ident, $run:ident) => {
+        /// macOS `hdiutil makehybrid` marks a symlink in `PX` alone and
+        /// stores its target as file data.
+        #[test]
+        fn $name() {
+            $run!(async {
+                #[allow(unused_imports)]
+                use hadris_fs::$mode::FileSystem;
+                use hadris_fs::{ErrorKind, MountOptions};
+                use hadris_iso::$mode::{IsoFs, Session};
+                use hadris_storage::MemDevice;
+
+                let mut area = nm(b"link");
+                area.extend(px(0o120_777, 1, 0));
+                let mount = |bytes| MemDevice::new(bytes, common::SECTOR);
+                let (bytes, nodes) = files(&[(b"LINK;1", area.clone(), 5)]);
+                let mut fs = IsoFs::mount(mount(bytes.clone()), MountOptions::new())
+                    .await
+                    .unwrap();
+                assert_eq!(fs.stat(nodes[0]).await.unwrap().len(), 5);
+                let mut buf = [0u8; 8];
+                assert_eq!(fs.readlink(nodes[0], &mut buf).await.unwrap(), b"hello");
+                let err = fs.readlink(nodes[0], &mut buf[..4]).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+                let session = Session::open(mount(bytes.clone())).await.unwrap();
+                let link = session.tree().get("link").unwrap();
+                assert_eq!(link.target(), Some(&b"hello"[..]));
+
+                let mut control = bytes;
+                control[90 * 2048 + 2] = 0;
+                let split = area.clone();
+                let (empty, _) = files(&[(b"LINK;1", area, 0)]);
+                for bytes in [control, empty] {
+                    let mut fs = IsoFs::mount(mount(bytes), MountOptions::new())
+                        .await
+                        .unwrap();
+                    let err = fs.readlink(nodes[0], &mut buf).await.unwrap_err();
+                    assert_eq!(err.kind(), ErrorKind::Corrupt);
+                }
+
+                let extent = |len| (&b"LINK;1"[..], split.clone(), len);
+                let (mut bytes, nodes) = files(&[extent(5), extent(0), extent(2)]);
+                for node in &nodes[..2] {
+                    bytes[node.get() as usize + 25] |= 0x80;
+                }
+                let mut fs = IsoFs::mount(mount(bytes.clone()), MountOptions::new())
+                    .await
+                    .unwrap();
+                assert_eq!(fs.readlink(nodes[0], &mut buf).await.unwrap(), b"hellohe");
+                let err = fs.readlink(nodes[0], &mut buf[..6]).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+
+                bytes[nodes[2].get() as usize + 26] = 1;
+                let mut fs = IsoFs::mount(mount(bytes), MountOptions::new())
+                    .await
+                    .unwrap();
+                let err = fs.readlink(nodes[0], &mut buf).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::Unsupported);
+            });
+        }
+    };
+}
+
+plain_symlinks!(sync, plain_symlink_targets_sync, sync_case);
+#[cfg(feature = "async")]
+plain_symlinks!(async_, plain_symlink_targets_async, async_case);

@@ -109,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `open_partition(dev, select, options)` reads the MBR or GPT of `dev` and
 mounts the partition `select` names as `open` mounts a whole device:
-`Select::Index(slot)` by its table slot (`Partition::slot`, the GPT entry
+`Select::Slot(slot)` by its table slot (`Partition::slot`, the GPT entry
 index or the MBR slot, with logical partitions from 4), `Select::Guid(guid)`
 by its unique partition GUID, or `Select::First` for the first partition
 holding a filesystem that mounts. The filesystem's device is the

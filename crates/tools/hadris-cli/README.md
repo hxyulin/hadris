@@ -151,8 +151,9 @@ remain unsupported.
   once the new image is complete and a device is written in place. A failed
   `create` leaves no partial output. cpio also writes to standard output with
   `-o -`.
-- Unreadable source entries are skipped with a warning, and images are dated
-  with `SOURCE_DATE_EPOCH` when it is set. FAT12/16/32 store local times
+- A source entry that cannot be read fails `create` with status 3. When
+  `SOURCE_DATE_EPOCH` is set, it dates the image, and later file times are
+  lowered to it. FAT12/16/32 store local times
   without a zone: `create` and `extract` use the host's zone, or UTC when
   `create` sees `SOURCE_DATE_EPOCH`.
 - `extract` writes into `-o/--output` (default `.`), and `-p/--path` picks

@@ -273,9 +273,10 @@ impl FatOptions {
     /// multiple of it, by adding reserved sectors: a power of two of at
     /// least the sector size. Without it or
     /// [`with_reserved_sectors`](Self::with_reserved_sectors), the data
-    /// region is aligned to the device's physical block size when that is
-    /// larger than a sector, measured from the start of the disk: the
-    /// partition offset is taken into account.
+    /// region is aligned to the device's physical block size, and to at
+    /// least 4096 bytes on FAT16 and FAT32, if the volume has room. That is
+    /// measured from the start of the disk: the partition offset is taken
+    /// into account.
     pub const fn with_alignment(mut self, bytes: u32) -> Self {
         self.alignment = Some(bytes);
         self

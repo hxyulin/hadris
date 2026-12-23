@@ -97,7 +97,7 @@ pub enum Select {
     /// [`Partition::slot`](crate::part::Partition::slot) numbers it: the GPT
     /// entry index, the MBR slot (0 to 3), or 4 and up for MBR logical
     /// partitions.
-    Index(usize),
+    Slot(usize),
     /// The GPT partition with this unique partition GUID.
     Guid(crate::part::Guid),
     /// The first partition, in table order, holding a filesystem that

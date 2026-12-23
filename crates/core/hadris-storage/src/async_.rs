@@ -5,8 +5,8 @@ use crate::{BlockIndex, BlockSize, MemBuffer, MemDevice, Partition};
 use core::task::{Context, Poll};
 use hadris_io::{Error, ErrorType};
 
+pub(crate) use crate::block_poll::track_poll;
 pub use crate::block_poll::{BlockDevice, Operation, SendBlockDevice};
-pub(crate) use crate::block_poll::{cancel_pending, track_poll};
 
 impl<T> BlockDevice for T
 where

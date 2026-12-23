@@ -196,7 +196,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
         &mut self,
         dir: Dir,
         from: DirCursor,
-        mut each: impl FnMut(&Entry<'_>) -> ControlFlow<()>,
+        mut each: impl FnMut(&Entry<'_, 'mount>) -> ControlFlow<()>,
     ) -> FsResult<(), D::Error> {
         let Ok(mut slot) = u32::try_from(from.into_raw()) else {
             return Ok(());
@@ -205,7 +205,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
         let mut walk = DirWalk::new(dir.extent(self.geo.root()));
         let mut named = Named::new();
         while self.next_set(&mut walk, &mut slot, &mut named).await? {
-            let entry = Entry::new(named.name(), named.head, Node::new(dir, named.slot), zone);
+            let entry = Entry::new(named.name(), named.head, Node::new(self.owner, dir, named.slot), zone);
             if each(&entry).is_break() {
                 break;
             }
@@ -233,20 +233,24 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
 
     /// Opens the file a listed [`Entry`] names, without a lookup. The
     /// position is valid until its directory changes; one that no longer
-    /// holds a file fails with [`ErrorKind::NotFound`].
+    /// holds a file, or from another mount, fails with
+    /// [`ErrorKind::InvalidHandle`].
     ///
     /// # Errors
     ///
     /// Returns the same option, access and slot-limit errors as [`open`](Self::open),
-    /// [`ErrorKind::NotFound`] for a stale entry position, or corrupt-directory/device
-    /// errors.
-    pub async fn open_node(&mut self, node: Node, options: OpenOptions) -> FsResult<File<'mount>, D::Error> {
+    /// [`ErrorKind::InvalidHandle`] for a stale or foreign entry position, or
+    /// corrupt-directory/device errors.
+    pub async fn open_node(&mut self, node: Node<'_>, options: OpenOptions) -> FsResult<File<'mount>, D::Error> {
         let index = self.check_open(options)?;
+        if !node.belongs_to(self.owner) {
+            return Err(ErrorKind::InvalidHandle.into());
+        }
         let mut walk = DirWalk::new(node.dir().extent(self.geo.root()));
         let mut slot = node.slot();
         let mut found = Named::new();
         if !self.next_set(&mut walk, &mut slot, &mut found).await? || found.slot != node.slot() {
-            return Err(ErrorKind::NotFound.into());
+            return Err(ErrorKind::InvalidHandle.into());
         }
         self.open_head(index, found.head)
     }
@@ -299,7 +303,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidHandle`] for a stale or foreign file.
-    pub fn close(&mut self, file: File<'_>) -> FsResult<(), D::Error> {
+    pub async fn close(&mut self, file: File<'_>) -> FsResult<(), D::Error> {
         let index = self.slot(&file)?;
         self.files[index] = FileSlot::FREE;
         Ok(())

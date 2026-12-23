@@ -20,7 +20,7 @@ impl Planner<'_> {
         let files = self.file_order(&order);
         let desc_end = self.base.descriptors + self.descriptor_count();
         let first = desc_end
-            .max(self.opts.min_blocks())
+            .max(self.opts.first_data_block())
             .max(self.base.first_block);
         if first > u64::from(u32::MAX) {
             return Err(too_large());

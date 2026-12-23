@@ -166,6 +166,7 @@ pub(crate) fn track_poll<T>(
     result
 }
 
+#[cfg(feature = "alloc")]
 pub(crate) fn cancel_pending(pending: &mut bool, cancel: impl FnOnce()) {
     if *pending {
         cancel();
@@ -219,6 +220,10 @@ impl<D: BlockDevice + ?Sized> Future for Operation<'_, D> {
 }
 impl<D: BlockDevice + ?Sized> Drop for Operation<'_, D> {
     fn drop(&mut self) {
-        cancel_pending(&mut self.pending, || self.device.cancel(&mut self.state));
+        // Resetting `pending` here would be a store the optimizer keeps, so every
+        // future holding an operation would need drop glue even when `cancel` is empty.
+        if self.pending {
+            self.device.cancel(&mut self.state);
+        }
     }
 }

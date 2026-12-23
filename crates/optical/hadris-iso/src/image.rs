@@ -286,6 +286,14 @@ fn handle<E>(err: Error<E>, node: NodeId, view: &View) -> Error<E> {
     }
 }
 
+fn check_contiguous<E>(record: &DirectoryRecord) -> Result<(), Error<E>> {
+    let header = record.header();
+    if header.file_unit_size != 0 || header.interleave_gap_size != 0 || header.volume_sequence_number.get() > 1 {
+        return Err(Detail::Interleaved.error(ErrorKind::Unsupported));
+    }
+    Ok(())
+}
+
 impl View {
     fn new(info: Info, namespace: Namespace, root: Root, len: u64) -> Self {
         Self {
@@ -1043,10 +1051,7 @@ impl View {
             RecordChain::new(node.get(), record)
         };
         loop {
-            let header = chain.current.record.header();
-            if header.file_unit_size != 0 || header.interleave_gap_size != 0 || header.volume_sequence_number.get() > 1 {
-                return Err(Detail::Interleaved.error(ErrorKind::Unsupported));
-            }
+            check_contiguous(&chain.current.record)?;
             let end = chain.end();
             if offset < end {
                 let within = offset - chain.start;
@@ -1135,10 +1140,35 @@ impl View {
         let record = self.record_at(dev, link.get()).await.map_err(|err| handle(err, link, self))?;
         let mut scan = Scan::new().with_link(buf);
         self.scan(dev, &record, skip, &mut scan).await?;
-        if !scan.info.is_symlink() {
+        if scan.info.is_symlink() {
+            return Ok(scan.link_len()?);
+        }
+        if record.header().is_directory() || scan.info.file_type() != Some(FileType::Symlink) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        Ok(scan.link_len()?)
+        // macOS `hdiutil makehybrid` writes no `SL` entry and stores the
+        // target as the file's data.
+        let mut chain = RecordChain::new(link.get(), record);
+        let mut len = 0;
+        loop {
+            let extent = &chain.current.record;
+            check_contiguous(extent)?;
+            let end = usize::try_from(chain.end()).map_err(|_| ErrorKind::LimitExceeded)?;
+            let part = buf.get_mut(len..end).ok_or(ErrorKind::LimitExceeded)?;
+            if !part.is_empty() {
+                let base = self.extent_start(extent).ok_or(ErrorKind::Corrupt)?;
+                read_bytes(dev, self.len, base, part).await?;
+            }
+            len = end;
+            if !chain.advance(self, dev, None).await? {
+                break;
+            }
+        }
+        let target = &buf[..len];
+        if target.is_empty() || target.iter().any(u8::is_ascii_control) {
+            return Err(Detail::SystemUse.corrupt());
+        }
+        Ok(target.len())
     }
 
     async fn rock_ridge_info<D: BlockDevice>(&mut self, dev: &mut D, node: NodeId) -> Result<Option<RockRidgeInfo>, Error<D::Error>> {

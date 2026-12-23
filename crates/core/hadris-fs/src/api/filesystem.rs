@@ -11,9 +11,10 @@ io_transform! {
 /// Every format implements it, and every method takes `&mut self`, so a
 /// kernel, a FUSE layer or a format tool calls it directly and shares a
 /// volume through `Volume` only when it wants to. The read half is
-/// required; the write half defaults to [`ErrorKind::ReadOnly`] and `sync`
-/// and `fsync` to success, so a read-only format implements only the read
-/// half and gains writes later by overriding them.
+/// required; the write half defaults to [`ErrorKind::ReadOnly`], and `sync`
+/// and `fsync` succeed by default on a read-only mount, so a read-only format
+/// implements only the read half and gains writes later by overriding them.
+/// A driver or wrapper with writes must implement `sync`.
 ///
 /// `&mut F` and, with `alloc`, `Box<F>` forward to the underlying filesystem.
 ///
@@ -244,15 +245,15 @@ pub trait FileSystem {
     }
 
     /// Makes one node durable: writes its pending data and metadata, then
-    /// flushes the device. The default has nothing to write and succeeds.
+    /// flushes the device. The default calls [`sync`](Self::sync).
     ///
     /// # Errors
     ///
     /// Returns an error if pending changes cannot be written or the device
-    /// cannot be flushed. The default implementation succeeds.
+    /// cannot be flushed.
     async fn fsync(&mut self, node: NodeId) -> FsResult<(), Self::DeviceError> {
         let _ = node;
-        Ok(())
+        self.sync().await
     }
 
     /// Creates the empty file `name` in `dir` with `attrs` and pins it.
@@ -332,13 +333,18 @@ pub trait FileSystem {
     }
 
     /// Writes every piece of cached metadata and flushes the device. The
-    /// default has nothing to write and succeeds.
+    /// default succeeds when [`Capabilities::writable`] is false, since there
+    /// is nothing to write.
     ///
     /// # Errors
     ///
     /// Returns an error if pending metadata cannot be written or the device
-    /// cannot be flushed. The default implementation succeeds.
+    /// cannot be flushed. The default fails with [`ErrorKind::Unsupported`]
+    /// on a writable filesystem, whose changes it cannot make durable.
     async fn sync(&mut self) -> FsResult<(), Self::DeviceError> {
+        if self.capabilities().writable() {
+            return Err(ErrorKind::Unsupported.into());
+        }
         Ok(())
     }
 }

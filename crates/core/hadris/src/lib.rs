@@ -24,7 +24,7 @@
 //!   damage a mount would report. With `alloc`, `open` mounts the first
 //!   filesystem found as an `AnyFs`, `open_partition` mounts the MBR or GPT
 //!   partition a `Select` names, `detect_partitions` gives a `Detection` per
-//!   partition, and with `write`, `format` writes an empty FAT, exFAT or UDF
+//!   partition, and with `write`, `format` writes an empty FAT or exFAT
 //!   volume from a `FormatOptions`. `AnyFs` reaches the format extras
 //!   `extents`, `volume_serial` and `set_label` by `match`.
 //! - `apfs`: the read-only APFS preview, behind `unstable-apfs`. With
@@ -208,8 +208,6 @@ pub enum FormatOptions {
     Fat(hadris_fat::FatOptions),
     /// An exFAT volume.
     ExFat(hadris_fat::exfat::ExFatOptions),
-    /// A UDF volume.
-    Udf(hadris_udf::UdfOptions),
 }
 
 /// Detection, opening and formatting with blocking I/O.
@@ -244,8 +242,6 @@ pub mod sync {
 
     #[cfg(all(feature = "alloc", feature = "write"))]
     use hadris_fat::{exfat::sync::format as exfat_format, sync::format as fat_format};
-    #[cfg(all(feature = "alloc", feature = "write"))]
-    use hadris_udf::sync::write as udf_write;
 
     #[cfg(feature = "alloc")]
     use hadris_part::sync::{open as part_open, read as part_read};

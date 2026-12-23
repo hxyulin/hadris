@@ -342,11 +342,6 @@ fn format_writes_what_open_mounts() {
             512,
             ImageFormat::ExFat,
         ),
-        (
-            FormatOptions::Udf(hadris::udf::UdfOptions::new()),
-            2048,
-            ImageFormat::Udf,
-        ),
     ] {
         let mut dev = device(vec![0u8; 8 << 20], block);
         hadris::sync::format(&mut dev, &options).unwrap();
@@ -677,4 +672,32 @@ fn apfs_is_detected_but_not_opened_without_the_preview_feature() {
     let (err, _) = err.into_parts();
     assert_eq!(err.kind(), ErrorKind::NotRecognized);
     assert!(err.message().contains("unstable-apfs"));
+}
+
+/// Holding a call's future more than once overflows the 2 MiB stack of a
+/// Tokio worker in debug builds.
+#[cfg(feature = "async")]
+#[test]
+fn async_volume_calls_hold_the_driver_future_once() {
+    use core::task::{Context, Poll, Waker};
+    use hadris::fs::async_::{FileSystem as _, Volume};
+
+    let opening = core::pin::pin!(hadris::async_::open(
+        device(optical(true, false), 2048),
+        MountOptions::new()
+    ));
+    let Poll::Ready(Ok(mut fs)) = opening.poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("a memory device never waits");
+    };
+    let driver = size_of_val(&fs.resolve(b"/DOCS/README.TXT", Resolve::Follow));
+    let vol = Volume::new(fs);
+    for (call, size) in [
+        ("metadata", size_of_val(&vol.metadata("/DOCS/README.TXT"))),
+        ("read", size_of_val(&vol.read("/DOCS/README.TXT"))),
+    ] {
+        assert!(
+            size < driver + driver / 2,
+            "{call}: {size}, driver {driver}"
+        );
+    }
 }

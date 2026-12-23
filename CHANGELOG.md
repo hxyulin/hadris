@@ -6,22 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each published package owns its version and may be released independently.
 
-## [Unreleased]
-
-### Changed
-
-- **hadris-fat, hadris-cli:** The FAT and exFAT tree writers and
-  `hadris fat create` flush the filesystem four times at most instead of
-  several times per file. The command still syncs the finished file once before
-  moving it into place. The FAT32 image of the peer benchmark takes 28 ms instead of
-  642 ms on an Apple SSD. A crash of the machine while writing can leave a
-  corrupt image rather than a partial one, so write it again. Mounts keep the
-  `Durability::Ordered` default.
-- **hadris-fat, hadris-storage:** Embedded FAT and exFAT binaries no longer
-  link a 64-bit division routine for block arithmetic, which saves 0.6 to
-  1.1 KB of flash.
-
-## [3.0.0] - 2026-12-21
+## [3.0.0] - 2026-12-23
 
 The first stable release of the 3.0 API, described here against 2.5.0. It is a
 new API: every filesystem reads a block device, implements one shared
@@ -31,7 +16,7 @@ the same input tree. The
 maps each 2.x crate, item and command to its replacement.
 
 Every 3.x package moves to `3.0.0` together, and each has its own version from
-here on. The raw crates `hadris-fat-raw` `0.3.2`, `hadris-iso-raw` `0.3.0`,
+here on. The raw crates `hadris-fat-raw` `0.3.3`, `hadris-iso-raw` `0.3.0`,
 `hadris-udf-raw` `0.1.2` and `hadris-cpio-raw` `0.2.0` version separately.
 `hadris-ntfs`, `hadris-apfs` and `hadris-common` carry 3.x versions but are
 outside the stability promise: a 3.y minor release may break them, so depend
@@ -76,7 +61,9 @@ lists what changed after rc.5.
   the same input gives the same image.
 - **hadris-fat:** Short names use CP437 by default, and FAT times are local
   time with the UTC offset from `MountOptions`. `close` does not flush the
-  device; call `fsync` or `sync`.
+  device; call `fsync` or `sync`. `format` starts the data of FAT16 and FAT32
+  volumes on a 4096-byte boundary if the volume has room, unless the options
+  say otherwise.
 - **hadris-part:** Partition tables work on block devices, `open` returns a
   `hadris_storage::Partition`, and the caller passes in GUIDs.
 - **hadris-cpio:** `CpioReader` streams entries with caller-chosen name
@@ -86,7 +73,8 @@ lists what changed after rc.5.
 - **Command line:** One `hadris` binary from `hadris-cli` replaces the
   per-format binaries, as `hadris <format> <command>`. `create` refuses an
   existing output without `--force`, and `extract` never replaces an existing
-  file. A failed command exits with status 3, status 1 means that `verify`,
+  file. `create` fails on a source entry it cannot read instead of skipping
+  it. A failed command exits with status 3, status 1 means that `verify`,
   `compare` or `detect` found a problem, a difference or nothing, and invalid
   arguments exit with 2.
 
@@ -103,12 +91,15 @@ lists what changed after rc.5.
 - **hadris:** `detect` recognizes FAT, exFAT, ISO 9660, UDF, ISO/UDF bridges,
   cpio, MBR, GPT, NTFS and APFS, and reports damage. `open` and
   `open_partition` mount what it finds as an `AnyFs`, and `format` writes an
-  empty FAT, exFAT or UDF volume.
+  empty FAT or exFAT volume.
 - **hadris-fat:** An embedded API for firmware without an allocator:
   `embedded::{sync, async_}::Fat` reads and writes FAT12/16/32, and
   `exfat::embedded` reads exFAT, over 512-byte blocks in about 1 KiB of state.
 - **hadris-fat:** exFAT is stable, with reads, writes, `format`, `check` and
   the Volume GUID. `write` builds a FAT or exFAT volume from a `Tree`.
+  It and `hadris fat create` flush the filesystem at most four times, so a
+  crash of the machine while writing can leave a corrupt image. Write it
+  again.
 - **hadris-fat:** The drivers recover from a failed or cancelled operation
   while mounted. They order writes with device flushes, so a synced file
   survives a power cut during a later operation, within the limits the README

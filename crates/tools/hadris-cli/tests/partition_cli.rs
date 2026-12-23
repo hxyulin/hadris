@@ -42,7 +42,7 @@ fn device(len: usize, block: u32) -> Dev {
 }
 
 fn put(dev: Dev, slot: usize, name: &str, data: &[u8]) -> Dev {
-    let mut fs = open_partition(dev, Select::Index(slot), MountOptions::new()).unwrap();
+    let mut fs = open_partition(dev, Select::Slot(slot), MountOptions::new()).unwrap();
     let root = fs.root();
     let node = fs.create(root, Name::new(name), &SetAttr::new()).unwrap();
     fs.open(node, OpenMode::Write).unwrap();

@@ -23,7 +23,10 @@ macro_rules! async_only {
 #[allow(unused_macros)]
 macro_rules! watched {
     ($vol:expr, $body:block) => {
-        $vol.watch(async move $body).await
+        {
+            let mut call = core::pin::pin!(async move $body);
+            core::future::poll_fn(|cx| $vol.poll_watched(call.as_mut(), cx)).await
+        }
     };
 }
 

@@ -115,17 +115,17 @@ exclude the device driver:
 | thumbv6m-none-eabi (Cortex-M0+) | fat-log | 45300 | 1088 | 1960 | 4960 |
 | | fat | 50516 | 1088 | 1960 | 4920 |
 | | fat-unicode | 52592 | 1088 | 1960 | 4920 |
-| | fat-async | 94408 | 1088 | - | 13728 |
+| | fat-async | 85552 | 1088 | - | 13248 |
 | | exfat | 13908 | 1016 | 1960 | 4448 |
 | thumbv7em-none-eabihf (Cortex-M4F, M7) | fat-log | 44290 | 1088 | 1896 | 4776 |
 | | fat | 49750 | 1088 | 1896 | 4752 |
 | | fat-unicode | 51840 | 1088 | 1896 | 4752 |
-| | fat-async | 91056 | 1088 | - | 12944 |
+| | fat-async | 80758 | 1088 | - | 12444 |
 | | exfat | 13646 | 1016 | 1872 | 4320 |
 | riscv32imc-unknown-none-elf (ESP32-C3 class) | fat-log | 53712 | 1088 | 1888 | 4624 |
 | | fat | 60836 | 1088 | 1888 | 4624 |
 | | fat-unicode | 62954 | 1088 | 1888 | 4624 |
-| | fat-async | 104494 | 1088 | - | 12752 |
+| | fat-async | 92348 | 1088 | - | 12352 |
 | | exfat | 16024 | 1016 | 1856 | 4304 |
 
 - **Flash** is text, rodata and data of the whole image, which is the

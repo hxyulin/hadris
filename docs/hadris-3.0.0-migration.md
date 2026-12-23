@@ -384,7 +384,7 @@ Every driver implements `hadris_fs::sync::FileSystem` (and the
 | Names and nodes | `lookup`, `forget(node, count)`, `parent`, `resolve(path, Resolve)`, `stat`, `readdir(dir, cursor)`, `readlink` |
 | Data | `open(node, OpenMode)`, `close`, `read(node, offset, buf)` |
 | Writes (default `ReadOnly`) | `setattr`, `write`, `truncate`, `create`, `mkdir`, `unlink`, `rmdir`, `rename(.., RenameMode)` |
-| Durability (default `Ok`) | `fsync`, `sync` |
+| Durability | `fsync` (default calls `sync`), `sync` (default `Ok` on a read-only mount, otherwise `Unsupported`) |
 
 `lookup`, `parent`, `resolve`, `create` and `mkdir` pin the node they return;
 `forget` unpins it. A pin never blocks removal; removing the last name of an
@@ -601,7 +601,7 @@ Option reshape:
 | `BootOptions::write_boot_catalog` | `ElTorito::with_catalog_path(path)` makes the catalog visible as a file |
 | `hybrid_boot: Some(HybridBootOptions { .. })`, `PartitionScheme` | `with_hybrid(Hybrid::mbr() / Hybrid::gpt() / Hybrid::gpt_hybrid_mbr())`, `with_bootstrap(&[u8])` |
 | `HybridBootOptions::with_efi_boot_partition`, `efi_boot_partition` | `Hybrid::with_appended(AppendedPartition::esp(content))` and `BootEntry::uefi_appended(0)` |
-| `IsoImageWriter::create_with_allocation_floor` | `IsoOptions::with_min_blocks` |
+| `IsoImageWriter::create_with_allocation_floor` | `IsoOptions::with_first_data_block` |
 | `estimator::estimate`, `estimate_tree` | `hadris_iso::plan(&tree, &options)?.size()` |
 | `IsoModifier` with `ModifyOp` | `hadris_iso::sync::Session::open(dev)`, `tree_mut()`, `write(&options, SessionMode::{Append, Rewrite})` |
 
@@ -894,8 +894,9 @@ prints more.
   level 3 unless `--no-joliet`, and the enhanced tree. To get Joliet back,
   pass `-J`. Symlinks in the source are stored instead of refused.
 - Paths inside an image may start with `/` or `./` in every format.
-- Unreadable source entries are skipped with a warning, and `create` dates
-  images with `SOURCE_DATE_EPOCH` when it is set.
+- A source entry that cannot be read fails `create` with status 3. With
+  `SOURCE_DATE_EPOCH` set, `create` dates images with it and lowers later file
+  times to it.
 - `hadris fat` handles exFAT in every command.
 - `hadris iso ls`, `cat` and `extract` read Rock Ridge or Joliet names first
   and fall back to the primary tree, ignoring ASCII case.
@@ -1278,7 +1279,7 @@ Writing:
 | V2 path | V3 path or replacement |
 |---|---|
 | `write::IsoImageWriter::create` | `hadris_iso::sync::write(dev, &tree, &IsoOptions)`; `hadris_iso::plan` without I/O |
-| `IsoImageWriter::create_with_allocation_floor` | `IsoOptions::with_min_blocks` |
+| `IsoImageWriter::create_with_allocation_floor` | `IsoOptions::with_first_data_block` |
 | `write::{InputTree, InputFiles, InputEntry, File}` | `hadris_fs::Tree`, `hadris_fs::Node` |
 | `write::InputEntryKind`, `write::FileSource` (`unstable-streaming`) | `hadris_fs::Content` (`bytes`, `empty`), `hadris_fs::host::file(path)` |
 | `write::InputMetadata` | `hadris_fs::SetAttr` with `Node::with_attrs` |
@@ -1458,6 +1459,11 @@ removed features. These APIs changed between it and 3.0.0:
 | Exhaustive `match` on `hadris_iso::raw::VolumeDescriptor` | Add a `_` arm; the enum is `#[non_exhaustive]` |
 | `hadris_iso_raw::FileFlags` from `bitflags` | A plain type with the same constants, `empty`, `bits`, `from_bits_retain`, `contains`, `union` and `\|`; `without(flags)` replaces `remove` and `difference`. Test and combine other flags through `bits()`; `insert`, `set`, `all`, iteration and the remaining `bitflags` methods are gone |
 | `hadris` feature `apfs-encryption` | `unstable-apfs-encryption` |
+| `hadris::Select::Index(slot)` | `Select::Slot(slot)`; it takes `Partition::slot`, not an index into `detect_partitions` |
+| `IsoOptions::with_min_blocks(n)`, `min_blocks()` | `with_first_data_block(n)`, `first_data_block()`. `with_min_image_blocks` sets the least image size, as `UdfOptions::with_min_blocks` does |
+| `hadris_fat::exfat::embedded::{Node, Entry<'a>}` | `Node<'mount>` and `Entry<'a, 'mount>`, as in `hadris_fat::embedded` |
+| `exfat::embedded::async_::ExFat::close(file)` | `close(file).await` |
+| `hadris::FormatOptions::Udf(options)` | `hadris::udf::sync::write(&mut dev, &Tree::new(), &options)`, which writes the same empty read-only image |
 
 `hadris-iso-raw` moves to 0.3 for the `VolumeDescriptor` and `FileFlags`
 changes.
@@ -1482,6 +1488,38 @@ These behaviours changed too:
   `hadris_iso::Detail::DirectoryCount`.
 - `UdfFs` reads the symlink targets macOS `hdiutil makehybrid` stores as plain
   text. They failed with `Corrupt`, which stopped extraction.
+- `IsoFs` and `Session` read the symlinks `hdiutil makehybrid` writes without
+  an `SL` entry. They failed with `InvalidInput`, which stopped extraction.
+- The default `FileSystem::sync` fails with `Unsupported` on a writable
+  filesystem, and the default `fsync` calls `sync`. Both returned `Ok` without
+  flushing. A driver or wrapper with writes must implement `sync`.
+- `Disk::set_bootstrap` keeps the MBR disk signature unless the code is longer
+  than 440 bytes, and rewriting a GPT keeps the active flag of its protective
+  MBR entry.
+- `format` starts the data region of FAT16 and FAT32 volumes on a 4096-byte
+  boundary by default, by adding reserved sectors, if the volume has room.
+  `with_alignment(512)` gives the old layout on 512-byte sectors.
+- `write_bridge` pads the image to `UdfOptions::with_min_blocks`, which it
+  ignored.
+- Embedded `ExFat::open_node` fails with `InvalidHandle` for an entry of
+  another mount, which it could open as a different file, and for a stale
+  entry, which failed with `NotFound`.
+- The FAT and exFAT tree writers and `hadris fat create` flush the filesystem
+  at most four times instead of several times per file. A crash of the machine
+  while writing can leave a corrupt image rather than a partial one. Mounts
+  keep the `Durability::Ordered` default.
+- The futures of async `Volume` calls are up to nine times smaller. Spawning
+  one over `AnyFs` could overflow a Tokio worker's stack in debug builds.
+- Embedded FAT and exFAT binaries no longer link a 64-bit division routine for
+  block arithmetic, which saves 0.6 to 1.1 KB of flash.
+- Dropping an async device operation no longer writes to it. A device whose
+  `cancel` does nothing needs no cleanup code in the futures above it, which
+  saves 9 to 12 KB of flash and up to 0.5 KB of stack in the embedded async
+  FAT session.
+- `hadris iso`, `udf`, `cpio` and `fat create`, `iso mkisofs` and `udf bridge`
+  fail with status 3 on a source directory they cannot read. They left out its
+  contents and exited with 0.
+- Those commands lower file times later than `SOURCE_DATE_EPOCH` to it.
 - `hadris iso verify` reports unreadable Rock Ridge entries without
   `--strict`.
 - Rock Ridge images can hold files whose shortened names collide at any name

@@ -45,8 +45,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `host::write_tree` refuses names with separators or `..` components and never
-writes through an existing host symlink, so an untrusted image cannot escape
-the target directory.
+writes through an existing host symlink, so extraction writes only inside the
+target directory. It keeps symlink targets unchanged: a link from an untrusted
+image can point outside, so check links before you follow them.
 
 For an unknown ISO/UDF image, `hadris::sync::detect` lists a bridge as
 `IsoUdfBridge`, `Iso` and `Udf`, and `hadris::sync::open` mounts its UDF side.

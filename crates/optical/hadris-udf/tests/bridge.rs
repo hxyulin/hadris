@@ -428,3 +428,19 @@ fn bridges_write_non_utf8_names() {
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     while run.as_mut().poll(&mut cx).is_pending() {}
 }
+
+#[test]
+fn either_option_sets_the_least_bridge_size() {
+    let tree = fixture();
+    let Options { iso, udf } = options(UdfRevision::V1_02);
+    let blocks = 5000;
+    let natural = hadris_udf::plan_bridge(&tree, &iso, &udf).unwrap().size();
+    assert!(natural < blocks * SECTOR as u64);
+    for (iso, udf) in [
+        (iso.clone().with_min_image_blocks(blocks), udf.clone()),
+        (iso, udf.with_min_blocks(blocks)),
+    ] {
+        let report = hadris_udf::plan_bridge(&tree, &iso, &udf).unwrap();
+        assert!(report.size() >= blocks * SECTOR as u64);
+    }
+}

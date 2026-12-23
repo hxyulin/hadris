@@ -359,6 +359,37 @@ fn bootstrap_and_disk_signature_survive_a_rewrite() {
 }
 
 #[test]
+fn installing_boot_code_keeps_the_disk_signature() {
+    let mut dev = device(1 << 12, B512);
+    let layout = DiskLayout::mbr().partition(PartitionSpec::new(MbrType::LINUX, Size::Remaining));
+    write(&mut dev, &layout.build(1 << 12, B512).unwrap()).unwrap();
+    let signature = [0xEF, 0xBE, 0xAD, 0xDE, 0x5A, 0x5A];
+    dev.get_mut()[440..446].copy_from_slice(&signature);
+    for len in [440, 100, 0] {
+        let mut disk = read(&mut dev).unwrap();
+        disk.set_bootstrap(&vec![0x90; len]).unwrap();
+        write(&mut dev, &disk).unwrap();
+        assert_eq!(bytes(&dev, 0, len), vec![0x90; len]);
+        assert_eq!(bytes(&dev, len, 440 - len), vec![0; 440 - len]);
+        assert_eq!(bytes(&dev, 440, 6), signature);
+    }
+}
+
+#[test]
+fn a_rewrite_keeps_the_protective_entry_active() {
+    let mut dev = device(1 << 12, B512);
+    let layout = DiskLayout::gpt(disk_guid())
+        .partition(PartitionSpec::new(types::BASIC_DATA, Size::Remaining));
+    write(&mut dev, &layout.build(1 << 12, B512).unwrap()).unwrap();
+    assert_eq!(bytes(&dev, 446, 1), [0]);
+    dev.get_mut()[446] = 0x80;
+    let before = bytes(&dev, 0, 512).to_vec();
+    let disk = read(&mut dev).unwrap();
+    write(&mut dev, &disk).unwrap();
+    assert_eq!(bytes(&dev, 0, 512), before);
+}
+
+#[test]
 fn runs_are_whole_blocks_and_end_with_block_zero() {
     for (size, count) in [(B512, 128), (B4K, 128), (B512, 5), (B4K, 5)] {
         let mut disk = DiskLayout::gpt(disk_guid())

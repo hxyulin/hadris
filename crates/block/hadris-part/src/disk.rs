@@ -8,7 +8,10 @@ use hadris_storage::BlockSize;
 use crate::codec::FIRST_LOGICAL;
 use crate::error::{Detail, TableError};
 use crate::raw::{self, RawMbr, RawMbrEntry};
-use crate::{Gpt, GptCopy, Hybrid, Mbr, Partition, TableKind};
+use crate::{Gpt, GptCopy, Hybrid, Mbr, MbrType, Partition, TableKind};
+
+/// The boot code before the disk signature in block 0.
+const BOOT_CODE_LEN: usize = 440;
 
 /// The partition table of a disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +107,9 @@ impl From<Hybrid> for PartitionTable {
 pub struct Disk {
     table: PartitionTable,
     bootstrap: [u8; 446],
+    /// The boot indicator of a GPT disk's protective entry, which some BIOSes
+    /// need set to boot the disk.
+    protective_boot: u8,
 }
 
 impl Disk {
@@ -112,12 +118,22 @@ impl Disk {
         Self {
             table: table.into(),
             bootstrap: [0; 446],
+            protective_boot: 0,
         }
     }
 
     pub(crate) fn from_disk(table: PartitionTable, record: &RawMbr) -> Self {
         let bootstrap = bytemuck::bytes_of(record)[..446].try_into().unwrap();
-        Self { table, bootstrap }
+        let protective_boot = record
+            .entries
+            .iter()
+            .find(|entry| entry.kind == MbrType::GPT_PROTECTIVE.code())
+            .map_or(0, |entry| entry.boot_indicator);
+        Self {
+            table,
+            bootstrap,
+            protective_boot,
+        }
     }
 
     /// The partition table.
@@ -163,8 +179,9 @@ impl Disk {
         &self.bootstrap
     }
 
-    /// Replaces the start of the boot code area with `code` and zeroes the
-    /// rest.
+    /// Replaces the boot code with `code` and zeroes the rest of its 440
+    /// bytes. The disk signature and the two bytes after it, at 440 to 445,
+    /// stay as they are unless `code` is long enough to reach them.
     ///
     /// # Errors
     ///
@@ -176,7 +193,9 @@ impl Disk {
             .get_mut(..code.len())
             .ok_or(TableError::new(ErrorKind::LimitExceeded, Detail::Bootstrap))?;
         area.copy_from_slice(code);
-        self.bootstrap[code.len()..].fill(0);
+        if let Some(rest) = self.bootstrap.get_mut(code.len()..BOOT_CODE_LEN) {
+            rest.fill(0);
+        }
         Ok(())
     }
 
@@ -210,6 +229,7 @@ impl Disk {
             PartitionTable::Gpt(gpt) => {
                 let mut entries = [RawMbrEntry::default(); 4];
                 entries[0] = RawMbrEntry::protective(gpt.block_count().saturating_sub(1));
+                entries[0].boot_indicator = self.protective_boot;
                 (Some(gpt), entries)
             }
             PartitionTable::Hybrid(hybrid) => (Some(hybrid.gpt()), *hybrid.entries()),

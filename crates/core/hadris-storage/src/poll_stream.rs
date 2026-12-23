@@ -1,4 +1,4 @@
-use crate::async_::{BlockDevice, cancel_pending, track_poll};
+use crate::async_::{BlockDevice, track_poll};
 use crate::{BlockIndex, BlockSize, StreamDeviceError};
 use core::task::{Context, Poll, ready};
 use hadris_io::{Error, ErrorKind, ErrorType, SeekFrom};
@@ -230,7 +230,9 @@ impl<T: Stream> core::future::Future for SeekOperation<'_, T> {
 }
 impl<T: Stream> Drop for SeekOperation<'_, T> {
     fn drop(&mut self) {
-        cancel_pending(&mut self.pending, || self.stream.cancel(&mut self.state));
+        if self.pending {
+            self.stream.cancel(&mut self.state);
+        }
     }
 }
 
