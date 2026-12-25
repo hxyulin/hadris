@@ -197,12 +197,9 @@ impl<F: FileSystem> File<F> {
         let (vol, node, pin) = (&self.pin.vol, self.pin.node(), &mut self.pin.node);
         watched!(vol, {
             let mut fs = vol.enter().await?;
-            let mut held = vol.hold_file(node);
+            let held = vol.hold_file(node);
             *pin = None;
-            let closed = fs.close(node).await;
-            held.closed();
-            held.forget(&mut *fs);
-            closed
+            held.close(&mut *fs).await
         })
     }
 }
@@ -420,10 +417,16 @@ impl<F: FileSystem> WalkDir<F> {
     /// The next entry, or `None` at the end or after an error.
     pub async fn next_entry(&mut self) -> Option<FsResult<WalkDirEntry, F::DeviceError>> {
         let (vol, walk) = (&self.pin.vol, &mut self.paths.walk);
+        if walk.done {
+            return None;
+        }
         let next = watched!(vol, {
             match vol.enter().await {
                 Ok(mut fs) => walk.next(&mut *fs).await,
-                Err(err) => Err(err),
+                Err(err) => {
+                    walk.done = true;
+                    Err(err)
+                }
             }
         });
         Some(next.transpose()?.map(|found| {

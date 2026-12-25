@@ -85,6 +85,27 @@ fn paths_and_handles() {
 }
 
 #[test]
+fn remove_dir_all_never_follows_a_final_symlink() {
+    for policy in [Resolve::Follow, Resolve::NoFollow] {
+        let vol = Volume::with_resolve(fixture(), policy);
+        for path in ["/link", "/link/", "/link//"] {
+            assert_eq!(
+                vol.remove_dir_all(path).unwrap_err().kind(),
+                ErrorKind::NotADirectory,
+                "{policy:?} {path}"
+            );
+            assert_eq!(vol.read_link("/link").unwrap(), b"etc");
+            assert_eq!(vol.read("/etc/conf").unwrap(), b"key=value");
+            assert_eq!(vol.read_link("/etc/up").unwrap(), b"../etc");
+        }
+        vol.create_dir("/link/sub").unwrap();
+        vol.remove_dir_all("/link/sub//").unwrap();
+        assert!(!vol.exists("/etc/sub").unwrap());
+        assert_eq!(open_nodes(vol), 1);
+    }
+}
+
+#[test]
 fn remove_dir_all_lists_each_directory_once() {
     let mut fs = MemFs::new();
     fs.add("/", "many", FileType::Dir, b"");
@@ -127,6 +148,60 @@ fn opens_check_their_options() {
     drop(file);
     write(&vol, "/a.txt", b"xy").unwrap();
     assert_eq!(read(&vol, "/a.txt").unwrap(), b"xy");
+    assert_eq!(open_nodes(vol), 1);
+}
+
+#[test]
+fn file_mutations_respect_trailing_slashes() {
+    for policy in [Resolve::Follow, Resolve::NoFollow] {
+        let vol = Volume::with_resolve(fixture(), policy);
+        for path in ["a.txt/", "/a.txt//"] {
+            for result in [
+                vol.write(path, b"changed"),
+                vol.remove_file(path),
+                vol.rename(path, "other"),
+            ] {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::NotADirectory);
+            }
+            assert_eq!(vol.read("a.txt").unwrap(), b"root a");
+        }
+        assert_eq!(
+            vol.rename("a.txt", "other/").unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            vol.open("etc/", OpenOptions::new().write().create_new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert!(vol.write("missing/", b"new").is_err());
+        assert!(!vol.exists("missing").unwrap());
+        vol.rename("etc/", "moved/").unwrap();
+        assert_eq!(vol.read("/moved/conf").unwrap(), b"key=value");
+        assert_eq!(open_nodes(vol), 1);
+    }
+    let vol = Volume::new(fixture());
+    vol.write("a.txt/", b"changed").unwrap();
+    assert_eq!(vol.read("a.txt").unwrap(), b"changed");
+    vol.remove_file("a.txt//").unwrap();
+    assert!(!vol.exists("a.txt").unwrap());
+}
+
+#[test]
+fn read_link_bounds_the_reported_target_length() {
+    let mut fs = fixture();
+    fs.claim_len("/link", 0);
+    fs.claim_len("/abs", 4097);
+    fs.claim_len("/long", u64::MAX);
+    let vol = Volume::new(fs);
+    assert_eq!(vol.read_link("/link").unwrap(), b"etc");
+    for path in ["/abs", "/long"] {
+        assert_eq!(
+            vol.read_link(path).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
     assert_eq!(open_nodes(vol), 1);
 }
 
@@ -347,6 +422,20 @@ fn walk_yields_paths_depth_first() {
     );
     assert_eq!(vol.walk("/nope").unwrap_err().kind(), ErrorKind::NotFound);
     assert_eq!(open_nodes(vol), 1);
+}
+
+#[test]
+fn walk_stays_finished_after_lock_failure_or_exhaustion() {
+    let vol = Volume::new(fixture());
+    let mut walk = vol.walk("/").unwrap();
+    let mut exhausted = vol.walk("/etc").unwrap();
+    assert_eq!(exhausted.by_ref().count(), 2);
+    let guard = vol.lock().unwrap();
+    assert!(exhausted.next().is_none());
+    assert_eq!(walk.next().unwrap().unwrap_err().kind(), ErrorKind::Busy);
+    assert!(walk.next().is_none());
+    drop(guard);
+    assert!(walk.next().is_none());
 }
 
 #[test]

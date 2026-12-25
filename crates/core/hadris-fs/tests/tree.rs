@@ -58,6 +58,19 @@ fn read_tree_of_a_file_holds_that_file() {
 }
 
 #[test]
+fn read_tree_prefers_the_requested_hard_link_name() {
+    let mut fs = fixture();
+    fs.alias("/etc", "second", "/etc/conf");
+    let vol = Volume::new(fs);
+    let tree = read_tree(&vol, "/etc/second").unwrap();
+    assert!(tree.get("conf").is_none());
+    assert_eq!(
+        read_all(tree.get("second").unwrap().content().unwrap()),
+        b"key=value"
+    );
+}
+
+#[test]
 fn read_tree_stops_at_cycles_and_depth() {
     for (dir, target) in [("/etc", "/etc"), ("/etc", "/")] {
         let mut fs = fixture();
