@@ -8,7 +8,7 @@ title: Create ISO images
 tree the other Hadris writers take. The writer can emit the primary ISO
 namespace, Rock Ridge, Joliet, an ISO 9660:1999 enhanced tree, El Torito
 boot catalogs and hybrid MBR/GPT tables. It writes to any `hadris-storage`
-block device, in the sync and `Send` async APIs.
+block device, in both the sync and async APIs.
 
 ## Dependency
 

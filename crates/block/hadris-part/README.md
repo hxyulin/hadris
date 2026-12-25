@@ -26,6 +26,7 @@ as block devices for a filesystem driver. It works on any
 | `alloc` | `Disk`, `Mbr`, `Gpt`, `Hybrid`, `DiskLayout`, and `read`, `write` and `create` | via `std` |
 | `sync` | Blocking API in `hadris_part::sync` | Yes |
 | `async` | Asynchronous API in `hadris_part::async_` | - |
+| `tracing` | Operation spans through the `tracing` crate, also without `std` | - |
 
 No feature changes what an item does. CRCs are always computed and checked,
 and GUIDs are never generated behind your back: constructors take them, and
@@ -146,7 +147,7 @@ The opt-in `tracing` feature emits operation spans through the application’s
 subscriber, with or without `std`. It is disabled by default. See the
 [tracing guide](../../../docs/tracing.md) for targets, metadata and async behavior.
 
-## Asynchronous byte streams
+## Unified asynchronous API
 
 The asynchronous namespace is `async_`. Its functions accept the common
 `hadris_storage::async_::BlockDevice` contract, including borrowed and `Rc`

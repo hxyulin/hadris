@@ -1,7 +1,7 @@
 //! MBR, GPT and hybrid partition tables on `hadris-storage` block devices.
 //!
 //! [`Disk`] holds a partition table and the boot code of block 0. It does no
-//! I/O: the mode modules ([`sync`], [`async_`]) read it from a
+//! I/O: the mode modules (`sync`, `async_`) read it from a
 //! [`BlockDevice`](hadris_storage::sync::BlockDevice), write it back, and
 //! open a partition as a [`hadris_storage::Partition`] of the device. The block size is always the device's.
 //!
@@ -65,6 +65,7 @@
 //! | `alloc` | via `std` | `Disk`, the tables, `DiskLayout`, and `read`, `write` and `create` |
 //! | `sync` | Yes | The blocking API in `sync` |
 //! | `async` | No | The asynchronous API for local and `Send` devices in `async_` |
+//! | `tracing` | No | Operation spans through the `tracing` crate, also without `std` |
 //!
 //! No feature changes what an item does. CRCs are always computed and
 //! checked, and no GUID is ever made at random unless you call

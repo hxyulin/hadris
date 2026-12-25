@@ -363,7 +363,7 @@ re-exported types, so it is a breaking change of the format crate too. [`website
 lists them.
 
 Changes collect in the undated section at the top of `CHANGELOG.md`, such
-as `## [3.0.0-rc.2] - Unreleased`, under Keep a Changelog subsections
+as `## [3.1.0] - Unreleased`, under Keep a Changelog subsections
 (Breaking first, then Added, Changed, Removed, Fixed and Security). To
 release, bump the versions of the crates being released and of their
 requirements in `[workspace.dependencies]`, and date the `CHANGELOG.md`
@@ -372,13 +372,11 @@ section for them, in a PR:
 - one crate: `## [hadris-fat 3.1.0] - 2026-10-01`, the default heading for
   `<crate> <version>`;
 - a joint release: one section for all of them, such as
-  `## [3.0.0-rc.2] - 2026-10-07`, named with the workflow's `notes` input.
+  `## [3.1.0] - 2026-12-26`, named with the workflow's `notes` input.
 
 Date a section only in its release PR. `scripts/release-plan.py` refuses a
 dated workspace section `## [<version>]` whose `v<version>` tag does not
-exist, other than the one being released. For 3.0.0, consolidate the
-`3.0.0-rc.*` sections into one `## [3.0.0]` entry against 2.5.0, with the
-same subsections, and point its compare link at `v2.5.0...v3.0.0`.
+exist, other than the one being released.
 
 After that PR merges, run the `Release` workflow (Actions, Run workflow) on
 `main`, first with `mode: dry-run` and
@@ -459,8 +457,8 @@ ship in `hadris-cli`; use `hadris apfs`.
 Check a plan locally before opening the release PR:
 
 ```bash
-scripts/release-plan.py --notes 3.0.0-rc.2 all
-scripts/release-plan.py --github-plan --notes 3.0.0-rc.2 all
+scripts/release-plan.py --notes 3.1.0 all
+scripts/release-plan.py --github-plan --notes 3.1.0 all
 scripts/release-plan.py hadris-fat hadris
 cargo +1.97.1 publish --dry-run -p hadris-fat -p hadris
 ```
@@ -506,10 +504,16 @@ Branch from `main` and target it for V3 changes. The `v2` branch preserves the
   export RUSTUP_TOOLCHAIN=nightly-2026-10-10
   cargo miri test -p hadris-common --lib
   cargo miri test -p hadris-fat-raw --lib
+  cargo miri test -p hadris-fat-raw --test layout_bytes
   cargo miri test -p hadris-iso-raw --lib
   cargo miri test -p hadris-iso --lib -- name:: rock_ridge::
   cargo miri test -p hadris-fs --lib name::
+  MIRIFLAGS="-Zmiri-disable-isolation" cargo miri test -p hadris-storage --lib file_device_
+  cargo miri test -p hadris-storage --no-default-features --features sync --example aligned_device
   cargo miri test -p hadris-part --lib
+  cargo miri test -p hadris-apfs --lib
+  RUSTFLAGS='--cfg aes_backend="soft"' cargo miri test -p hadris-apfs --all-features --lib crypto::tests
+  cargo miri test -p hadris-apfs --all-features --test driver names_are_not_folded_rejected_by_length_or_required_to_be_utf8
   cargo miri test -p hadris-ntfs --lib
   ```
 

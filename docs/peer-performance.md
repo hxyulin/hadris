@@ -642,8 +642,8 @@ Two windows share a configurable block budget. A small miss immediately after
 one retained window enables a larger read; a scattered miss requests only the
 needed blocks. Writes invalidate the windows they overlap before reaching the
 underlying device. Expanded reads stop at the device boundary and fall back to the original
-request if speculation fails. The adapter is available with `alloc` in all three
-I/O modes. Ordinary filesystem mounts remain unchanged.
+request if speculation fails. The adapter is available with `alloc` in both
+I/O modes (`sync` and `async_`). Ordinary filesystem mounts remain unchanged.
 
 `hadris fat extract --read-ahead-blocks 128` enables a 64 KiB budget on a
 512-byte device; zero is the default. This flag also works for exFAT, although

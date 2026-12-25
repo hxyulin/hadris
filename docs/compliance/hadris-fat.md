@@ -11,8 +11,9 @@ normal exFAT mounting enforce boot-region, up-case-table, and file entry-set
 checksums.
 
 Known gaps remain explicit in the catalog. FAT32 mounts honor the active-FAT
-selection when mirroring is disabled, but do not recover through the backup
-boot record. exFAT mounts check the main boot region's checksum and fall back
+selection when mirroring is disabled, and do not automatically fall back to the
+backup boot record (opt-in read-only mounting from sector 6 requires
+`MountOptions::backup_boot()`). exFAT mounts check the main boot region's checksum and fall back
 to a valid backup region read-only, follow fragmented allocation bitmaps and
 up-case tables through the FAT, and mount read-only when the up-case table
 fails its checksum.

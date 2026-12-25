@@ -343,7 +343,7 @@ For host images, replace the stream passed to `FatVolume::open` with a
 Bytes in memory: `MemDevice::new(bytes, BlockSize::new(512).unwrap())`. Any
 other stream: `StreamDevice::new(StdIo::new(stream), BlockSize::new(512).unwrap())?`.
 
-From storage RC3, fallible `StreamDevice` constructors in both modes return
+Fallible `StreamDevice` constructors in both modes return
 `StreamDeviceError<T, T::Error>`. Call `into_parts()` on the failure to
 recover `(error, stream)`; the stream may have changed position before the
 seek failed. Converting the failure into `hadris_io::Error<T::Error>` or
@@ -415,8 +415,8 @@ tree depth first on the bare driver. A walk from `new`, `Volume::walk` and
 crafted image can use it to multiply the walk without end. A walk on a lent
 stack only refuses a directory inside itself.
 
-In async mode, explicitly await `File::close()` and then `Volume::sync_all()`
-after writes. Dropping a handle cannot await: pending FAT/exFAT metadata may be
+In async mode, explicitly await `File::close()` and then
+`vol.lock().await?.sync().await?` after writes. Dropping a handle cannot await: pending FAT/exFAT metadata may be
 published by the next volume call, and dropping the volume before syncing can
 lose the new size. Cancellation/error recovery is not an on-disk journal; see
 [known limitations](../KNOWN_ISSUES.md).
@@ -1526,8 +1526,9 @@ These behaviours changed too:
   length. Some lengths failed with "invalid directory record".
 - `hadris fat create` and `extract` use local time for FAT12/16/32, as other
   systems and `hadris extract` do. With `SOURCE_DATE_EPOCH` set, `create` uses
-  UTC and a fixed clock, so sources with the same contents and file times give
-  the same image in every time zone.
+  UTC and a fixed clock, so sources with the same contents, file times and
+  write permissions give the same image in every time zone. A file nobody may
+  write gets the read-only attribute.
 
 ## APFS added in V2 2.5
 

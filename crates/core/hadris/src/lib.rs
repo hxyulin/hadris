@@ -52,7 +52,9 @@
 //! `unstable-ntfs` adds the NTFS preview. `unstable-apfs` adds the
 //! read-only APFS preview and, with `detect`, `AnyFs::Apfs`, APFS damage
 //! checks in `detect`, single-volume APFS mounting in `open` and
-//! `open_apfs` for containers with multiple volumes. Everything an
+//! `open_apfs` for containers with multiple volumes.
+//! `unstable-apfs-encryption` implies `unstable-apfs` and adds software
+//! FileVault unlocking. Everything an
 //! `unstable-*` feature adds is outside semver and may change in any
 //! release; `hadris-ntfs` and `hadris-apfs` may break in a minor release.
 //! No other feature changes what an item does.

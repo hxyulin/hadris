@@ -31,9 +31,12 @@ index, object ID, UUID or volume name. A selection that does not exist fails;
 duplicate names must not silently select one volume. Failed mounts return the
 device through `MountError`, as the other V3 drivers do.
 
-Mounting selects the current supported checkpoint and volume view. It does not
-merge APFS System and Data volumes into a macOS namespace or implement snapshots,
-hardware/per-file encryption, compression or recovery. Those limitations remain explicit.
+Mounting selects the current supported checkpoint and volume view. Unencrypted
+data-bearing snapshots can be mounted with `mount_snapshot`, and compressed
+files require the opt-in `compression`/`lzfse` features. It does not merge APFS
+System and Data volumes into a macOS namespace or implement dataless/encrypted
+snapshots, hardware/per-file encryption, Fusion containers or recovery. Those
+limitations remain explicit.
 Software-encrypted single-key volumes use password mount methods independently
 of volume and crypto-user selection.
 

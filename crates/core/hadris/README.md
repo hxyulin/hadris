@@ -42,7 +42,8 @@ needs.
 | `unstable-apfs-encryption` | No | APFS software unlocking; implies `unstable-apfs` |
 
 The platform (`std`, `alloc`) and mode (`sync`, `async`) features are
-forwarded to every enabled crate, and so is `write`.
+forwarded to every enabled crate, and `write` is forwarded to every enabled
+stable format crate.
 Everything an `unstable-*` feature adds is outside semver. The previews
 `hadris-ntfs` and `hadris-apfs` keep 3.x versions but may break in a minor
 release; depend on them directly with `~3.0`.

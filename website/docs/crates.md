@@ -107,7 +107,7 @@ async modes over V3 storage devices. It implements `FileSystem`, so generic
 The native `Container` API exposes container and volume inspection.
 
 The umbrella's `detect` feature lists APFS containers, and `open` fails on
-them with `NotRecognized` (`"apfs"`) unless `unstable-apfs` is enabled.
+them with `NotRecognized` unless `unstable-apfs` is enabled.
 `unstable-apfs` adds `AnyFs::Apfs`, single-volume mounting in `open`, and
 native inspection and selection with `open_apfs`; the unified
 CLI provides `hadris apfs` commands. A default mount requires one volume; choose explicitly by index,

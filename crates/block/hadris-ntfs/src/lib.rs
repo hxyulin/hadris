@@ -70,6 +70,7 @@
 //! | `alloc` | via `std` | Forwards `alloc` to `hadris-fs` and `hadris-storage` |
 //! | `sync` | Yes | The blocking API in `sync` |
 //! | `async` | No | The unified asynchronous API in `async_` |
+//! | `tracing` | No | Operation spans through the `tracing` crate, also without `std` |
 //!
 //! No feature changes what an item does.
 

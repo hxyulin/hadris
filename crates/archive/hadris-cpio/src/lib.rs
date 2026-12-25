@@ -87,6 +87,7 @@
 //! | `write` | Yes | Implies `alloc`; the writer and [`plan`] |
 //! | `sync` | Yes | The blocking API in `sync` |
 //! | `async` | No | The asynchronous API in `async_`; futures derive `Send` from their operation state |
+//! | `tracing` | No | Operation spans through the `tracing` crate, also without `std` |
 //!
 //! No feature changes what an item does.
 

@@ -3,6 +3,7 @@ name = "hadris-cli"
 version = "3.0.0"
 description = "The hadris command: create, inspect, extract and check FAT, exFAT, ISO 9660, UDF, APFS and cpio images"
 readme = "README.md"
+exclude = ["tests/"]
 keywords = ["filesystem", "disk-image", "iso9660", "fat32", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 edition.workspace = true

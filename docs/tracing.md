@@ -93,7 +93,7 @@ disabled.
 | `hadris::cpio` | Entry and segment iteration, streaming reads, tree reads, planning, append and streaming writes |
 | `hadris::part` | Partition scanning, table reads, writes and creation |
 
-Shared sources instrument each supported sync, Send async and local async mode.
+Shared sources instrument both sync and async modes.
 This is operation and phase tracing: individual block transfers and every parser
 helper are not instrumented. Format-neutral I/O and storage traits remain free
 of span policy; wrap a device to collect transfer counters.

@@ -20,8 +20,9 @@ The reader selects the prevailing volume descriptors, falls back to the
 reserve sequence and the backup anchors, and follows allocation extent
 descriptors and every allocation descriptor form. It does not interpret
 implementation use or unallocated space descriptors, indirect entries or
-stream directories, and refuses virtual, sparable and metadata partitions,
-so coverage of Part 3 and Part 4 stays partial.
+stream directories. Virtual, sparable and metadata partitions are read when
+`alloc` is enabled and refused in allocation-free builds, so coverage of Part 3
+and Part 4 stays partial.
 
 ## Bridge images
 

@@ -2,10 +2,12 @@
 //!
 //! Endian-aware integers for the on-disk layouts of the Hadris raw crates.
 //!
-//! This is a 0.x support crate, versioned like the raw crates. The public
-//! fields of `hadris-fat-raw` layouts use its types, so a breaking change here
-//! is a breaking change there; it never appears in the API of a stable 3.x
-//! crate. Depend on `hadris` or a format crate unless you read raw layouts.
+//! This is an internal `3.x` support crate outside the semver promise: a minor
+//! release may break its API, so depend on it with `~3.0` if you use it
+//! directly. The public fields of `hadris-fat-raw` layouts use its types, so a
+//! breaking change here is a breaking change there; it never appears in the
+//! API of a stable 3.x crate. Depend on `hadris` or a format crate unless you
+//! read raw layouts.
 //!
 //! ## Feature Flags
 //!
