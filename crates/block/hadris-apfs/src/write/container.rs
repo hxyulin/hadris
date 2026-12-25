@@ -50,14 +50,16 @@ fn extent_entries(extents: &[FileExtentRecord]) -> Vec<OwnedEntry> {
     merge_extent_refs(runs)
 }
 
+fn check_ring_geometry<E>(count: u32, start: u32, len: u32, next: u32) -> FsResult<(), E> {
+    if count < 4 || start >= count || len == 0 || len > count || next >= count {
+        return Err(unsupported("APFS checkpoint ring geometry for writes"));
+    }
+    Ok(())
+}
+
 fn free_ring_run<E>(count: u32, start: u32, len: u32, next: u32, want: u32) -> FsResult<u32, E> {
-    if count < 4
-        || start >= count
-        || len == 0
-        || len > count
-        || want > count - len
-        || next >= count
-    {
+    check_ring_geometry(count, start, len, next)?;
+    if want > count - len {
         return Err(unsupported("APFS checkpoint ring geometry for writes"));
     }
     for step in 0..count {
@@ -428,6 +430,7 @@ impl<D: BlockDevice> Container<D> {
         let data_start = le_u32(&raw, 144)?;
         let data_len = le_u32(&raw, 148)?;
         let data_next = le_u32(&raw, 132)?;
+        check_ring_geometry(db, data_start, data_len, data_next)?;
         let maps = self.checkpoint_map_blocks(nx).await?;
         if maps.is_empty()
             || maps.iter().enumerate().any(|(index, map)| {

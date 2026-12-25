@@ -1038,12 +1038,16 @@ fn mount_takes_the_newest_valid_checkpoint_in_the_whole_descriptor_area() {
 }
 
 #[test]
-fn checkpoint_maps_wrap_and_keep_the_direct_read_validation_order() {
+fn checkpoint_maps_wrap_and_resolve_the_ephemeral_space_manager() {
     let mut image = checkpoint_image(&[]);
+    reseal(&mut image, 18, 8, 1);
     for (block, oid, address) in [(23, 18_u64, 1), (21, 1, 18)] {
         let bytes = &mut image[block * BLOCK..(block + 1) * BLOCK];
         bytes[8..16].copy_from_slice(&(block as u64).to_le_bytes());
+        bytes[16..24].copy_from_slice(&1_u64.to_le_bytes());
         bytes[24..28].copy_from_slice(&0x4000_000c_u32.to_le_bytes());
+        let kind = if oid == 1 { 0x8000_0005_u32 } else { 11 };
+        bytes[40..44].copy_from_slice(&kind.to_le_bytes());
         bytes[36..40].copy_from_slice(&1_u32.to_le_bytes());
         bytes[64..72].copy_from_slice(&oid.to_le_bytes());
         reseal(&mut image, block, 72, address);
@@ -1060,8 +1064,22 @@ fn checkpoint_maps_wrap_and_keep_the_direct_read_validation_order() {
     assert_eq!(object_map.object.identifier, 1);
 
     checkpoint.space_manager_oid = 1;
-    let error = container.space_manager_summary(&checkpoint).unwrap_err();
-    assert_eq!(error.message(), "space manager object type");
+    let summary = container.space_manager_summary(&checkpoint).unwrap();
+    assert_eq!(summary.object.identifier, 1);
+    assert_eq!(summary.main_device.free_count, 4);
+}
+
+#[test]
+fn direct_space_manager_must_match_the_checkpoint() {
+    for (offset, value) in [(8, 17), (16, 2), (24, 11)] {
+        let mut image = build_image();
+        reseal(&mut image, 18, offset, value);
+        let mut container = hadris_apfs::sync::Container::open(device(image)).unwrap();
+        let checkpoint = container.superblock().clone();
+        let error = container.space_manager_summary(&checkpoint).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Corrupt);
+        assert!(container.space_manager_chunk_infos(&checkpoint).is_err());
+    }
 }
 
 fn reseal(image: &mut [u8], block: usize, offset: usize, value: u64) {

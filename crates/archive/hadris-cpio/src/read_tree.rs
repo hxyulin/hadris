@@ -21,80 +21,43 @@ fn put(tree: &mut Tree, path: &[u8], node: Node) -> Result<(), PathError> {
     }
 }
 
-/// Makes `path` another name of the node at `existing`, replacing what an
-/// earlier entry put there as [`put`] does.
-fn put_link(tree: &mut Tree, existing: &[u8], path: &[u8]) -> Result<(), PathError> {
-    if tree.get(path).is_some() {
-        tree.replace(path, Node::file(Content::empty()))?;
-        tree.remove(path)?;
-    }
-    tree.link(existing, path)
-}
-
 /// The key of a hard link group: device major and minor, and inode.
 type GroupKey = (u32, u32, u64);
 
-/// A hard link group seen so far: the names that still hold its node, and
-/// the node, from the last entry that carried data.
-struct Group {
-    names: Vec<Vec<u8>>,
-    node: Node,
-}
-
-/// The hard link groups, with the group each name belongs to, so a later
-/// entry of that name takes it out of its group.
 #[derive(Default)]
 struct Groups {
-    groups: BTreeMap<GroupKey, Group>,
+    nodes: BTreeMap<GroupKey, Node>,
     owners: BTreeMap<Vec<u8>, GroupKey>,
 }
 
 impl Groups {
-    /// Takes `path` out of the group that holds it.
-    fn release(&mut self, path: &[u8]) {
-        if let Some(key) = self.owners.remove(path)
-            && let Some(group) = self.groups.get_mut(&key)
-        {
-            group.names.retain(|name| name != path);
+    fn add(&mut self, key: GroupKey, path: Vec<u8>, node: Node, has_data: bool) {
+        self.owners.insert(path, key);
+        if has_data {
+            self.nodes.insert(key, node);
+        } else {
+            self.nodes.entry(key).or_insert(node);
         }
     }
 
-    /// Adds the file entry `node` at `path` to the group `key`. An entry
-    /// with data, or the first of its group, gives every name of the group
-    /// its node; any other becomes a new name of the group's node.
-    fn add(
-        &mut self,
-        tree: &mut Tree,
-        key: GroupKey,
-        path: &[u8],
-        node: Node,
-        has_data: bool,
-    ) -> Result<(), PathError> {
-        self.release(path);
-        let group = match self.groups.entry(key) {
-            alloc::collections::btree_map::Entry::Occupied(slot) => {
-                let group = slot.into_mut();
-                if has_data {
-                    group.node = node;
+    /// Each surviving name already holds a placeholder file. Link it once,
+    /// after the last data-bearing entry has supplied the group's contents.
+    fn link(self, tree: &mut Tree) -> Result<(), PathError> {
+        let mut first = BTreeMap::new();
+        for (path, key) in self.owners {
+            let with_path = |err: PathError| err.with_path(&path);
+            match first.entry(key) {
+                alloc::collections::btree_map::Entry::Vacant(slot) => {
+                    tree.replace(&path, self.nodes[&key].clone())
+                        .map_err(with_path)?;
+                    slot.insert(path);
                 }
-                group
-            }
-            alloc::collections::btree_map::Entry::Vacant(slot) => slot.insert(Group {
-                names: Vec::new(),
-                node,
-            }),
-        };
-        match group.names.first() {
-            Some(first) if !has_data => put_link(tree, first, path)?,
-            _ => {
-                put(tree, path, group.node.clone())?;
-                for name in &group.names {
-                    put_link(tree, path, name).map_err(|err| err.with_path(name))?;
+                alloc::collections::btree_map::Entry::Occupied(slot) => {
+                    tree.remove(&path).map_err(with_path)?;
+                    tree.link(slot.get(), &path).map_err(with_path)?;
                 }
             }
         }
-        group.names.push(path.to_vec());
-        self.owners.insert(path.to_vec(), key);
         Ok(())
     }
 }
@@ -179,14 +142,16 @@ pub async fn read_tree<R: Read, B: AsRef<[u8]> + AsMut<[u8]>>(reader: &mut CpioR
             continue;
         };
         if file_type != FileType::File || entry.nlink() < 2 {
-            groups.release(&path);
+            groups.owners.remove(path.as_ref());
             put(&mut tree, &path, node).map_err(with_path)?;
             continue;
         }
         let dev: DeviceNumber = entry.dev();
         let key = (dev.major(), dev.minor(), entry.ino());
-        groups.add(&mut tree, key, &path, node, !entry.is_empty()).map_err(with_path)?;
+        put(&mut tree, &path, Node::file(Content::empty())).map_err(with_path)?;
+        groups.add(key, path.into_owned(), node, !entry.is_empty());
     }
+    groups.link(&mut tree)?;
     Ok(tree)
 }
 

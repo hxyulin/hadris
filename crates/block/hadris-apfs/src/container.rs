@@ -436,6 +436,7 @@ where
         crypto_user: Option<[u8; 16]>,
     ) -> FsResult<(), D::Error> {
         self.unlocked = None;
+        self.trees = None;
         let checkpoint = self.latest_superblock().await?;
         if !self.volume_superblocks(&checkpoint).await?.contains(volume) {
             return Err(ErrorKind::InvalidInput.into());
@@ -451,7 +452,6 @@ where
         password: &[u8],
         crypto_user: Option<[u8; 16]>,
     ) -> FsResult<(), D::Error> {
-        self.unlocked = None;
         if volume.flags & crate::types::volume::APFS_FS_UNENCRYPTED != 0 {
             return Err(Error::new(ErrorKind::InvalidInput, "APFS volume is not software encrypted"));
         }
@@ -775,32 +775,14 @@ where
         &mut self,
         superblock: &ContainerSuperblock,
     ) -> FsResult<ObjectMapBlock, D::Error> {
-        self.read_checkpoint_object(superblock, superblock.object_map_oid, |data| {
-            ObjectMapBlock::parse(&data)
-        })
-        .await
-    }
-
-    #[cfg(feature = "alloc")]
-    async fn read_checkpoint_object<T>(
-        &mut self,
-        superblock: &ContainerSuperblock,
-        oid: u64,
-        decode: fn(Vec<u8>) -> crate::Result<T>,
-    ) -> FsResult<T, D::Error> {
-        let direct = self
-            .read_checked_block(oid)
-            .await
-            .and_then(|data| decode(data).map_err(Error::from));
-        let error = match direct {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
-        let mapping = self
-            .find_ephemeral_object_mapping(superblock, oid)
-            .await?
-            .ok_or(error)?;
-        Ok(decode(self.read_checked_block(mapping.address).await?)?)
+        let oid = superblock.object_map_oid;
+        match self.object_map_at(oid).await {
+            Ok(map) => Ok(map),
+            Err(error) => {
+                let mapping = self.find_ephemeral_object_mapping(superblock, oid).await?.ok_or(error)?;
+                self.object_map_at(mapping.address).await
+            }
+        }
     }
 
     /// Reads the owned root node of the container object-map B-tree.
@@ -949,26 +931,32 @@ where
     ///
     /// Returns an error if the space-manager block or its checkpoint mapping cannot
     /// be read, its checksum fails, or the summary is truncated or has the wrong
-    /// object type.
+    /// object type, identifier, or transaction.
     #[cfg(feature = "alloc")]
     pub async fn space_manager_summary(
         &mut self,
         superblock: &ContainerSuperblock,
     ) -> FsResult<crate::types::SpaceManagerSummary, D::Error> {
-        let data = self.space_manager_block_data(superblock).await?;
-        Ok(crate::types::SpaceManagerSummary::parse(&data)?)
+        let (summary, _) = self.read_space_manager(superblock).await?;
+        Ok(summary)
     }
 
-    /// Reads the raw bytes of the container's space manager block, resolving
-    /// the ephemeral object mapping when the OID isn't a direct physical
-    /// block address.
     #[cfg(feature = "alloc")]
-    async fn space_manager_block_data(
+    async fn read_space_manager(
         &mut self,
         superblock: &ContainerSuperblock,
-    ) -> FsResult<alloc::vec::Vec<u8>, D::Error> {
-        self.read_checkpoint_object(superblock, superblock.space_manager_oid, Ok)
-            .await
+    ) -> FsResult<(crate::types::SpaceManagerSummary, Vec<u8>), D::Error> {
+        let oid = superblock.space_manager_oid;
+        let mapping = self.find_ephemeral_object_mapping(superblock, oid).await?;
+        let address = mapping.map_or(oid, |mapping| mapping.address);
+        let data = self.read_checked_block(address).await?;
+        let summary = crate::types::SpaceManagerSummary::parse(&data)?;
+        if summary.object.identifier != oid
+            || summary.object.transaction_identifier != superblock.object.transaction_identifier
+        {
+            return Err(ApfsError::InvalidValue("space manager identity or transaction").into());
+        }
+        Ok((summary, data))
     }
 
     /// Walks the main device's `chunk_info_block_t` blocks and returns all
@@ -986,8 +974,7 @@ where
         &mut self,
         superblock: &ContainerSuperblock,
     ) -> FsResult<alloc::vec::Vec<crate::types::ChunkInfo>, D::Error> {
-        let block_data = self.space_manager_block_data(superblock).await?;
-        let summary = crate::types::SpaceManagerSummary::parse(&block_data)?;
+        let (summary, block_data) = self.read_space_manager(superblock).await?;
         let addresses = summary.main_device_chunk_info_block_addresses(&block_data)?;
         let mut entries = alloc::vec::Vec::new();
         for address in addresses {
@@ -1138,9 +1125,7 @@ where
         volume: &VolumeSuperblock,
     ) -> FsResult<VolumeTrees, D::Error> {
         #[cfg(feature = "encryption")]
-        if self.unlocked.is_some() {
-            self.check_unlocked_volume(volume)?;
-        }
+        self.check_unlocked_volume(volume)?;
         let xid = volume.object.transaction_identifier;
         if let Some(trees) = self.trees.take()
             && trees.volume_id == volume.volume_id
@@ -1368,9 +1353,7 @@ where
         volume: &VolumeSuperblock,
     ) -> FsResult<alloc::vec::Vec<OwnedEntry>, D::Error> {
         #[cfg(feature = "encryption")]
-        if self.unlocked.is_some() {
-            self.check_unlocked_volume(volume)?;
-        }
+        self.check_unlocked_volume(volume)?;
         let trees = self.read_volume_trees(volume).await?;
         self.btree_entries(&trees.fs, Some(&trees.map), Some(volume), None::<fn(&[u8]) -> crate::Result<core::cmp::Ordering>>).await
     }

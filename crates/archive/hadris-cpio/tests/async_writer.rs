@@ -356,6 +356,57 @@ fn finish_retains_complete_trailer_output_after_flush_failure() {
 }
 
 #[test]
+fn cancelling_append_file_after_a_short_write_blocks_the_writer() {
+    use common::failing_output::Output;
+    use hadris_fs::{ErrorKind, SetAttr};
+
+    let mut writer =
+        hadris_cpio::async_::Writer::new(Output::new(None, false), &CpioOptions::new());
+    {
+        let attrs = SetAttr::new();
+        let mut append = core::pin::pin!(writer.append_file("file", &attrs, 4));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(append.as_mut().poll(&mut cx).is_pending());
+        assert!(append.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(
+        block_on(writer.append("x", &Node::dir()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let failure = block_on(writer.finish()).err().unwrap();
+    assert_eq!(failure.error().kind(), ErrorKind::InvalidInput);
+    assert_eq!(failure.output().bytes.len(), 7);
+    assert_eq!(failure.output().flushes, 0);
+}
+
+#[test]
+fn cancelling_a_streamed_payload_prevents_retry_and_finish() {
+    use common::failing_output::Output;
+    use hadris_fs::{ErrorKind, SetAttr};
+    use hadris_io::async_::Write;
+
+    let mut writer =
+        hadris_cpio::async_::Writer::new(Output::new(None, false), &CpioOptions::new());
+    let mut entry = block_on(writer.append_file("f", &SetAttr::new(), 8)).unwrap();
+    {
+        let mut write = core::pin::pin!(entry.write_all(b"abcdefgh"));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(
+        block_on(entry.write(b"h")).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(block_on(entry.finish()).is_err());
+    let failure = block_on(writer.finish()).err().unwrap();
+    assert!(failure.output().bytes.ends_with(b"abcdefg"));
+    assert_eq!(failure.output().flushes, 0);
+}
+
+#[test]
 fn cancelling_finish_drops_the_owned_output_without_returning_a_recovery_error() {
     use common::failing_output::Output;
     use std::sync::atomic::Ordering;

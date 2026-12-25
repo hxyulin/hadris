@@ -186,6 +186,43 @@ fn streaming_appends_every_kind() {
 }
 
 #[test]
+fn partial_header_and_payload_failures_block_the_writer() {
+    use common::failing_output::Output;
+
+    let payload = (hadris_cpio_raw::NEWC_HEADER_LEN + 2).next_multiple_of(4);
+    for limit in [13, payload + 2] {
+        let mut writer = Writer::new(Output::new(Some(limit), false), &CpioOptions::new());
+        let failure = if limit < payload {
+            writer.append_file("f", &SetAttr::new(), 4).unwrap_err()
+        } else {
+            writer
+                .append("f", &Node::file(Content::bytes(b"data")))
+                .unwrap_err()
+        };
+        assert_eq!(failure.kind(), ErrorKind::Io);
+        assert_eq!(
+            writer.append("x", &Node::dir()).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let failure = writer.finish().err().unwrap();
+        assert_eq!(failure.error().kind(), ErrorKind::InvalidInput);
+        assert_eq!(failure.output().bytes.len(), limit);
+        assert_eq!(failure.output().flushes, 0);
+    }
+}
+
+#[test]
+fn invalid_streaming_entry_does_not_block_the_writer() {
+    let mut writer = Writer::new(StdIo::new(Vec::new()), &CpioOptions::new());
+    assert!(writer.append_file("", &SetAttr::new(), 1).is_err());
+    writer.append("ok", &Node::dir()).unwrap();
+    let (out, report) = writer.finish().unwrap();
+    let bytes = out.into_inner();
+    assert_eq!(report.size(), bytes.len() as u64);
+    assert_eq!(read_all(&bytes).unwrap()[0].name, "ok");
+}
+
+#[test]
 fn an_unfinished_entry_blocks_the_writer() {
     let mut writer = Writer::new(StdIo::new(Vec::new()), &CpioOptions::default());
     let mut entry = writer.append_file("short", &SetAttr::new(), 3).unwrap();
@@ -1105,6 +1142,27 @@ fn writer_combines_name_terminator_and_padding_at_every_alignment() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn large_odc_group_uses_the_last_payload_for_every_surviving_name() {
+    let options = CpioOptions::new().with_format(Format::Odc);
+    let mut writer = Writer::new(StdIo::new(Vec::new()), &options);
+    let paths: Vec<_> = (0..4096).map(|i| format!("link-{i}")).collect();
+    writer
+        .append_hard_links(&paths, &Node::file(Content::bytes(b"a")))
+        .unwrap();
+    let (out, report) = writer.finish().unwrap();
+    let mut bytes = out.into_inner();
+    let last = report.extents(paths.last().unwrap()).unwrap()[0];
+    bytes[last.offset() as usize] = b'z';
+    let tree = read_tree(&mut CpioReader::new(Cursor::new(&bytes))).unwrap();
+    let first = tree.entry("link-0").unwrap();
+    assert_eq!(first.links(), paths.len());
+    assert_eq!(bytes_at(&tree, "link-0"), Some(&b"z"[..]));
+    for path in paths {
+        assert_eq!(tree.entry(path).unwrap().id(), first.id());
     }
 }
 

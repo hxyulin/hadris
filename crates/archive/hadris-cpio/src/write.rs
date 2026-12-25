@@ -17,8 +17,10 @@ const CHUNK: usize = 64 * 1024;
 ///
 /// Entries go out in the order they are appended, and
 /// [`finish`](Self::finish) writes the trailer and returns the stream with
-/// the [`Report`]. Inodes are numbered from 1. After an error the archive
-/// is incomplete.
+/// the [`Report`]. Inodes are numbered from 1. Validation errors leave the
+/// writer usable. Once emission starts, a failure or cancellation prevents
+/// further appends and [`finish`](Self::finish) returns the output without
+/// writing a trailer.
 ///
 /// ```rust,no_run
 /// # #[cfg(all(feature = "sync", feature = "std"))]
@@ -40,8 +42,15 @@ pub struct Writer<W> {
     out: W,
     planner: Planner,
     bytes: u64,
-    open_entry: bool,
+    state: EntryState,
     buf: Vec<u8>,
+}
+
+#[derive(PartialEq, Eq)]
+enum EntryState {
+    Idle,
+    Emitting,
+    Streaming,
 }
 
 impl<W> core::fmt::Debug for Writer<W> {
@@ -61,7 +70,7 @@ impl<W> Writer<W> {
             out,
             planner: Planner::new(options),
             bytes: 0,
-            open_entry: false,
+            state: EntryState::Idle,
             buf: Vec::new(),
         }
     }
@@ -77,12 +86,12 @@ impl<W> Writer<W> {
     }
 
     fn check_idle(&self) -> Result<(), PathError> {
-        match self.open_entry {
-            true => Err(PathError::new(
+        match self.state {
+            EntryState::Emitting | EntryState::Streaming => Err(PathError::new(
                 ErrorKind::InvalidInput,
-                "an entry from append_file was not finished",
+                "an archive entry was not finished",
             )),
-            false => Ok(()),
+            EntryState::Idle => Ok(()),
         }
     }
 }
@@ -98,8 +107,8 @@ fn check_data(data: &Data<'_>, path: &[u8]) -> Result<(), PathError> {
 /// A file entry being written by [`Writer::append_file`]. It implements
 /// `Write`; [`finish`](Self::finish) ends the entry once exactly the
 /// announced length was written.
-/// Dropping it without finishing leaves its parent writer unable to append
-/// more entries or finish the archive.
+/// Dropping it without finishing or interrupting an output operation leaves
+/// its parent writer unable to append more entries or finish the archive.
 #[must_use = "call finish after writing the announced length"]
 pub struct EntryWriter<'w, W> {
     writer: &'w mut Writer<W>,
@@ -185,6 +194,7 @@ impl<W: Write> Writer<W> {
     }
 
     async fn emit(&mut self, path: &[u8], mut fields: Fields, data: Data<'_>) -> Result<(), PathError> {
+        self.state = EntryState::Emitting;
         let data = match data {
             Data::Content(content) => content.as_bytes().map_or(data, Data::Bytes),
             _ => data,
@@ -215,6 +225,7 @@ impl<W: Write> Writer<W> {
             _ => {}
         }
         self.put(&[0u8; 3][..header::data_padding(self.planner.format, fields.len)]).await?;
+        self.state = EntryState::Idle;
         Ok(())
     }
 
@@ -328,8 +339,9 @@ impl<W: Write> Writer<W> {
         let mut fields = self.planner.fields(attrs, raw::S_IFREG, 0o644);
         fields.len = len;
         self.planner.single_entry(path, &mut fields, attrs)?;
+        self.state = EntryState::Emitting;
         self.header(path, &fields).await?;
-        self.open_entry = true;
+        self.state = EntryState::Streaming;
         Ok(EntryWriter { writer: self, path: path.to_vec(), len, remaining: len })
     }
 
@@ -356,8 +368,8 @@ impl<W: Write> Writer<W> {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if a streaming entry was not
-    /// finished, or returns the trailer-write or flush failure with the
+    /// Returns [`ErrorKind::InvalidInput`] if any entry was left incomplete,
+    /// or returns the trailer-write or flush failure with the
     /// output. Trailer-write errors identify [`TRAILER_NAME`]; flush errors
     /// concern the archive as a whole.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::cpio", level = "trace", skip_all))]
@@ -386,12 +398,12 @@ impl<W: Write> EntryWriter<'_, W> {
     /// cannot append further entries or finish the archive.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::cpio", level = "trace", skip_all))]
     pub async fn finish(self) -> Result<(), PathError> {
-        if self.remaining != 0 {
+        if self.writer.state != EntryState::Streaming || self.remaining != 0 {
             return Err(error(Detail::Entry, ErrorKind::InvalidInput, &self.path));
         }
         let format = self.writer.planner.format;
         self.writer.put(&[0u8; 3][..header::data_padding(format, self.len)]).await?;
-        self.writer.open_entry = false;
+        self.writer.state = EntryState::Idle;
         Ok(())
     }
 }
@@ -401,10 +413,14 @@ impl<W: Write> Write for EntryWriter<'_, W> {
     /// past its length.
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::cpio", level = "trace", skip_all, fields(bytes = buf.len())))]
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        if buf.len() as u64 > self.remaining {
+        if self.writer.state != EntryState::Streaming || buf.len() as u64 > self.remaining {
             return Err(Detail::Entry.invalid());
         }
+        self.writer.state = EntryState::Emitting;
         let written = self.writer.out.write(buf).await.map_err(|err| Error::device(err, "writing the archive failed"))?;
+        if written != 0 || buf.is_empty() {
+            self.writer.state = EntryState::Streaming;
+        }
         self.remaining -= written as u64;
         self.writer.bytes += written as u64;
         Ok(written)
@@ -412,7 +428,13 @@ impl<W: Write> Write for EntryWriter<'_, W> {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::cpio", level = "trace", skip_all))]
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.writer.out.flush().await.map_err(|err| Error::device(err, "flushing the archive failed"))
+        if self.writer.state != EntryState::Streaming {
+            return Err(Detail::Entry.invalid());
+        }
+        self.writer.state = EntryState::Emitting;
+        self.writer.out.flush().await.map_err(|err| Error::device(err, "flushing the archive failed"))?;
+        self.writer.state = EntryState::Streaming;
+        Ok(())
     }
 }
 

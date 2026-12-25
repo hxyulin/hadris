@@ -56,3 +56,26 @@ fn keybag_bounds_and_memory_limits_fail_before_decryption_and_retain_device() {
         assert_eq!(error.into_device().into_inner(), image);
     }
 }
+
+#[cfg(feature = "encryption")]
+#[test]
+fn failed_unlock_discards_the_cached_leaf_root() {
+    use hadris_apfs::types::volume::APFS_FS_ONEKEY;
+    use hadris_apfs::{Detail, sync::Container};
+
+    let mut container = Container::open(device(common::write::image())).unwrap();
+    let checkpoint = container.latest_superblock().unwrap();
+    let mut volume = container.volume_superblocks(&checkpoint).unwrap().remove(0);
+    assert!(container.inode_record(&volume, 16).unwrap().is_some());
+
+    // The same cache key must not serve a request that requires credentials.
+    let mut encrypted = volume.clone();
+    encrypted.flags = APFS_FS_ONEKEY;
+    let error = container.inode_record(&encrypted, 16).unwrap_err();
+    assert_eq!(Detail::of(&error), Some(Detail::Credentials));
+
+    assert!(container.unlock_volume(&encrypted, b"wrong", None).is_err());
+    // An absent root would go unnoticed if the old leaf were still cached.
+    volume.root_tree_oid = u64::MAX;
+    assert!(container.inode_record(&volume, 16).is_err());
+}

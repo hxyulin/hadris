@@ -330,6 +330,21 @@ mod sync {
     }
 
     #[test]
+    fn oversized_data_ring_start_is_rejected_before_mapping_arithmetic() {
+        let mut image = fixture::image();
+        for block in [0, 2] {
+            fixture::edit(&mut image, block, |bytes| {
+                bytes[144..148].copy_from_slice(&u32::MAX.to_le_bytes());
+            });
+        }
+        let (error, dev) = ApfsFs::mount_writable(device(image.clone()), MountOptions::new())
+            .unwrap_err()
+            .into_parts();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(dev.into_inner(), image);
+    }
+
+    #[test]
     fn checkpoint_superblock_in_inactive_slot_is_rejected() {
         let mut image = fixture::image();
         // Move the superblock from active slot 1 (block 2) to inactive slot 4 (block 5).
