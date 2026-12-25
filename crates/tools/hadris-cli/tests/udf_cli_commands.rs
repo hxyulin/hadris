@@ -43,9 +43,15 @@ fn tree_keeps_the_start_spelling_and_obeys_depth() {
     let image = image(temp.path());
 
     assert_eq!(
-        stdout_of(&["tree", &image, "/missing", "--depth", "0"]),
-        "/missing\n"
+        stdout_of(&["tree", &image, "/docs/", "--depth", "0"]),
+        "/docs/\n"
     );
+    for path in ["/missing", "/readme.txt"] {
+        let output = run(&["tree", &image, path, "--depth", "0"]);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(path));
+    }
     assert_eq!(
         stdout_of(&["tree", &image, "/docs/", "--depth", "1"]),
         "/docs/\n├── guide.txt\n└── deep/\n",
@@ -63,9 +69,16 @@ fn tree_keeps_the_start_spelling_and_obeys_depth() {
         .unwrap();
     bytes[fid + 4] ^= 1;
     std::fs::write(&image, bytes).unwrap();
+    let output = run(&["tree", &image, "/docs/"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert_eq!(
-        stdout_of(&["tree", &image, "/docs/"]),
-        "/docs/\n├── guide.txt\n└── deep/\n    └── <error: invalid file identifier descriptor>\n",
+        output.stdout,
+        "/docs/\n├── guide.txt\n└── deep/\n".as_bytes()
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("/docs/deep: invalid file identifier descriptor"),
+        "{stderr}"
     );
 }
 

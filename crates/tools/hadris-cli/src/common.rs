@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use hadris_fs::host::{self, TreeOptions};
+use hadris_fs::sync::ContentReader;
 use hadris_fs::{
     Clock, DateTime, FileType, MountOptions, NodeId, Report, SystemClock, Tree, WarningKind,
 };
@@ -131,6 +132,12 @@ pub fn read_source(source: &Path) -> Result<Tree> {
     }
     let (tree, _) = host::read_tree(source, &options)
         .with_context(|| format!("cannot read source {}", source.display()))?;
+    // Writers can omit empty extents without ever opening the source file.
+    for (_, entry) in tree.leaf_paths() {
+        if let Some(content) = entry.node().content() {
+            ContentReader::open(content)?;
+        }
+    }
     Ok(tree)
 }
 

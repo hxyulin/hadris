@@ -103,40 +103,118 @@ fn fat_create_blames_the_size_only_for_a_full_image() {
     }
 }
 
-/// The `create` commands of every format, with the image each one writes.
-const CREATE: [(&[&str], &str); 4] = [
+/// The commands that build an image or archive from a source directory.
+const CREATE: [(&[&str], &str); 6] = [
     (&["iso", "create", "-R"], "a.iso"),
+    (&["iso", "mkisofs"], "mkisofs.iso"),
     (&["udf", "create"], "a.udf"),
+    (&["udf", "bridge"], "bridge.iso"),
     (&["cpio", "create"], "a.cpio"),
     (&["fat", "create"], "a.img"),
 ];
 
 #[cfg(unix)]
 #[test]
-fn create_fails_on_an_unreadable_directory() {
+fn create_fails_on_unreadable_directories_and_files() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
     let source = source(temp.path());
-    let sub = source.join("sub");
-    let chmod = |mode| {
-        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    chmod(0);
-    if std::fs::read_dir(&sub).is_ok() {
-        eprintln!("skipped: root reads every directory");
-        return;
+    std::fs::write(source.join("sub/empty"), []).unwrap();
+    for name in ["sub", "victim.txt", "sub/empty"] {
+        let path = source.join(name);
+        let meta = path.metadata().unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = if meta.is_dir() {
+            std::fs::read_dir(&path).is_ok()
+        } else {
+            std::fs::File::open(&path).is_ok()
+        };
+        if readable {
+            std::fs::set_permissions(&path, meta.permissions()).unwrap();
+            eprintln!("skipped: {name} is readable with mode 000");
+            continue;
+        }
+        let results = CREATE.map(|(command, file)| {
+            let image = temp.path().join(file);
+            let (code, output) = run(&[command, &[text(&source), "-o", text(&image)]].concat());
+            (command, code, output, image.exists())
+        });
+        std::fs::set_permissions(&path, meta.permissions()).unwrap();
+        for (command, code, output, exists) in results {
+            assert_eq!(code, Some(3), "{command:?} {name}: {output}");
+            assert!(
+                output.contains(&format!("/{name}")),
+                "{command:?}: {output}"
+            );
+            assert!(!exists, "{command:?}: {output}");
+        }
     }
-    let results = CREATE.map(|(command, name)| {
-        let image = temp.path().join(name);
-        let (code, output) = run(&[command, &[text(&source), "-o", text(&image)]].concat());
-        (code, output, image.exists())
-    });
-    chmod(0o755);
-    for (code, output, exists) in results {
+}
+
+#[cfg(unix)]
+#[test]
+fn force_refuses_output_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = source(temp.path());
+    let target = temp.path().join("existing");
+    std::fs::write(&target, b"keep").unwrap();
+    let missing = temp.path().join("missing");
+    let link = temp.path().join("output");
+    for destination in [target.as_path(), missing.as_path(), Path::new("/dev/null")] {
+        symlink(destination, &link).unwrap();
+        let (code, output) = run(&["iso", "create", text(&source), "--force", "-o", text(&link)]);
         assert_eq!(code, Some(3), "{output}");
-        assert!(output.contains("/sub"), "{output}");
-        assert!(!exists, "{output}");
+        assert!(output.contains("symbolic link"), "{output}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), destination);
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(!missing.exists());
+        std::fs::remove_file(&link).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stdout_write_failures_exit_with_status_3() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixDatagram;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = source(temp.path());
+    for format in ["cpio", "iso", "udf", "fat"] {
+        let image = temp.path().join(format);
+        let image = text(&image);
+        let (code, output) = run(&[format, "create", text(&source), "-o", image]);
+        assert_eq!(code, Some(0), "{output}");
+        let fails = |args: &[&str]| {
+            // An unconnected datagram socket rejects writes without raising SIGPIPE.
+            let stdout = OwnedFd::from(UnixDatagram::unbound().unwrap());
+            let output = Command::new(env!("CARGO_BIN_EXE_hadris"))
+                .args(args)
+                .stdout(stdout)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(3), "{args:?}: {output:?}");
+            assert!(
+                output.stderr.starts_with(b"Error: "),
+                "{args:?}: {output:?}"
+            );
+        };
+        if format == "cpio" {
+            fails(&["cpio", "cat", image, "victim.txt"]);
+        } else {
+            fails(&[format, "ls", image]);
+            fails(&[format, "tree", image]);
+            if format == "fat" {
+                fails(&["fat", "stat", image]);
+                fails(&["ls", image, "-l"]);
+                fails(&["stat", image]);
+            } else {
+                fails(&[format, "ls", image, "-la"]);
+            }
+        }
     }
 }
 
@@ -161,7 +239,7 @@ fn source_date_epoch_limits_file_times() {
             let output = Command::new(env!("CARGO_BIN_EXE_hadris"))
                 .env("SOURCE_DATE_EPOCH", "1500000000")
                 .args(command)
-                .args([text(&source), "-f", "-o", text(&image)])
+                .args([text(&source), "--force", "-o", text(&image)])
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");

@@ -65,7 +65,9 @@ pub fn cat(archive: PathBuf, path: &str) -> Result<()> {
         bail!("Is a directory: {path}");
     }
     let source = spool.or(file).context("Failed to read entry data")?;
-    copy_data(source, offset, len, &mut io::stdout().lock())
+    let mut stdout = io::stdout().lock();
+    copy_data(source, offset, len, &mut stdout)?;
+    stdout.flush().context("Failed to write to stdout")
 }
 
 /// A reader of the archive at `archive`, or of standard input for `-`,

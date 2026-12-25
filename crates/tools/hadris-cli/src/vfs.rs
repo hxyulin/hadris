@@ -25,30 +25,29 @@ pub fn print_tree(
     max_depth: Option<usize>,
     style: TreeStyle,
 ) -> Result<()> {
-    println!("{path}");
-    if max_depth == Some(0) && !matches!(style, TreeStyle::Fat) {
-        return Ok(());
-    }
     let top = match style {
         TreeStyle::Fat => resolve(fs, path)?,
-        TreeStyle::Iso => fs
+        TreeStyle::Iso | TreeStyle::Udf => fs
             .resolve(path.as_bytes(), Resolve::Lexical)
             .with_context(|| format!("Directory not found: {path}"))?,
-        TreeStyle::Udf => fs.resolve(path.as_bytes(), Resolve::Lexical)?,
     };
+    if max_depth == Some(0) {
+        let meta = with_node(fs, top, |fs, node| fs.stat(node))?;
+        if !meta.file_type().is_dir() {
+            bail!("Not a directory: {path}");
+        }
+        writeln!(std::io::stdout().lock(), "{path}")?;
+        return Ok(());
+    }
+    let listed = with_node(fs, top, |fs, node| match style {
+        TreeStyle::Fat => read_entries(fs, node, NamePolicy::StrictUtf8),
+        TreeStyle::Iso | TreeStyle::Udf => lossy_entries(fs, node),
+    })?;
+    writeln!(std::io::stdout().lock(), "{path}")?;
     let path = if matches!(style, TreeStyle::Udf) {
         path.trim_end_matches('/')
     } else {
         path
-    };
-    let optical = !matches!(style, TreeStyle::Fat);
-    let listed = with_node(fs, top, |fs, node| optical.then(|| lossy_entries(fs, node)));
-    if max_depth == Some(0) {
-        return Ok(());
-    }
-    let listed = match listed {
-        Some(entries) => entries?,
-        None => list_dir(fs, path)?,
     };
     walk(
         fs,
@@ -58,8 +57,9 @@ pub fn print_tree(
         &mut WalkState::new(top, Some(style), max_depth.unwrap_or(usize::MAX)),
         &mut |fs, node, path| match style {
             TreeStyle::Fat => list_dir(fs, path),
-            TreeStyle::Iso => lossy_entries(fs, node).with_context(|| path.to_string()),
-            TreeStyle::Udf => lossy_entries(fs, node),
+            TreeStyle::Iso | TreeStyle::Udf => {
+                lossy_entries(fs, node).with_context(|| path.to_string())
+            }
         },
         &mut |_, _, event| match event {
             WalkEvent::Entry { .. } => Ok(()),
@@ -165,14 +165,14 @@ impl WalkState {
         }
     }
 
-    fn line(&self, last: bool, text: impl std::fmt::Display) {
+    fn line(&self, last: bool, text: impl std::fmt::Display) -> std::io::Result<()> {
         let indent: String = self
             .branches
             .iter()
             .map(|&last| if last { "    " } else { "│   " })
             .collect();
         let branch = if last { "└── " } else { "├── " };
-        println!("{indent}{branch}{text}");
+        writeln!(std::io::stdout().lock(), "{indent}{branch}{text}")
     }
 }
 
@@ -187,14 +187,6 @@ fn walk<F: FileSystem>(
 ) -> Result<()> {
     let entries = match listed.map_or_else(|| list(fs, dir, path), Ok) {
         Ok(entries) => entries,
-        Err(error) if matches!(state.style, Some(TreeStyle::Udf)) => {
-            let last = *state
-                .branches
-                .last()
-                .expect("the root listing was preloaded");
-            state.line(last, format_args!("<error: {error}>"));
-            return Ok(());
-        }
         Err(error) => return visit(fs, path, WalkEvent::ListError(error)),
     };
     let len = entries.len();
@@ -206,7 +198,7 @@ fn walk<F: FileSystem>(
         let last = index + 1 == len;
         if state.style.is_some() {
             let suffix = if is_dir { "/" } else { "" };
-            state.line(last, format_args!("{name}{suffix}"));
+            state.line(last, format_args!("{name}{suffix}"))?;
         }
         if !path.ends_with('/') {
             path.push('/');
@@ -259,12 +251,13 @@ pub fn print_optical_listing(
     all: bool,
     mut block: Option<&mut dyn FnMut(NodeId) -> Result<u64>>,
 ) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
     if all {
         for name in [".", ".."] {
             match (long, block.is_some()) {
-                (true, true) => println!("d  {:>10}  {:>8}  {name}", "", ""),
-                (true, false) => println!("d  {:>10}  {name}", ""),
-                (false, _) => println!("{name}/"),
+                (true, true) => writeln!(stdout, "d  {:>10}  {:>8}  {name}", "", "")?,
+                (true, false) => writeln!(stdout, "d  {:>10}  {name}", "")?,
+                (false, _) => writeln!(stdout, "{name}/")?,
             }
         }
     }
@@ -274,16 +267,20 @@ pub fn print_optical_listing(
         if long {
             let (kind, size) = (type_char(file_type), entry.meta.len());
             match &mut block {
-                Some(block) => println!("{kind}  {size:>10}  {:>8}  {name}", block(entry.node)?),
-                None => println!("{kind}  {size:>10}  {name}"),
+                Some(block) => writeln!(
+                    stdout,
+                    "{kind}  {size:>10}  {:>8}  {name}",
+                    block(entry.node)?
+                )?,
+                None => writeln!(stdout, "{kind}  {size:>10}  {name}")?,
             }
         } else if file_type.is_dir() {
-            println!("{name}/");
+            writeln!(stdout, "{name}/")?;
         } else {
-            println!("{name}");
+            writeln!(stdout, "{name}")?;
         }
     }
-    Ok(())
+    stdout.flush().context("Failed to write to stdout")
 }
 
 fn attribute_flags(attrs: Attributes) -> String {
@@ -301,11 +298,13 @@ fn attribute_flags(attrs: Attributes) -> String {
 /// Lists the directory at `path`; `long` adds the type, DOS attributes and
 /// size.
 pub fn ls<F: FileSystem>(fs: &mut F, path: &str, long: bool) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
     for entry in list_dir(fs, path)? {
         let (name, meta) = (entry.display_name(), entry.meta);
         let is_dir = meta.file_type().is_dir();
         if long {
-            println!(
+            writeln!(
+                stdout,
                 "{}{} {:>10}  {}",
                 if is_dir { 'd' } else { '-' },
                 attribute_flags(meta.attributes()),
@@ -315,14 +314,14 @@ pub fn ls<F: FileSystem>(fs: &mut F, path: &str, long: bool) -> Result<()> {
                     meta.len().to_string()
                 },
                 name
-            );
+            )?;
         } else if is_dir {
-            println!("{name}/");
+            writeln!(stdout, "{name}/")?;
         } else {
-            println!("{name}");
+            writeln!(stdout, "{name}")?;
         }
     }
-    Ok(())
+    stdout.flush().context("Failed to write to stdout")
 }
 
 /// Copies the file at `path` to stdout.

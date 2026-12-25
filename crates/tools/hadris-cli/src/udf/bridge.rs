@@ -47,11 +47,12 @@ pub fn create(args: BridgeArgs) -> Result<()> {
     Ok(())
 }
 
-/// A directory, or a file's length and a hash of its contents.
+/// The data compared for each entry in the two namespaces.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
     Directory,
     File(u64, u64),
+    Symlink(Vec<u8>),
 }
 
 /// Compares the ISO 9660 and UDF trees of the bridge image at `path`.
@@ -85,7 +86,8 @@ pub fn compare(path: &Path) -> Result<()> {
         iso_contents.len()
     } else {
         if iso_nodes != udf_nodes {
-            for key in iso_nodes.keys().chain(udf_nodes.keys()) {
+            let only_udf = udf_nodes.keys().filter(|key| !iso_nodes.contains_key(*key));
+            for key in iso_nodes.keys().chain(only_udf) {
                 if iso_nodes.get(key) != udf_nodes.get(key) {
                     eprintln!("  mismatch: {key}");
                 }
@@ -170,6 +172,13 @@ fn collect_dir<F: FileSystem>(
             FileType::File => hash_file(fs, node).map(|(len, hash)| {
                 nodes.insert(path, Node::File(len, hash));
             }),
+            FileType::Symlink => {
+                // Match the UDF reader's maximum decoded link length.
+                let mut target = vec![0; 4096];
+                let target = fs.readlink(node, &mut target)?;
+                nodes.insert(path, Node::Symlink(target.to_vec()));
+                Ok(())
+            }
             _ => Ok(()),
         })?;
     }

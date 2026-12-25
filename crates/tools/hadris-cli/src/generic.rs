@@ -1,5 +1,6 @@
 //! `hadris ls|cat|extract|stat`: any filesystem `hadris::sync::open` mounts.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -115,30 +116,32 @@ pub fn extract(args: ExtractArgs) -> Result<()> {
 
 pub fn stat(args: StatArgs) -> Result<()> {
     let mut fs = open(&args.source)?;
-    println!("Format:      {}", detect::name(fs.image_format()));
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "Format:      {}", detect::name(fs.image_format()))?;
     let mut buf = [0u8; 256];
     if let Some(label) = fs.label(&mut buf).context("cannot read the label")? {
-        println!("Label:       {label}");
+        writeln!(stdout, "Label:       {label}")?;
     }
     match fs.volume_serial() {
-        Ok(Some(serial)) => println!("Serial:      {serial:08X}"),
+        Ok(Some(serial)) => writeln!(stdout, "Serial:      {serial:08X}")?,
         Ok(None) => {}
         Err(err) if err.kind() == ErrorKind::Unsupported => {}
         Err(err) => return Err(err).context("cannot read the serial number"),
     }
     let stats = fs.statfs().context("cannot read the volume statistics")?;
     let block = u64::from(stats.block_size());
-    println!("Block size:  {block} bytes");
-    println!(
+    writeln!(stdout, "Block size:  {block} bytes")?;
+    writeln!(
+        stdout,
         "Capacity:    {} ({} bytes)",
         format_size(stats.total_bytes()),
         stats.total_bytes()
-    );
+    )?;
     let size = |blocks: Option<u64>| {
         blocks.map_or_else(|| "unknown".to_owned(), |n| format_size(n * block))
     };
-    println!("Used:        {}", size(stats.used_blocks()));
-    println!("Free:        {}", size(stats.free_blocks()));
+    writeln!(stdout, "Used:        {}", size(stats.used_blocks()))?;
+    writeln!(stdout, "Free:        {}", size(stats.free_blocks()))?;
 
     let node = fs
         .resolve(args.path.as_bytes(), Resolve::Lexical)
@@ -156,13 +159,14 @@ pub fn stat(args: StatArgs) -> Result<()> {
         FileType::Socket => "socket",
         _ => "other",
     };
-    println!();
-    println!("Path:        {}", args.path);
-    println!("Type:        {kind}");
-    println!("Size:        {} bytes", meta.len());
+    writeln!(stdout)?;
+    writeln!(stdout, "Path:        {}", args.path)?;
+    writeln!(stdout, "Type:        {kind}")?;
+    writeln!(stdout, "Size:        {} bytes", meta.len())?;
     if let Some(time) = meta.modified() {
         let (date, clock) = time.to_civil_utc();
-        println!(
+        writeln!(
+            stdout,
             "Modified:    {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
             date.year(),
             date.month(),
@@ -170,7 +174,7 @@ pub fn stat(args: StatArgs) -> Result<()> {
             clock.hour(),
             clock.minute(),
             clock.second()
-        );
+        )?;
     }
-    Ok(())
+    stdout.flush().context("Failed to write to stdout")
 }

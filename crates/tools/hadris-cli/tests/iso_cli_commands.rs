@@ -50,6 +50,12 @@ fn tree_prints_optical_names_and_respects_depth() {
     let image = image(temp.path());
 
     assert_eq!(stdout_of(&["tree", &image, "--depth", "0"]), "/\n");
+    for path in ["/missing", "/readme.txt"] {
+        let output = run(&["tree", &image, path, "--depth", "0"]);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(path));
+    }
     assert_eq!(
         stdout_of(&["tree", &image, "--depth", "1"]),
         "/\n├── docs/\n└── readme.txt\n"
