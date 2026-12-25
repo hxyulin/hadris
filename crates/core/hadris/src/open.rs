@@ -136,7 +136,7 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
         None
     };
     let udf = if optical.udf {
-        Some(damage(UdfFs::mount(&mut *dev, MountOptions::new()).await.map_err(MountError::into_error))?)
+        Some(damage(UdfFs::probe(&mut *dev).await)?)
     } else {
         None
     };

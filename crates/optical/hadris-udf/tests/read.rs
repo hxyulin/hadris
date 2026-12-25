@@ -1464,3 +1464,90 @@ fn cancelled_directory_fill_invalidates_the_previous_sector() {
             .unwrap();
     });
 }
+
+#[test]
+fn probe_skips_vat_scans_and_mount_bounds_oversized_vats_and_sparing_tables() {
+    let (base, file, _, free) = volume();
+
+    // Physical volume probes cleanly, and a damaged FSD fails probe.
+    hadris_udf::sync::UdfFs::probe(hadris_storage::MemDevice::new(
+        base.as_slice(),
+        common::SECTOR,
+    ))
+    .unwrap();
+    let mut bad_fsd = base.clone();
+    sector(&mut bad_fsd, PARTITION)[4] ^= 1;
+    assert_eq!(
+        hadris_udf::sync::UdfFs::probe(hadris_storage::MemDevice::new(
+            bad_fsd.as_slice(),
+            common::SECTOR
+        ))
+        .unwrap_err()
+        .kind(),
+        hadris_fs::ErrorKind::Corrupt
+    );
+
+    // Oversized VATs (16 GiB unallocated) pass allocation-free probe without
+    // reading the VAT, and fail full mount immediately with LimitExceeded.
+    for (revision, kind, header) in [(0x0150, 0u8, false), (0x0201, 0xF8u8, true)] {
+        let mut bytes = base.clone();
+        let map = type2_map(b"*UDF Virtual Partition", revision);
+        set_partition_map(&mut bytes, &map, true);
+        set_partition_end(&mut bytes, free + 3);
+        remap_root(&mut bytes);
+        let mut ads = Vec::new();
+        if header {
+            let hdr_block = free + 1;
+            sector(&mut bytes, hdr_block).fill(0);
+            sector(&mut bytes, hdr_block)[..2].copy_from_slice(&152u16.to_le_bytes());
+            ads.extend_from_slice(&ad(2048, 0, hdr_block));
+        }
+        // Unallocated extents totaling > 4 GiB (zero disk space needed).
+        for _ in 0..8 {
+            ads.extend_from_slice(&ad(0x3FFF_F800, 2, PARTITION));
+        }
+        let vat_size = 8 * 0x3FFF_F800u64 + if header { 2048 } else { 0 };
+        write_special(&mut bytes, free + 2, file, kind, 0, vat_size, &ads);
+        let end = (free + 3) as usize * 2048;
+        let slice = &bytes[..end];
+
+        hadris_udf::sync::UdfFs::probe(hadris_storage::MemDevice::new(slice, common::SECTOR))
+            .unwrap();
+        #[cfg(feature = "async")]
+        common::block_on(async {
+            hadris_udf::async_::UdfFs::probe(hadris_storage::MemDevice::new(slice, common::SECTOR))
+                .await
+                .unwrap();
+        });
+
+        let err = hadris_udf::sync::UdfFs::mount(
+            hadris_storage::MemDevice::new(slice, common::SECTOR),
+            hadris_fs::MountOptions::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            hadris_fs::ErrorKind::LimitExceeded,
+            "UDF {revision:x} oversized VAT"
+        );
+    }
+
+    // Sparable partition with out-of-bounds sparing tables fails before allocating.
+    let mut sparable = base;
+    let mut map = type2_map(b"*UDF Sparable Partition", 0x0150);
+    map[40..42].copy_from_slice(&1u16.to_le_bytes());
+    map[42] = 1;
+    map[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+    map[48..52].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+    set_partition_map(&mut sparable, &map, false);
+    let err = hadris_udf::sync::UdfFs::mount(
+        hadris_storage::MemDevice::new(sparable, common::SECTOR),
+        hadris_fs::MountOptions::new(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), hadris_fs::ErrorKind::Corrupt);
+    assert_eq!(
+        hadris_udf::Detail::of(err.error()),
+        Some(hadris_udf::Detail::OutsideImage)
+    );
+}

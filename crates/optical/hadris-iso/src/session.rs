@@ -31,6 +31,8 @@ const SECTOR: u64 = SECTOR_SIZE as u64;
 type Tables512 = (Vec<u8>, Option<Vec<u8>>, Vec<u64>);
 /// The deepest directory a session reads, as `hadris_fs` tree walks allow.
 const MAX_DEPTH: usize = 1024;
+/// The longest symlink target `Session::open` allocates and reads.
+const MAX_SYMLINK_LEN: usize = 64 * 1024;
 
 fn text<const N: usize>(field: &raw::IsoStr<N>) -> Option<String> {
     let bytes = field.trimmed();
@@ -166,8 +168,9 @@ impl<D: BlockDevice> Session<D> {
     /// [`IsoFs::mount`], and with
     /// [`ErrorKind::Unsupported`] for logical blocks other than 2048 bytes.
     /// A directory listed twice, as in a cycle, fails with
-    /// [`ErrorKind::Corrupt`] and one more than 1024 levels deep with
-    /// [`ErrorKind::LimitExceeded`], both with [`Detail::DirectoryRecord`].
+    /// [`ErrorKind::Corrupt`], and one more than 1024 levels deep or a symlink
+    /// target longer than 64 KiB fails with [`ErrorKind::LimitExceeded`], all
+    /// with [`Detail::DirectoryRecord`].
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::iso", level = "trace", skip_all))]
     pub async fn open(dev: D) -> Result<Self, MountError<D, D::Error>> {
         let mut iso = IsoFs::mount(dev, MountOptions::new().read_only()).await?;
@@ -305,8 +308,13 @@ impl<D: BlockDevice> Session<D> {
         let old_end = source_len.min(start_lba * SECTOR);
         for (path, entry) in self.tree.leaf_paths() {
             if let Some(extents) = contents.get(&entry.id()).and_then(|info| info.stored.as_deref()) {
-                if extents.iter().any(|extent| extent.offset().checked_add(extent.len()).is_none_or(|end| end > old_end)) {
-                    return Err(PathError::from(Detail::OutsideImage.corrupt::<Infallible>()).with_path(path));
+                for extent in extents.iter().filter(|extent| !extent.is_empty()) {
+                    if extent.offset() % SECTOR != 0 {
+                        return Err(PathError::from(Detail::StoredContent.invalid::<Infallible>()).with_path(path));
+                    }
+                    if extent.offset().checked_add(extent.len()).is_none_or(|end| end > old_end) {
+                        return Err(PathError::from(Detail::OutsideImage.corrupt::<Infallible>()).with_path(path));
+                    }
                 }
             }
         }
@@ -372,7 +380,33 @@ impl<D: BlockDevice> Session<D> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::iso", level = "trace", skip_all))]
     pub async fn write(&mut self, opts: &IsoOptions, mode: SessionMode) -> Result<Report, PathError> {
         check_block_size(&self.dev)?;
+        let source_len = self.dev.block_count().saturating_mul(u64::from(self.dev.block_size().get()));
         let mut contents = plan::measure(&self.tree, true)?;
+        let mut moved = false;
+        if let Some(boot) = opts.el_torito() {
+            for entry in boot.entries() {
+                if entry.boot_info() == BootInfo::None { continue; }
+                if let Some(file) = entry.image().and_then(|path| self.tree.entry(path)) {
+                    if let Some(content) = contents.get_mut(&file.id()) {
+                        if content.stored.take().is_some() {
+                            moved = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (path, entry) in self.tree.leaf_paths() {
+            if let Some(extents) = contents.get(&entry.id()).and_then(|info| info.stored.as_deref()) {
+                for extent in extents.iter().filter(|extent| !extent.is_empty()) {
+                    if extent.offset() % SECTOR != 0 {
+                        return Err(PathError::from(Detail::StoredContent.invalid::<Infallible>()).with_path(path));
+                    }
+                    if extent.offset().checked_add(extent.len()).is_none_or(|end| end > source_len) {
+                        return Err(PathError::from(Detail::OutsideImage.corrupt::<Infallible>()).with_path(path));
+                    }
+                }
+            }
+        }
         let old = self.volume_blocks;
         let append = mode == SessionMode::Append;
         let keep_tables = mode == SessionMode::Rewrite && opts.hybrid().is_none();
@@ -405,18 +439,19 @@ impl<D: BlockDevice> Session<D> {
         if keep_catalog.is_some_and(|block| covers(&fixed, u64::from(block) * SECTOR, SECTOR)) {
             return Err(Detail::Session.error::<Infallible>(ErrorKind::NoSpace).into());
         }
-        let mut moved = false;
+        let mut relocated = false;
         for info in contents.values_mut() {
             if info.stored.as_ref().is_some_and(|extents| extents.iter().any(|extent| covers(&fixed, extent.offset(), extent.len()))) {
                 info.stored = None;
+                relocated = true;
                 moved = true;
             }
         }
-        if moved {
+        if relocated {
             plan = plan::lay_out(&self.tree, opts, &contents, base)?;
         }
         check_output(&self.dev, &plan)?;
-        check_contents(&self.tree, &plan, None)?;
+        check_contents(&self.tree, &plan, Some(source_len))?;
         if append {
             if let Some(bytes) = region_bytes(&plan, descriptors) {
                 plan.regions.push(Region::Bytes {
@@ -437,9 +472,12 @@ impl<D: BlockDevice> Session<D> {
                 ));
             }
         }
+        let mut patched_catalog_range = None;
         if let Some(block) = keep_catalog {
             self.add_info_tables(&mut plan.regions)?;
             if let Some(region) = self.patched_catalog(block, &plan.report).await? {
+                let start = region.block() * SECTOR;
+                patched_catalog_range = Some(start..start + region.blocks() * SECTOR);
                 plan.regions.push(region);
             }
         }
@@ -463,11 +501,42 @@ impl<D: BlockDevice> Session<D> {
             }
         }
         plan.regions.sort_by_key(Region::block);
+        for (path, entry) in self.tree.leaf_paths() {
+            if let Some(extents) = contents.get(&entry.id()).and_then(|info| info.stored.as_deref()) {
+                for extent in extents.iter().filter(|extent| !extent.is_empty()) {
+                    for region in &plan.regions {
+                        let start = region.block() * SECTOR;
+                        let range = start..start + region.blocks() * SECTOR;
+                        if patched_catalog_range.as_ref() == Some(&range) {
+                            continue;
+                        }
+                        if covers(&range, extent.offset(), extent.len()) {
+                            return Err(PathError::from(Detail::Session.invalid::<Infallible>()).with_path(path));
+                        }
+                    }
+                }
+            }
+        }
         if moved {
-            let (early, rest) = core::mem::take(&mut plan.regions).into_iter().partition(|region| match region {
+            let (early, rest): (Vec<_>, Vec<_>) = core::mem::take(&mut plan.regions).into_iter().partition(|region| match region {
                 Region::File { path, .. } => self.tree.get(path).and_then(Node::content).is_some_and(|content| content.stored_extents().is_some()),
                 _ => false,
             });
+            for region in &early {
+                let Region::File { path, .. } = region else { continue };
+                let Some(extents) = self.tree.get(path).and_then(Node::content).and_then(Content::stored_extents) else {
+                    continue;
+                };
+                for extent in extents.iter().filter(|extent| !extent.is_empty()) {
+                    for target in &early {
+                        let start = target.block() * SECTOR;
+                        let range = start..start + target.blocks() * SECTOR;
+                        if covers(&range, extent.offset(), extent.len()) {
+                            return Err(PathError::from(Detail::Session.invalid::<Infallible>()).with_path(path));
+                        }
+                    }
+                }
+            }
             plan.regions = early;
             emit(&mut self.dev, &self.tree, &plan).await?;
             plan.regions = rest;
@@ -864,6 +933,7 @@ async fn read_session<D: BlockDevice>(iso: &mut IsoFs<D>) -> Result<(Tree, IsoOp
         options = options.with_iso1999();
     }
     let view = iso;
+    let dev_len = view.device().block_count().saturating_mul(u64::from(view.device().block_size().get()));
     let mut tree = Tree::new();
     let root = view.root();
     let rock_ridge = view.namespace() == Namespace::RockRidge;
@@ -918,7 +988,23 @@ async fn read_session<D: BlockDevice>(iso: &mut IsoFs<D>) -> Result<(Tree, IsoOp
                 }
                 FileType::Symlink => {
                     let len = usize::try_from(meta.len())
-                        .map_err(|_| Detail::DirectoryRecord.error(ErrorKind::LimitExceeded))?;
+                        .ok()
+                        .filter(|&len| len <= MAX_SYMLINK_LEN)
+                        .ok_or_else(|| Detail::DirectoryRecord.error(ErrorKind::LimitExceeded))?;
+                    if !view.rock_ridge(node).await?.is_some_and(|rr| rr.is_symlink()) {
+                        let mut outside = false;
+                        view.walk_extents(node, &mut |extent| {
+                            if extent.offset().checked_add(extent.len()).is_none_or(|end| end > dev_len) {
+                                outside = true;
+                                return false;
+                            }
+                            true
+                        })
+                        .await?;
+                        if outside {
+                            return Err(Detail::OutsideImage.corrupt());
+                        }
+                    }
                     let mut target = Vec::new();
                     target.try_reserve_exact(len)
                         .map_err(|_| Detail::DirectoryRecord.error(ErrorKind::LimitExceeded))?;
