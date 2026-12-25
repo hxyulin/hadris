@@ -331,6 +331,9 @@ impl FileDevice {
             ));
         }
         check_blocks(self.block_size, self.max_blocks(), first, buf.len())?;
+        if buf.is_empty() {
+            return Ok(());
+        }
         let offset = byte_offset(self.block_size, first)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {

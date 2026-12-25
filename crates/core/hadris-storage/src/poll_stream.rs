@@ -25,7 +25,8 @@ use hadris_io::{Error, ErrorKind, ErrorType, SeekFrom};
 pub trait Stream: ErrorType {
     /// State created separately for each operation.
     type State: Default + Unpin;
-    /// Whether writes are accepted.
+    /// Whether writes are accepted. Writable streams must override this and
+    /// [`poll_write`](Self::poll_write).
     fn writable(&self) -> bool {
         false
     }
@@ -57,11 +58,17 @@ pub trait Stream: ErrorType {
         Poll::Ready(Err(Error::new(ErrorKind::ReadOnly, "stream is read-only")))
     }
     /// Makes earlier writes durable.
+    ///
+    /// The default succeeds for read-only streams and returns [`ErrorKind::Unsupported`]
+    /// for writable streams. Override it to provide a durability barrier.
     fn poll_flush(
         &mut self,
         _: &mut Self::State,
         _: &mut Context<'_>,
     ) -> Poll<Result<(), Error<Self::Error>>> {
+        if self.writable() {
+            return Poll::Ready(Err(crate::device::unsupported_stream_flush()));
+        }
         Poll::Ready(Ok(()))
     }
     /// Stops an interrupted operation, including a hook that panicked before
@@ -71,6 +78,8 @@ pub trait Stream: ErrorType {
 
 /// Explicit bridge that runs synchronous stream operations during polling.
 /// This adapter blocks its executor while the underlying call runs.
+/// Wrap a writable stream in [`crate::sync::SyncOnFlush`] to supply a durability
+/// barrier. Otherwise flushing a writable stream returns [`ErrorKind::Unsupported`].
 #[cfg(feature = "sync")]
 #[derive(Debug)]
 pub struct BlockingStream<T>(T, bool);
@@ -273,12 +282,7 @@ impl<T: Stream> StreamDevice<T> {
                 cx,
                 SeekFrom::Start(offset)
             ))?;
-            if actual != offset {
-                return Poll::Ready(Err(Error::new(
-                    ErrorKind::Io,
-                    "stream seek returned a different position",
-                )));
-            }
+            crate::device::check_stream_position(offset, actual)?;
             state.inner = T::State::default();
             state.positioned = true;
         }
@@ -305,6 +309,14 @@ impl<T: Stream> StreamDevice<T> {
             ),
         };
         crate::device::check_blocks(self.block_size(), limit, first, len)?;
+        if matches!(transfer, Transfer::Write(_)) {
+            if !self.writable() {
+                return Poll::Ready(Err(Error::new(ErrorKind::ReadOnly, "stream is read-only")));
+            }
+            if len == 0 {
+                return Poll::Ready(Ok(()));
+            }
+        }
         ready!(self.position(state, cx, first))?;
         while state.done < len {
             let result = match &mut transfer {

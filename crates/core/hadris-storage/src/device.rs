@@ -85,6 +85,7 @@ impl MemBuffer for alloc::boxed::Box<[u8]> {
 
 /// A block device over memory.
 ///
+/// Writes go directly to volatile memory. Flushing is a no-op.
 /// The block count is the buffer length divided by the block size. Trailing
 /// bytes that do not fill a block are not addressable.
 #[derive(Debug, Clone)]
@@ -310,6 +311,22 @@ pub(crate) fn byte_offset<E>(block_size: BlockSize, first: BlockIndex) -> Result
         .ok_or_else(|| out_of_range(first))
 }
 
+#[cfg(any(feature = "sync", feature = "async"))]
+pub(crate) fn check_stream_position<E>(offset: u64, actual: u64) -> Result<(), Error<E>> {
+    if actual != offset {
+        return Err(Error::new(
+            ErrorKind::Io,
+            "stream seek returned a different position",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "sync", feature = "async"))]
+pub(crate) fn unsupported_stream_flush<E>() -> Error<E> {
+    Error::new(ErrorKind::Unsupported, "stream has no durability barrier")
+}
+
 #[cfg_attr(not(any(feature = "sync", feature = "async")), allow(dead_code))]
 pub(crate) fn past_end<E>(offset: u64) -> Error<E> {
     Error::new(
@@ -344,6 +361,9 @@ pub(crate) fn vec_write<E>(
     buf: &[u8],
 ) -> Result<(), Error<E>> {
     check_blocks(BLOCK_512, VEC_MAX_BLOCKS, first, buf.len())?;
+    if buf.is_empty() {
+        return Ok(());
+    }
     let start = byte_offset(BLOCK_512, first)? as usize;
     let end = start + buf.len();
     if end > image.len() {

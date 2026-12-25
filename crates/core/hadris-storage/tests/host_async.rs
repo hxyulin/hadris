@@ -31,6 +31,14 @@ fn file_device_implements_the_async_contract() {
     let mut dev = FileDevice::new(file).unwrap();
     block_on(async {
         assert_eq!(BlockDevice::block_count(&dev), 2);
+        dev.write_blocks(BlockIndex::new(4), &[]).await.unwrap();
+        assert_eq!(dev.block_count(), 2);
+        assert_eq!(dev.get_ref().metadata().unwrap().len(), 1024);
+        let err = dev
+            .write_blocks(BlockIndex::new(u64::MAX), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         dev.write_blocks(BlockIndex::new(2), &[7; 512])
             .await
             .unwrap();
@@ -43,6 +51,11 @@ fn file_device_implements_the_async_contract() {
     let mut read_only = FileDevice::open(&path).unwrap();
     block_on(async {
         assert!(!BlockDevice::writable(&read_only));
+        let err = read_only
+            .write_blocks(BlockIndex::new(0), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ReadOnly);
         let err = read_only
             .write_blocks(BlockIndex::new(0), &[1; 512])
             .await

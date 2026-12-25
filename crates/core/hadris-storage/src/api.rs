@@ -27,7 +27,7 @@ io_transform! {
 /// implements only `block_size`, `block_count` and `read_blocks`: it is
 /// not [`writable`](Self::writable), and the default `write_blocks`
 /// answers [`ErrorKind::ReadOnly`]. A device that accepts writes overrides
-/// `writable`, `write_blocks` and, if it buffers, `flush`.
+/// `writable`, `write_blocks` and, if writes need a durability barrier, `flush`.
 ///
 /// Callers may pass buffers at any memory address and any whole-block length.
 /// An implementation adapts hardware alignment, DMA-accessible memory and
@@ -92,6 +92,7 @@ pub trait BlockDevice: ErrorType {
     /// Writes whole blocks starting at `first`.
     ///
     /// A device that refuses writes returns [`ErrorKind::ReadOnly`].
+    /// An empty write still checks access and range and never grows the device.
     ///
     /// # Errors
     ///
@@ -109,12 +110,16 @@ pub trait BlockDevice: ErrorType {
 
     /// Makes earlier writes durable on the underlying storage.
     ///
+    /// On volatile memory devices such as [`MemDevice`] and `Vec<u8>`, writes
+    /// already reach the buffer. Flushing them does not persist data across power loss.
     /// A write-back device writes here, so it can report
     /// [`ErrorKind::ReadOnly`] too.
     ///
     /// # Errors
     ///
     /// Returns an error if pending writes or a durability barrier fail.
+    /// A persistent device without a barrier must return [`ErrorKind::Unsupported`]
+    /// unless its writes are already durable.
     /// The default implementation succeeds without accessing storage.
     async fn flush(&mut self) -> Result<(), Error<Self::Error>> {
         Ok(())
@@ -241,10 +246,8 @@ impl<T: Seek> Seek for ReadOnly<T> {
 
 /// The write half of a [`StreamDevice`] stream.
 ///
-/// Implemented for every [`Write`] and for [`ReadOnly`], which answers
-/// [`ErrorKind::ReadOnly`]. A second `BlockDevice` impl for read-only
-/// streams would overlap the first, so the marker type carries the choice.
-/// The trait is sealed.
+/// This sealed trait accepts plain [`Write`] streams, [`SyncOnFlush`] for
+/// durable writes and [`ReadOnly`] for streams that refuse writes.
 pub trait StreamWrite: ErrorType + sealed::Sealed {
     /// Whether the stream accepts writes: false for [`ReadOnly`].
     fn stream_writable(&self) -> bool;
@@ -257,11 +260,12 @@ pub trait StreamWrite: ErrorType + sealed::Sealed {
     /// propagate write failures, including a zero write before completion.
     async fn stream_write_all(&mut self, buf: &[u8]) -> Result<(), Error<Self::Error>>;
 
-    /// Flushes the stream.
+    /// Makes earlier writes durable. Read-only streams have nothing to flush.
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying stream cannot flush its output.
+    /// Plain [`Write`] streams flush buffered output and then return
+    /// [`ErrorKind::Unsupported`]. [`SyncOnFlush`] propagates flush and sync errors.
     async fn stream_flush(&mut self) -> Result<(), Error<Self::Error>>;
 }
 
@@ -278,7 +282,67 @@ impl<T: Write + ?Sized> StreamWrite for T {
     }
 
     async fn stream_flush(&mut self) -> Result<(), Error<Self::Error>> {
-        self.flush().await.map_err(|err| Error::device(err, "flushing the stream failed"))
+        flush_output(self).await?;
+        Err(crate::device::unsupported_stream_flush())
+    }
+}
+
+async fn flush_output<T: Write + ?Sized>(stream: &mut T) -> Result<(), Error<T::Error>> {
+    stream.flush().await.map_err(|err| Error::device(err, "flushing the stream failed"))
+}
+
+/// A writable stream with an explicit durability barrier for [`StreamDevice`].
+///
+/// Also works inside `async_::BlockingStream`.
+#[derive(Debug)]
+pub struct SyncOnFlush<T, F> {
+    inner: T,
+    sync: F,
+}
+
+impl<T: Write, F: FnMut(&mut T) -> Result<(), T::Error>> SyncOnFlush<T, F> {
+    /// After [`Write::flush`] succeeds, call `sync` to make all prior writes durable.
+    /// The callback must return an error if it cannot guarantee durability.
+    pub fn new(inner: T, sync: F) -> Self {
+        Self { inner, sync }
+    }
+
+    /// Recovers the stream without flushing it.
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+}
+
+impl<T: ErrorType, F> ErrorType for SyncOnFlush<T, F> {
+    type Error = T::Error;
+}
+
+impl<T: Read, F> Read for SyncOnFlush<T, F> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        self.inner.read(buf).await
+    }
+}
+
+impl<T: Seek, F> Seek for SyncOnFlush<T, F> {
+    async fn seek(&mut self, pos: SeekFrom) -> Result<u64, Self::Error> {
+        self.inner.seek(pos).await
+    }
+}
+
+impl<T, F> sealed::Sealed for SyncOnFlush<T, F> {}
+
+impl<T: Write, F: FnMut(&mut T) -> Result<(), T::Error>> StreamWrite for SyncOnFlush<T, F> {
+    fn stream_writable(&self) -> bool {
+        true
+    }
+
+    async fn stream_write_all(&mut self, buf: &[u8]) -> Result<(), Error<Self::Error>> {
+        self.inner.stream_write_all(buf).await
+    }
+
+    async fn stream_flush(&mut self) -> Result<(), Error<Self::Error>> {
+        flush_output(&mut self.inner).await?;
+        (self.sync)(&mut self.inner).map_err(|err| Error::device(err, "syncing the stream failed"))
     }
 }
 
@@ -302,6 +366,10 @@ impl<T: ErrorType> StreamWrite for ReadOnly<T> {
 /// 2048-byte sectors can both open over the same file. Wrap the stream in
 /// [`ReadOnly`] when it does not implement [`Write`]. A device made with
 /// [`new_growable`](Self::new_growable) grows when written past its end.
+///
+/// For plain writable streams, [`BlockDevice::flush`] drains buffered output
+/// and then returns [`ErrorKind::Unsupported`]. Wrap the stream in
+/// [`SyncOnFlush`] to supply a durability barrier.
 #[derive(Debug)]
 pub struct StreamDevice<T> {
     inner: T,
@@ -346,9 +414,9 @@ impl<T: Seek> StreamDevice<T> {
 
     async fn seek_block(&mut self, first: BlockIndex) -> Result<(), Error<T::Error>> {
         let offset = byte_offset(self.block_size, first)?;
-        self.inner.seek(SeekFrom::Start(offset)).await
-            .map(drop)
-            .map_err(|err| Error::device(err, "seeking the stream failed"))
+        let actual = self.inner.seek(SeekFrom::Start(offset)).await
+            .map_err(|err| Error::device(err, "seeking the stream failed"))?;
+        crate::device::check_stream_position(offset, actual)
     }
 }
 
@@ -415,6 +483,12 @@ impl<T: Read + Seek + StreamWrite> BlockDevice for StreamDevice<T> {
         buf: &[u8],
     ) -> Result<(), Error<Self::Error>> {
         let count = check_blocks(self.block_size, self.max_block_count(), first, buf.len())?;
+        if !self.writable() {
+            return Err(Error::new(ErrorKind::ReadOnly, "stream is read-only"));
+        }
+        if count == 0 {
+            return Ok(());
+        }
         self.seek_block(first).await?;
         self.inner.stream_write_all(buf).await?;
         self.block_count = self.block_count.max(first.get() + count);

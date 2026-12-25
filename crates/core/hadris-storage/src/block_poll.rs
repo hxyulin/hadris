@@ -53,6 +53,7 @@ pub trait BlockDevice: ErrorType {
     ) -> Poll<Result<(), Error<Self::Error>>>;
     /// Advances a write; no access to `buf` may continue after return.
     /// Rejects unaligned buffers and ranges beyond `max_block_count`.
+    /// Empty writes still check access and range and never grow the device.
     fn poll_write_blocks(
         &mut self,
         _: &mut Self::State,
@@ -63,6 +64,8 @@ pub trait BlockDevice: ErrorType {
         Poll::Ready(Err(Error::new(ErrorKind::ReadOnly, "device is read-only")))
     }
     /// Advances durability of earlier writes.
+    /// Volatile memory devices have nothing to persist. Persistent devices
+    /// must return [`ErrorKind::Unsupported`] if they cannot guarantee durability.
     fn poll_flush(
         &mut self,
         _: &mut Self::State,
