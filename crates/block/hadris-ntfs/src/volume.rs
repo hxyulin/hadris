@@ -227,9 +227,12 @@ impl<'a> DirIndex<'a> {
         })
     }
 
-    /// Checks the block size against the allocation's length and returns
-    /// the number of blocks.
-    pub(crate) fn blocks(&self, allocation_len: u64) -> Result<u64, Detail> {
+    pub(crate) fn is_internal(&self) -> bool {
+        self.root[0x1C] & 1 != 0
+    }
+
+    /// Checks that the index block size is valid and supported.
+    pub(crate) fn validate_block_size(&self) -> Result<u64, Detail> {
         let size = self.block_size;
         if !size.is_power_of_two() || size < record::FIXUP_STRIDE {
             return Err(Detail::Index);
@@ -237,9 +240,16 @@ impl<'a> DirIndex<'a> {
         if size > MAX_RECORD {
             return Err(Detail::RecordSize);
         }
-        if allocation_len % size as u64 != 0 || allocation_len / size as u64 >= MAX_BLOCKS {
+        Ok(size as u64)
+    }
+
+    /// Checks the block size against the allocation's length and returns
+    /// the number of blocks.
+    pub(crate) fn blocks(&self, allocation_len: u64) -> Result<u64, Detail> {
+        let size = self.validate_block_size()?;
+        if allocation_len % size != 0 || allocation_len / size >= MAX_BLOCKS {
             return Err(Detail::Index);
         }
-        Ok(allocation_len / size as u64)
+        Ok(allocation_len / size)
     }
 }

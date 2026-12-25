@@ -195,13 +195,23 @@ impl OwnedBTreeNode {
         } else {
             node.variable_entries()?
         };
-        Ok(entries
-            .into_iter()
-            .map(|entry| OwnedEntry {
-                key: entry.key.to_vec(),
-                value: entry.value.to_vec(),
-            })
-            .collect())
+        let mut owned = alloc::vec::Vec::new();
+        owned
+            .try_reserve_exact(entries.len())
+            .map_err(|_| crate::ApfsError::InvalidValue("B-tree entry allocation"))?;
+        for entry in entries {
+            let mut key = alloc::vec::Vec::new();
+            key.try_reserve_exact(entry.key.len())
+                .map_err(|_| crate::ApfsError::InvalidValue("B-tree key allocation"))?;
+            key.extend_from_slice(entry.key);
+            let mut value = alloc::vec::Vec::new();
+            value
+                .try_reserve_exact(entry.value.len())
+                .map_err(|_| crate::ApfsError::InvalidValue("B-tree value allocation"))?;
+            value.extend_from_slice(entry.value);
+            owned.push(OwnedEntry { key, value });
+        }
+        Ok(owned)
     }
 }
 
@@ -341,20 +351,33 @@ impl<'a> BTreeNode<'a> {
         fixed: Option<(usize, usize)>,
         ghosts: bool,
     ) -> crate::Result<alloc::vec::Vec<FixedEntry<'a>>> {
-        use crate::ApfsError::{AddressOverflow, InputTooSmall};
+        use crate::ApfsError::{AddressOverflow, InputTooSmall, InvalidValue};
 
         let toc_start = usize::from(self.table_offset);
         let toc_end = toc_start
             .checked_add(usize::from(self.table_length))
             .ok_or(AddressOverflow)?;
+        let trailer = if self.is_root() { BTreeInfo::SIZE } else { 0 };
+        let payload_end = self.data.len().checked_sub(trailer).ok_or(InputTooSmall)?;
+        if toc_end > payload_end {
+            return Err(InputTooSmall);
+        }
         let width = if fixed.is_some() { 4 } else { 8 };
         let count = self.key_count as usize;
         let toc = self.data.get(toc_start..toc_end).ok_or(InputTooSmall)?;
         if count > toc.len() / width {
             return Err(InputTooSmall);
         }
-        let trailer = if self.is_root() { BTreeInfo::SIZE } else { 0 };
-        let mut entries = alloc::vec::Vec::with_capacity(count);
+        let available_payload = payload_end - toc_end;
+        let mut entries = alloc::vec::Vec::new();
+        entries
+            .try_reserve_exact(count)
+            .map_err(|_| InvalidValue("B-tree entry allocation"))?;
+        let mut ranges = alloc::vec::Vec::new();
+        ranges
+            .try_reserve_exact(count.saturating_mul(2))
+            .map_err(|_| InvalidValue("B-tree range allocation"))?;
+        let mut total_bytes = 0usize;
         for entry in toc.chunks_exact(width).take(count) {
             let field = |at| {
                 crate::types::take(entry, at)
@@ -368,22 +391,41 @@ impl<'a> BTreeNode<'a> {
             };
             let key_start = toc_end.checked_add(key_off).ok_or(AddressOverflow)?;
             let key_end = key_start.checked_add(key_len).ok_or(AddressOverflow)?;
+            if key_end > payload_end {
+                return Err(InputTooSmall);
+            }
             let key = self.data.get(key_start..key_end).ok_or(InputTooSmall)?;
+            total_bytes = total_bytes.checked_add(key_len).ok_or(AddressOverflow)?;
+            if total_bytes > available_payload {
+                return Err(InvalidValue("B-tree entries exceed node payload"));
+            }
+            if key_len > 0 {
+                ranges.push((key_start, key_end));
+            }
             if ghosts && value_off == NO_VALUE {
                 entries.push(FixedEntry { key, value: &[] });
                 continue;
             }
-            let value_start = self
-                .data
-                .len()
-                .checked_sub(trailer)
-                .and_then(|end| end.checked_sub(value_off))
-                .ok_or(InputTooSmall)?;
+            let value_start = payload_end.checked_sub(value_off).ok_or(InputTooSmall)?;
             let value_end = value_start.checked_add(value_len).ok_or(AddressOverflow)?;
-            entries.push(FixedEntry {
-                key,
-                value: self.data.get(value_start..value_end).ok_or(InputTooSmall)?,
-            });
+            if value_start < toc_end || value_end > payload_end {
+                return Err(InputTooSmall);
+            }
+            let value = self.data.get(value_start..value_end).ok_or(InputTooSmall)?;
+            total_bytes = total_bytes.checked_add(value_len).ok_or(AddressOverflow)?;
+            if total_bytes > available_payload {
+                return Err(InvalidValue("B-tree entries exceed node payload"));
+            }
+            if value_len > 0 {
+                ranges.push((value_start, value_end));
+            }
+            entries.push(FixedEntry { key, value });
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(InvalidValue("overlapping B-tree entry ranges"));
+            }
         }
         Ok(entries)
     }
@@ -484,5 +526,87 @@ mod tests {
         assert_eq!(entries[0].key, [1; 16]);
         assert_eq!(entries[0].value, [2; 16]);
         assert!(parsed.owned_entries(None).is_err());
+    }
+
+    #[test]
+    fn repeated_and_overlapping_variable_entries_are_rejected() {
+        let count = 2048u32;
+        let toc_len = (count as usize * 8) as u16;
+        let mut block = node(2, count, toc_len, 65536);
+        let payload_len = (block.len() - 56 - toc_len as usize) as u16;
+        for i in 0..count as usize {
+            let at = 56 + i * 8;
+            block[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+            block[at + 2..at + 4].copy_from_slice(&payload_len.to_le_bytes());
+            block[at + 4..at + 6].copy_from_slice(&payload_len.to_le_bytes());
+            block[at + 6..at + 8].copy_from_slice(&payload_len.to_le_bytes());
+        }
+        let parsed = BTreeNode::parse(&block).unwrap();
+        assert!(matches!(
+            parsed.variable_entries().unwrap_err(),
+            crate::ApfsError::InvalidValue(_)
+        ));
+        let owned = OwnedBTreeNode::parse(block).unwrap();
+        assert!(matches!(
+            owned.owned_entries(None).unwrap_err(),
+            crate::ApfsError::InvalidValue(_)
+        ));
+
+        // Even two small entries whose aggregate size fits in the node must not overlap.
+        let mut small = node(2, 2, 16, 4096);
+        for i in 0..2 {
+            let at = 56 + i * 8;
+            small[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+            small[at + 2..at + 4].copy_from_slice(&16u16.to_le_bytes());
+            small[at + 4..at + 6].copy_from_slice(&((16 * (i + 1)) as u16).to_le_bytes());
+            small[at + 6..at + 8].copy_from_slice(&16u16.to_le_bytes());
+        }
+        assert!(matches!(
+            BTreeNode::parse(&small)
+                .unwrap()
+                .variable_entries()
+                .unwrap_err(),
+            crate::ApfsError::InvalidValue(_)
+        ));
+    }
+
+    #[test]
+    fn overlapping_fixed_entries_and_trailer_overruns_are_rejected() {
+        let info = BTreeInfo {
+            fixed: BTreeInfoFixed {
+                flags: 0,
+                node_size: 4096,
+                key_size: 16,
+                value_size: 16,
+            },
+            longest_key: 16,
+            longest_value: 16,
+            key_count: 2,
+            node_count: 1,
+        };
+        let mut block = node(6, 2, 8, 4096);
+        block[56..60].copy_from_slice(&[0, 0, 16, 0]);
+        block[60..64].copy_from_slice(&[8, 0, 32, 0]);
+        assert!(matches!(
+            BTreeNode::parse(&block)
+                .unwrap()
+                .fixed_entries(info)
+                .unwrap_err(),
+            crate::ApfsError::InvalidValue(_)
+        ));
+
+        // Root node value overlapping the BTreeInfo trailer must be rejected.
+        let mut root = node(3, 1, 8, 4096);
+        root[56..58].copy_from_slice(&0u16.to_le_bytes());
+        root[58..60].copy_from_slice(&8u16.to_le_bytes());
+        root[60..62].copy_from_slice(&8u16.to_le_bytes());
+        root[62..64].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(
+            BTreeNode::parse(&root)
+                .unwrap()
+                .variable_entries()
+                .unwrap_err(),
+            crate::ApfsError::InputTooSmall
+        );
     }
 }

@@ -337,7 +337,7 @@ fn attribute_list_uses_raw_names_to_read_named_streams() {
         with_id(resident(raw::ATTR_DATA, &malformed, b"kept"), 2),
     ];
     put(&mut image, 16, &file_record(FILE, &base));
-    put(&mut image, 22, &file_record(FILE, &extension));
+    put(&mut image, 22, &extension_record(16, FILE, &extension));
 
     let mut fs = open(image);
     let node = fs.lookup(fs.root(), name("HELLO.TXT")).unwrap();
@@ -926,7 +926,7 @@ fn index_roots_in_extension_records_are_followed() {
     put(
         &mut image,
         24,
-        &file_record(FILE, &[index_root(&entries, 1024)]),
+        &extension_record(17, FILE, &[index_root(&entries, 1024)]),
     );
     let inner = [
         named(17, "INNER.TXT", false),
@@ -938,7 +938,7 @@ fn index_roots_in_extension_records_are_followed() {
     assert_eq!(fs.read_to_vec("/SUBDIR/inner.txt").unwrap(), b"inner");
     hadris_fs::sync::contract::check_read_only(&mut fs).unwrap();
 
-    put(&mut image, 24, &file_record(FILE, &[]));
+    put(&mut image, 24, &extension_record(17, FILE, &[]));
     let mut fs = open(image);
     let root = fs.root();
     let sub = fs.lookup(root, name("SUBDIR")).unwrap();
@@ -1046,7 +1046,7 @@ fn lznt1_units_can_span_attribute_list_extents() {
     put(
         &mut image,
         22,
-        &file_record(FILE, std::slice::from_ref(&second)),
+        &extension_record(18, FILE, std::slice::from_ref(&second)),
     );
     let packed = [
         0x03, 0xB0, 0x02, b'A', 0xFC, 0x0F, 0x03, 0xB0, 0x02, b'B', 0xFC, 0x0F,
@@ -1063,7 +1063,7 @@ fn lznt1_units_can_span_attribute_list_extents() {
         (wrong_flags, Detail::Compressed),
         (starting_at(second, 2), Detail::AttributeList),
     ] {
-        put(&mut image, 22, &file_record(FILE, &[attr]));
+        put(&mut image, 22, &extension_record(18, FILE, &[attr]));
         let mut fs = open(image.clone());
         let error = fs.read_to_vec("/BIN.DAT").unwrap_err();
         assert_eq!(Detail::of(&error), Some(detail));
@@ -1602,4 +1602,161 @@ fn interleaved_open_reads_reuse_extension_records_until_close() {
     let before = fs.device().reads;
     assert_eq!(fs.read(bin, 1010, &mut buf).unwrap(), buf.len());
     assert!(cached < fs.device().reads - before);
+}
+
+#[test]
+fn internal_root_without_allocation_or_zero_block_size_fails_mount_instead_of_panicking() {
+    let entries = index_child(last_entry(), 0);
+    for block_size in [0u32, 1024u32] {
+        let mut image = base_image();
+        let mut root = index_root(&entries, block_size);
+        let value = usize::from(u16::from_le_bytes(root[20..22].try_into().unwrap()));
+        root[value + 0x1C] = 1;
+        put(
+            &mut image,
+            raw::RECORD_ROOT,
+            &file_record(DIR, &[named(5, ".", true), root]),
+        );
+
+        let err = open_err(image.clone());
+        assert_eq!(err.kind(), ErrorKind::Corrupt);
+        assert_eq!(Detail::of(&err), Some(Detail::Index));
+
+        #[cfg(feature = "async")]
+        block_on(async {
+            let err = hadris_ntfs::async_::NtfsFs::mount(device(image), MountOptions::new())
+                .await
+                .unwrap_err();
+            assert_eq!(err.error().kind(), ErrorKind::Corrupt);
+            assert_eq!(Detail::of(err.error()), Some(Detail::Index));
+        });
+    }
+
+    // Internal root with allocation but missing bitmap is also rejected.
+    let mut image = base_image();
+    let mut root = index_root(&entries, 1024);
+    let value = usize::from(u16::from_le_bytes(root[20..22].try_into().unwrap()));
+    root[value + 0x1C] = 1;
+    let alloc_attr = non_resident(
+        raw::ATTR_INDEX_ALLOCATION,
+        &raw::I30,
+        1,
+        1024,
+        1024,
+        &[0x21, 2, INDX_LCN as u8, 0, 0],
+    );
+    put(
+        &mut image,
+        raw::RECORD_ROOT,
+        &file_record(DIR, &[named(5, ".", true), root, alloc_attr]),
+    );
+    let err = open_err(image);
+    assert_eq!(Detail::of(&err), Some(Detail::Index));
+
+    // Subdirectory with an internal root and zero block size / no allocation fails lookup with Detail::Index.
+    let mut image = base_image();
+    let mut root = index_root(&entries, 0);
+    let value = usize::from(u16::from_le_bytes(root[20..22].try_into().unwrap()));
+    root[value + 0x1C] = 1;
+    put(
+        &mut image,
+        17,
+        &file_record(DIR, &[named(5, "SUBDIR", true), root]),
+    );
+    let mut fs = open(image);
+    let sub = fs.lookup(fs.root(), name("SUBDIR")).unwrap();
+    let err = fs.lookup(sub, name("missing.txt")).unwrap_err();
+    assert_eq!(Detail::of(&err), Some(Detail::Index));
+}
+
+#[test]
+fn attribute_list_validates_extension_base_record_and_stream_name() {
+    let first = non_resident(raw::ATTR_DATA, &[], 1, 2000, 2000, &[0x21, 0x02, 150, 0, 0]);
+    let second = starting_at(
+        non_resident(raw::ATTR_DATA, &[], 3, 0, 0, &[0x21, 0x02, 160, 0, 0]),
+        2,
+    );
+
+    // 1. Extension record with zero or wrong base_file_record is rejected on ordinary and cached reads.
+    for bad_base in [0u64, reference(16), 18 | (u64::from(SEQ + 1) << 48)] {
+        let (mut image, _) = listed_image(2);
+        put(
+            &mut image,
+            23,
+            &file_record_with_base(bad_base, FILE, std::slice::from_ref(&second)),
+        );
+        let mut fs = open(image.clone());
+        let bin = fs.lookup(fs.root(), name("BIN.DAT")).unwrap();
+        let mut buf = [0u8; 32];
+        let err = fs.read(bin, 1024, &mut buf).unwrap_err();
+        assert_eq!(Detail::of(&err), Some(Detail::AttributeList));
+
+        fs.open(bin, hadris_fs::OpenMode::Read).unwrap();
+        let err = fs.read(bin, 1024, &mut buf).unwrap_err();
+        assert_eq!(Detail::of(&err), Some(Detail::AttributeList));
+        fs.close(bin).unwrap();
+    }
+
+    // 2. Extension record whose attribute stream name disagrees with the attribute list is rejected
+    //    on ordinary reads, cached extension reads (cache hit), and named stream reads.
+    let (mut image, _) = listed_image(2);
+    let wrong_name_second = with_id(
+        starting_at(
+            non_resident(
+                raw::ATTR_DATA,
+                &utf16("other"),
+                3,
+                0,
+                0,
+                &[0x21, 0x02, 160, 0, 0],
+            ),
+            2,
+        ),
+        1,
+    );
+    let alt_wrong_name = with_id(resident(raw::ATTR_DATA, &utf16("wrong"), b"alternate"), 2);
+    put(
+        &mut image,
+        22,
+        &extension_record(
+            18,
+            FILE,
+            &[with_id(first, 0), wrong_name_second, alt_wrong_name],
+        ),
+    );
+    let mut list = list_entry(raw::ATTR_FILE_NAME, &[], 0, 18, 3);
+    list.extend(list_entry(raw::ATTR_DATA, &[], 0, 22, 0));
+    list.extend(list_entry(raw::ATTR_DATA, &[], 2, 22, 1));
+    list.extend(list_entry(raw::ATTR_DATA, &utf16("alt"), 0, 22, 2));
+    let base = [
+        resident(raw::ATTR_ATTRIBUTE_LIST, &[], &list),
+        with_id(named(5, "BIN.DAT", false), 3),
+    ];
+    put(&mut image, 18, &file_record(FILE, &base));
+
+    let mut fs = open(image);
+    let bin = fs.lookup(fs.root(), name("BIN.DAT")).unwrap();
+    let mut buf = [0u8; 32];
+    // Ordinary read hits wrong-named second extent.
+    assert_eq!(
+        Detail::of(&fs.read(bin, 1024, &mut buf).unwrap_err()),
+        Some(Detail::AttributeList)
+    );
+    // Named stream listing and read hit wrong-named stream.
+    assert_eq!(
+        Detail::of(&fs.streams(bin, |_, _| {}).unwrap_err()),
+        Some(Detail::AttributeList)
+    );
+    assert_eq!(
+        Detail::of(&fs.read_stream_at(bin, "alt", 0, &mut buf).unwrap_err()),
+        Some(Detail::AttributeList)
+    );
+    // Opened read caches extension record 22 on extent 0, then hits cache on extent 1 and rejects mismatched name.
+    fs.open(bin, hadris_fs::OpenMode::Read).unwrap();
+    assert_eq!(fs.read(bin, 0, &mut buf).unwrap(), buf.len());
+    assert_eq!(
+        Detail::of(&fs.read(bin, 1024, &mut buf).unwrap_err()),
+        Some(Detail::AttributeList)
+    );
+    fs.close(bin).unwrap();
 }

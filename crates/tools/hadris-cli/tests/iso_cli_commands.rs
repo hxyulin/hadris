@@ -155,6 +155,35 @@ fn cat_list_alias_and_strict_check() {
     assert!(check.contains("Verification passed"), "{check}");
 }
 
+#[test]
+fn strict_verify_rejects_unbounded_path_table_without_allocating() {
+    let temp = tempfile::tempdir().unwrap();
+    let iso_path = image(temp.path());
+    let original = std::fs::read(&iso_path).unwrap();
+    let pvd = 16 * 2048;
+
+    // 4 GiB path_table_size in a small image.
+    let mut huge_size = original.clone();
+    huge_size[pvd + 132..pvd + 136].copy_from_slice(&u32::MAX.to_le_bytes());
+    huge_size[pvd + 136..pvd + 140].copy_from_slice(&u32::MAX.to_be_bytes());
+    let huge_path = temp.path().join("huge_pt.iso");
+    std::fs::write(&huge_path, huge_size).unwrap();
+    let out = run(&["check", "--strict", text(&huge_path)]);
+    assert!(!out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Path table"), "{stdout}");
+
+    // Out-of-bounds type_l_path_table LBA.
+    let mut bad_lba = original;
+    bad_lba[pvd + 140..pvd + 144].copy_from_slice(&u32::MAX.to_le_bytes());
+    let lba_path = temp.path().join("bad_lba.iso");
+    std::fs::write(&lba_path, bad_lba).unwrap();
+    let out = run(&["check", "--strict", text(&lba_path)]);
+    assert!(!out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Path table"), "{stdout}");
+}
+
 /// The `hadris` binary with the format subcommand `format`.
 fn hadris(format: &str) -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_hadris"));

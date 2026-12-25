@@ -630,6 +630,18 @@ async fn read_record<D: BlockDevice>(
     Ok(record::file_record(buf)?)
 }
 
+fn base_reference(rec: &[u8], record: u64) -> u64 {
+    record::reference_record(record) | u64::from(record::u16_at(rec, 0x10)) << 48
+}
+
+fn check_extension_base<E>(ext: &[u8], base: u64) -> FsResult<(), E> {
+    let ext_base = record::u64_at(ext, 0x20);
+    if ext_base == 0 || ext_base != base {
+        return Err(Detail::AttributeList.into());
+    }
+    Ok(())
+}
+
 /// Reads the record a file reference names and checks its sequence number.
 async fn read_reference<D: BlockDevice>(
     dev: &mut D,
@@ -642,6 +654,19 @@ async fn read_reference<D: BlockDevice>(
     if sequence != 0 && sequence != header.sequence {
         return Err(Detail::StaleReference.into());
     }
+    Ok(header)
+}
+
+/// Reads an extension record and checks that it belongs to `base`.
+async fn read_extension<D: BlockDevice>(
+    dev: &mut D,
+    info: &Info,
+    base: u64,
+    reference: u64,
+    buf: &mut [u8],
+) -> Result<RecordHeader, Error<D::Error>> {
+    let header = read_reference(dev, info, reference, buf).await?;
+    check_extension_base::<D::Error>(&buf[..info.geo.mft_record_size], base)?;
     Ok(header)
 }
 
@@ -691,7 +716,16 @@ async fn next_attr<D: BlockDevice>(
         if entry.kind != kind || !matches(entry.start_vcn, entry.name) {
             continue;
         }
-        let record = (record::reference_record(entry.reference) != base).then_some(entry.reference);
+        let base = base_reference(rec, base);
+        let record = if record::reference_record(entry.reference) == record::reference_record(base) {
+            let sequence = record::reference_sequence(entry.reference);
+            if sequence != 0 && sequence != record::reference_sequence(base) {
+                return Err(Detail::StaleReference.into());
+            }
+            None
+        } else {
+            Some(entry.reference)
+        };
         return Ok(Some(Found {
             start_vcn: entry.start_vcn,
             record,
@@ -764,28 +798,35 @@ async fn load<'a, D: BlockDevice>(
     dev: &mut D,
     info: &Info,
     rec: &'a [u8],
+    base: u64,
     ext: &'a mut [u8; MAX_RECORD],
-    kind: u32,
+    (kind, name): (u32, &[u8]),
     found: &Found,
 ) -> Result<Attr<'a>, Error<D::Error>> {
+    let base = base_reference(rec, base);
     let source: &'a [u8] = match found.record {
         None => rec,
         Some(reference) => {
-            read_reference(dev, info, reference, &mut ext[..]).await?;
+            read_extension(dev, info, base, reference, &mut ext[..]).await?;
             let ext: &'a [u8; MAX_RECORD] = ext;
             &ext[..info.geo.mft_record_size]
         }
     };
-    attribute_from_record(source, kind, found)
+    attribute_from_record(source, kind, name, found)
 }
 
-fn attribute_from_record<'a, E>(source: &'a [u8], kind: u32, found: &Found) -> FsResult<Attr<'a>, E> {
+fn attribute_from_record<'a, E>(
+    source: &'a [u8],
+    kind: u32,
+    name: &[u8],
+    found: &Found,
+) -> FsResult<Attr<'a>, E> {
     let attr = match found.slot {
         Slot::Ordinal(i) => record::Attrs::new(source)?.nth(i).transpose()?.filter(|attr| attr.kind == kind),
         Slot::Id(id) => record::find_id(source, kind, id)?,
     };
     let attr = attr.ok_or(Detail::AttributeList)?;
-    if attr.body.start_vcn() != found.start_vcn {
+    if attr.name != name || attr.body.start_vcn() != found.start_vcn {
         return Err(Detail::AttributeList.into());
     }
     Ok(attr)
@@ -793,7 +834,7 @@ fn attribute_from_record<'a, E>(source: &'a [u8], kind: u32, found: &Found) -> F
 
 impl<'a, D: BlockDevice> Stream<'a, D> {
     fn new(dev: &'a mut D, info: &'a Info, rec: &'a [u8], base: u64, kind: u32, name: &'a [u8]) -> Self {
-        Self { dev, info, rec, base, kind, name }
+        Self { dev, info, rec, base: base_reference(rec, base), kind, name }
     }
 
     fn extents(&self) -> ListedExtents<'a> {
@@ -825,7 +866,7 @@ impl<'a, D: BlockDevice> Stream<'a, D> {
 
     async fn head_at(&mut self, found: &Found) -> FsResult<Head, D::Error> {
         let mut ext = [0u8; MAX_RECORD];
-        let attr = load(self.dev, self.info, self.rec, &mut ext, self.kind, found).await?;
+        let attr = load(self.dev, self.info, self.rec, self.base, &mut ext, (self.kind, self.name), found).await?;
         Ok(Head::of(&attr, found.record, found.slot))
     }
 
@@ -858,7 +899,7 @@ impl<'a, D: BlockDevice> Stream<'a, D> {
                     record,
                     slot,
                 };
-                let attr = load(self.dev, self.info, self.rec, &mut ext, self.kind, &found).await?;
+                let attr = load(self.dev, self.info, self.rec, self.base, &mut ext, (self.kind, self.name), &found).await?;
                 let Body::Resident(value) = attr.body else {
                     return Err(Detail::Attribute.into());
                 };
@@ -940,7 +981,7 @@ impl<'a, D: BlockDevice> Stream<'a, D> {
         while let Some((current, _, stop)) = entries.next(self.dev, self.info, OffsetOrder::CurrentFirst).await? {
             let limit = stop.unwrap_or(unit.end);
             if limit > unit.seen {
-                let attr = load(self.dev, self.info, self.rec, &mut ext, self.kind, &current).await?;
+                let attr = load(self.dev, self.info, self.rec, self.base, &mut ext, (self.kind, self.name), &current).await?;
                 check_extent_flags::<D::Error>(attr.flags, raw::ATTR_FLAG_COMPRESSED)?;
                 let nr = attr.body.non_resident(Detail::AttributeList)?;
                 unit.add(&nr, &self.info.geo, limit)?;
@@ -1028,7 +1069,7 @@ impl<'a, D: BlockDevice> Stream<'a, D> {
                 let mut ext = [0u8; MAX_RECORD];
                 while let Some((current, start, stop)) = entries.next(self.dev, self.info, OffsetOrder::CurrentFirst).await? {
                     if stop.is_none_or(|stop| stop > offset) {
-                        let attr = load(self.dev, self.info, self.rec, &mut ext, self.kind, &current).await?;
+                        let attr = load(self.dev, self.info, self.rec, self.base, &mut ext, (self.kind, self.name), &current).await?;
                         let nr = attr.body.non_resident(Detail::AttributeList)?;
                         if let Some(range) = stored_in_runs(nr.runs, cluster, start, offset, limit.min(stop.unwrap_or(u64::MAX)))? {
                             return Ok(Some(range));
@@ -1063,15 +1104,17 @@ impl<'a, D: BlockDevice> Stream<'a, D> {
                         extensions.rotate_left(1);
                         let extension = extensions.last_mut().ok_or(Detail::AttributeList)?;
                         extension.reference = None;
-                        read_reference(self.dev, self.info, reference, &mut extension.bytes).await?;
+                        read_extension(self.dev, self.info, self.base, reference, &mut extension.bytes).await?;
                         extension.reference = Some(reference);
                         extension
                     };
-                    &extension.bytes[..self.info.geo.mft_record_size]
+                    let bytes = &extension.bytes[..self.info.geo.mft_record_size];
+                    check_extension_base::<D::Error>(bytes, self.base)?;
+                    bytes
                 } else {
                     self.rec
                 };
-                let attr = attribute_from_record(source, self.kind, &current)?;
+                let attr = attribute_from_record(source, self.kind, self.name, &current)?;
                 check_extent_flags::<D::Error>(attr.flags, flags)?;
                 let nr = attr.body.non_resident(Detail::AttributeList)?;
                 let part = &mut buf[(done - offset) as usize..(to - offset) as usize];
@@ -1149,6 +1192,42 @@ async fn volume_dirty<D: BlockDevice>(dev: &mut D, info: &Info, buf: &mut [u8]) 
     (value.len() >= 12).then(|| record::u16_at(value, 10) & 1 != 0)
 }
 
+async fn load_dir_index<'a, D: BlockDevice>(
+    dev: &mut D,
+    info: &Info,
+    rec: &'a [u8],
+    base: u64,
+    ext: &'a mut [u8; MAX_RECORD],
+) -> Result<Index<'a>, Error<D::Error>> {
+    let base = base_reference(rec, base);
+    let root = match record::find_attr(rec, raw::ATTR_INDEX_ROOT, &raw::I30)? {
+        Some(attr) => attr,
+        None => {
+            let mut pos = 0;
+            let found = next_attr(dev, info, rec, base, raw::ATTR_INDEX_ROOT, &mut pos, |_, name| name == raw::I30)
+                .await?.ok_or(Detail::Index)?;
+            load(dev, info, rec, base, ext, (raw::ATTR_INDEX_ROOT, &raw::I30), &found).await?
+        }
+    };
+    let root = DirIndex::new(&root)?;
+    let allocation = Stream::new(dev, info, rec, base, raw::ATTR_INDEX_ALLOCATION, &raw::I30).head().await?;
+    let bitmap = Stream::new(dev, info, rec, base, raw::ATTR_BITMAP, &raw::I30).head().await?;
+    if root.is_internal() && (allocation.is_none() || bitmap.is_none()) {
+        return Err(Detail::Index.into());
+    }
+    root.validate_block_size()?;
+    let blocks = match allocation {
+        Some(head) => root.blocks(head.size)?,
+        None => 0,
+    };
+    Ok(Index {
+        root,
+        allocation,
+        bitmap,
+        blocks,
+    })
+}
+
 /// Reads the volume structures.
 async fn mount<D: BlockDevice>(dev: &mut D) -> Result<Info, Error<D::Error>> {
     let block = dev.block_size().get() as usize;
@@ -1203,10 +1282,11 @@ async fn mount<D: BlockDevice>(dev: &mut D) -> Result<Info, Error<D::Error>> {
     if record::find_attr(rec, raw::ATTR_ATTRIBUTE_LIST, &[])?.is_some() {
         let mut pos = 0;
         let mut ext = [0u8; MAX_RECORD];
-        while let Some(found) = next_attr(dev, &info, rec, raw::RECORD_MFT, raw::ATTR_DATA, &mut pos, |vcn, name| {
+        let mft_base_ref = base_reference(rec, raw::RECORD_MFT);
+        while let Some(found) = next_attr(dev, &info, rec, mft_base_ref, raw::ATTR_DATA, &mut pos, |vcn, name| {
             vcn != 0 && name.is_empty()
         }).await? {
-            let attr = load(dev, &info, rec, &mut ext, raw::ATTR_DATA, &found).await?;
+            let attr = load(dev, &info, rec, mft_base_ref, &mut ext, (raw::ATTR_DATA, &[]), &found).await?;
             let nr = attr.body.non_resident(Detail::AttributeList)?;
             info.mft.push(&nr).ok_or(unsupported_list())?;
         }
@@ -1218,6 +1298,7 @@ async fn mount<D: BlockDevice>(dev: &mut D) -> Result<Info, Error<D::Error>> {
         return Err(Detail::Record.into());
     }
     info.root_sequence = root.sequence;
+    load_dir_index(dev, &info, &buf[..size], raw::RECORD_ROOT, &mut record).await?;
 
     read_record(dev, &info, raw::RECORD_UPCASE, &mut buf).await?;
     const UPCASE_BYTES: u64 = 65536 * 2;
@@ -1508,28 +1589,7 @@ impl<D: BlockDevice> NtfsFs<D> {
         base: u64,
         ext: &'a mut [u8; MAX_RECORD],
     ) -> Result<Index<'a>, Error<D::Error>> {
-        let root = match record::find_attr(rec, raw::ATTR_INDEX_ROOT, &raw::I30)? {
-            Some(attr) => attr,
-            None => {
-                let mut pos = 0;
-                let found = next_attr(&mut self.dev, &self.info, rec, base, raw::ATTR_INDEX_ROOT, &mut pos, |_, name| name == raw::I30)
-                    .await?.ok_or(Detail::Index)?;
-                load(&mut self.dev, &self.info, rec, ext, raw::ATTR_INDEX_ROOT, &found).await?
-            }
-        };
-        let root = DirIndex::new(&root)?;
-        let allocation = Stream::new(&mut self.dev, &self.info, rec, base, raw::ATTR_INDEX_ALLOCATION, &raw::I30).head().await?;
-        let bitmap = Stream::new(&mut self.dev, &self.info, rec, base, raw::ATTR_BITMAP, &raw::I30).head().await?;
-        let blocks = match allocation {
-            Some(head) => root.blocks(head.size)?,
-            None => 0,
-        };
-        Ok(Index {
-            root,
-            allocation,
-            bitmap,
-            blocks,
-        })
+        load_dir_index(&mut self.dev, &self.info, rec, base, ext).await
     }
 
     /// The first index block at or after `from`, below `blocks`, that the
@@ -1721,7 +1781,7 @@ impl<D: BlockDevice> NtfsFs<D> {
     async fn keyed_child(
         &mut self, rec: &[u8], base: u64, index: &Index<'_>, vcn: u64, block: &mut [u8; MAX_RECORD],
     ) -> FsResult<u64, D::Error> {
-        let size = index.root.block_size as u64;
+        let size = index.root.validate_block_size()?;
         let unit = if self.info.geo.cluster_size <= size {
             self.info.geo.cluster_size
         } else {
@@ -1777,7 +1837,7 @@ impl<D: BlockDevice> NtfsFs<D> {
         let mut text = [0u8; 1024];
         while let Some((found, name_len)) = next_stream(&mut self.dev, &self.info, rec, base, &mut pos, &mut found_name).await? {
             let stream = &found_name[..name_len];
-            let len = load(&mut self.dev, &self.info, rec, &mut ext, raw::ATTR_DATA, &found).await?.len();
+            let len = load(&mut self.dev, &self.info, rec, base, &mut ext, (raw::ATTR_DATA, stream), &found).await?.len();
             let n = record::utf16_to_utf8(stream, &mut text).ok_or(ErrorKind::LimitExceeded)?;
             let name = core::str::from_utf8(&text[..n]).map_err(|_| Error::<D::Error>::from(Detail::Attribute))?;
             visit(name, len);
@@ -2074,8 +2134,8 @@ impl<D: BlockDevice> NtfsFs<D> {
         let mut names = 0u64;
         let mut pos = 0;
         let mut ext = [0u8; MAX_RECORD];
-        while let Some(found) = next_attr(&mut self.dev, &self.info, rec, base, raw::ATTR_FILE_NAME, &mut pos, |_, _| true).await? {
-            let attr = load(&mut self.dev, &self.info, rec, &mut ext, raw::ATTR_FILE_NAME, &found).await?;
+        while let Some(found) = next_attr(&mut self.dev, &self.info, rec, base, raw::ATTR_FILE_NAME, &mut pos, |_, name| name.is_empty()).await? {
+            let attr = load(&mut self.dev, &self.info, rec, base, &mut ext, (raw::ATTR_FILE_NAME, &[]), &found).await?;
             let Body::Resident(value) = attr.body else {
                 return Err(Error::<D::Error>::from(Detail::FileName));
             };
@@ -2199,10 +2259,10 @@ impl<D: BlockDevice> NtfsFs<D> {
         }
         let mut pos = 0;
         let mut ext = [0u8; MAX_RECORD];
-        let Some(found) = next_attr(&mut self.dev, &self.info, rec, base, raw::ATTR_FILE_NAME, &mut pos, |_, _| true).await? else {
+        let Some(found) = next_attr(&mut self.dev, &self.info, rec, base, raw::ATTR_FILE_NAME, &mut pos, |_, name| name.is_empty()).await? else {
             return Err(Error::<D::Error>::from(Detail::FileName));
         };
-        let attr = load(&mut self.dev, &self.info, rec, &mut ext, raw::ATTR_FILE_NAME, &found).await?;
+        let attr = load(&mut self.dev, &self.info, rec, base, &mut ext, (raw::ATTR_FILE_NAME, &[]), &found).await?;
         let Body::Resident(value) = attr.body else {
             return Err(Error::<D::Error>::from(Detail::FileName));
         };

@@ -171,14 +171,61 @@ fn check_boot_catalog(iso: &mut View<'_>, verbose: bool, issues: &mut Issues) {
     }
 }
 
+const MAX_PATH_TABLE_SIZE: u64 = 32 * 1024 * 1024;
+
 fn check_path_table(
     iso: &mut View<'_>,
     (block, size): (u32, u32),
+    volume_size: u64,
+    file_size: u64,
     verbose: bool,
     issues: &mut Issues,
 ) {
-    let mut table = vec![0u8; size as usize];
-    let offset = u64::from(block) * u64::from(iso.info().block_size());
+    let Some(offset) = u64::from(block).checked_mul(u64::from(iso.info().block_size())) else {
+        issues.errors.push(format!(
+            "Path table location (LBA {block}) overflows byte offset"
+        ));
+        return;
+    };
+    let size_u64 = u64::from(size);
+    let Some(end) = offset.checked_add(size_u64) else {
+        issues.errors.push(format!(
+            "Path table ({size} bytes at offset {offset}) overflows byte offset"
+        ));
+        return;
+    };
+    if end > file_size {
+        issues.errors.push(format!(
+            "Path table ({size} bytes at offset {offset}) exceeds image size ({file_size} bytes)"
+        ));
+        return;
+    }
+    if end > volume_size {
+        issues.errors.push(format!(
+            "Path table ({size} bytes at offset {offset}) exceeds declared volume size ({volume_size} bytes)"
+        ));
+        return;
+    }
+    if size_u64 > MAX_PATH_TABLE_SIZE {
+        issues.errors.push(format!(
+            "Path table size ({size} bytes) exceeds maximum supported size ({MAX_PATH_TABLE_SIZE} bytes)"
+        ));
+        return;
+    }
+    let Ok(len) = usize::try_from(size_u64) else {
+        issues.errors.push(format!(
+            "Path table size ({size} bytes) does not fit in addressable memory"
+        ));
+        return;
+    };
+    let mut table = Vec::new();
+    if table.try_reserve_exact(len).is_err() {
+        issues.errors.push(format!(
+            "Failed to allocate {len} bytes for path table verification"
+        ));
+        return;
+    }
+    table.resize(len, 0);
     if let Err(error) = iso.read_raw(offset, &mut table) {
         issues
             .errors
@@ -398,7 +445,14 @@ pub fn verify(args: VerifyArgs) -> Result<()> {
     if args.strict
         && let Some(table) = descriptors.path_table
     {
-        check_path_table(&mut iso, table, args.verbose, &mut issues);
+        check_path_table(
+            &mut iso,
+            table,
+            volume_size,
+            file_size,
+            args.verbose,
+            &mut issues,
+        );
     }
 
     let has_rrip = iso.namespaces().contains(Namespace::RockRidge);
