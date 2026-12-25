@@ -272,7 +272,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> ExFat<'mount, D, FILES> {
         };
         let reader = read::FileRead { alloc: head.alloc(), len: head.len(), valid: head.valid(), hint: state.at };
         let (count, at) = reader.read(
-            &mut self.dev, &mut self.block, &self.geo, read::ReadOffset::Checked(state.pos), buf,
+            &mut self.dev, &mut self.block, &self.geo, state.pos, buf,
         ).await?;
         let slot = &mut self.files[index];
         slot.pos += count as u64;

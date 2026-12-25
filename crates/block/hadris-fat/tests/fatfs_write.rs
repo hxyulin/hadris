@@ -3279,6 +3279,59 @@ impl BlockDevice for FailAt {
     }
 }
 
+#[test]
+fn landed_unpinned_growth_keeps_the_extension() {
+    let case = CASES[0];
+    let blank = common::blank(case);
+    let cluster = hadris_fat_raw::parse_boot(blank[..512].try_into().unwrap())
+        .unwrap()
+        .cluster_size() as usize;
+    let old = vec![7; cluster];
+    let mut fs = open(case, blank);
+    let root = fs.root();
+    let file = create(&mut fs, root, "LOG.BIN", FileType::File);
+    write_all(&mut fs, file, 0, &old);
+    fs.forget(file, 1);
+    let before = image(fs);
+    for truncate in [false, true] {
+        let mut landed = false;
+        for writes in 0..32 {
+            let fail = std::rc::Rc::new(std::cell::Cell::new(None));
+            let dev = FailAt {
+                inner: common::device(case, before.clone()),
+                fail: fail.clone(),
+                land: true,
+            };
+            let mut fs = FatFs::mount(dev, MountOptions::new()).unwrap();
+            let file = fs
+                .readdir(fs.root(), DirCursor::START)
+                .unwrap()
+                .unwrap()
+                .node();
+            fail.set(Some(writes));
+            let result = if truncate {
+                fs.truncate(file, cluster as u64 + 1)
+            } else {
+                fs.write(file, cluster as u64, &[9]).map(|_| ())
+            };
+            fail.set(None);
+            fs.sync().unwrap();
+            let after = fs.unmount().unwrap().inner.into_inner();
+            common::assert_checks_clean(case, &after, "unpinned growth");
+            let data = common::read(&mut common::mount(case, &after), "/LOG.BIN");
+            if result.is_ok() {
+                break;
+            }
+            if data.len() > cluster {
+                assert_eq!(&data[..cluster], &old);
+                assert_eq!(&data[cluster..], &[if truncate { 0 } else { 9 }]);
+                landed = true;
+            }
+        }
+        assert!(landed, "no ambiguous publication for truncate={truncate}");
+    }
+}
+
 /// A shrink to a non-zero length whose write fails at any step, landed or
 /// not, leaves the old file or the shrunk one, with no lost clusters once
 /// the next operation has recovered.

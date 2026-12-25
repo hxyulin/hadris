@@ -1017,6 +1017,7 @@ pub async fn free_chain<D: BlockDevice>(
     first: u32,
 ) -> FsResult<(), D::Error> {
     let cluster = check_cluster(&vol.geo, first)?;
+    *held = Held::new(cluster, 0);
     barrier(dev, vol.durability()).await?;
     mark_chain(dev, block, vol, Some(held), cluster, vol.geo.cluster_count(), ClusterState::Free).await?;
     *held = Held::NONE;
@@ -1046,15 +1047,13 @@ async fn mark_chain<D: BlockDevice>(
         let place = bit_place(dev, block, vol, cluster).await?;
         let next = loop {
             if steps == limit {
-                break Err(ErrorKind::Corrupt.into());
+                return Err(ErrorKind::Corrupt.into());
             }
             steps += 1;
-            let next = if used && steps == limit { Ok(None) } else { next(dev, block, &vol.geo, cluster).await };
-            if next.is_ok() {
-                group.add(cluster);
-            }
+            let next = if used && steps == limit { None } else { next(dev, block, &vol.geo, cluster).await? };
+            group.add(cluster);
             match next {
-                Ok(Some(next))
+                Some(next)
                     if group.spans(next)
                         && !group.has(next)
                         && bit_place(dev, block, vol, next).await? == place =>
@@ -1064,13 +1063,11 @@ async fn mark_chain<D: BlockDevice>(
                 other => break other,
             }
         };
-        if group.count > 0 {
-            if let Some(held) = held.as_deref_mut() {
-                *held = Held::new(next.as_ref().ok().copied().flatten().unwrap_or(0), start);
-            }
-            patch_bits(dev, block, vol, &group, place, state).await?;
+        if let Some(held) = held.as_deref_mut() {
+            *held = Held::new(next.unwrap_or(0), start);
         }
-        match next? {
+        patch_bits(dev, block, vol, &group, place, state).await?;
+        match next {
             Some(next) => cluster = next,
             None => return Ok(()),
         }

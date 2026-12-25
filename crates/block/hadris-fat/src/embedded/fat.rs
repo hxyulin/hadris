@@ -544,7 +544,8 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// Closes the file: writes its size and modification time to its
     /// entry, flushing preceding data but not the final metadata write,
     /// and frees its slot. When the
-    /// write fails the slot stays taken until a `sync` writes it.
+    /// write fails or the close is cancelled during I/O, the slot stays
+    /// taken until a `sync` writes it.
     ///
     /// # Errors
     ///
@@ -554,10 +555,8 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::fat::embedded", level = "trace", skip_all))]
     pub async fn close(&mut self, file: File<'_>) -> FsResult<(), D::Error> {
         let index = self.slot(&file)?;
-        if let Err(err) = self.publish(index).await {
-            self.files[index].flags |= FLAG_CLOSED;
-            return Err(err);
-        }
+        self.files[index].flags |= FLAG_CLOSED;
+        self.publish(index).await?;
         self.files[index] = FileSlot::FREE;
         Ok(())
     }
@@ -1150,6 +1149,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         self.next_generation = self.next_generation.wrapping_add(1);
         self.files[index] = slot;
         if options.is_truncate() && slot.size != 0 {
+            self.files[index].flags |= FLAG_CLOSED;
             let truncated = match self.prepare().await {
                 Ok(()) => self.resize(index, 0).await,
                 Err(err) => Err(err),
@@ -1158,6 +1158,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
                 self.files[index] = FileSlot::FREE;
                 return Err(err);
             }
+            self.files[index].flags &= !FLAG_CLOSED;
         }
         Ok(File::new(self.owner, index as u8, slot.generation))
     }
@@ -1182,8 +1183,15 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// Writes the size, first cluster and modification time a slot holds
     /// to its entry, when the entry lacks them.
     async fn publish(&mut self, index: usize) -> FsResult<(), D::Error> {
+        if !self.files[index].has(FLAG_DIRTY) {
+            return Ok(());
+        }
+        self.writable()?;
+        if matches!(self.pending.owner, Owner::Truncate(_) | Owner::Cut { .. }) {
+            self.recover().await?;
+        }
         let state = self.files[index];
-        if state.is_free() || !state.has(FLAG_DIRTY) || self.read_only {
+        if !state.has(FLAG_DIRTY) {
             return Ok(());
         }
         let mut entry = dirs::read_short(&mut self.dev, &mut self.block, state.entry).await?;
@@ -1248,7 +1256,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let keep = (bytes >> self.fat.geometry().cluster_shift()) + u32::from(bytes & (cluster_size - 1) != 0);
         let first = if keep == 0 { 0 } else { state.first };
         if keep == 0 && state.first != 0 {
-            self.pending = Pending::chain(state.first, Owner::Entry(state.entry));
+            self.pending = Pending::chain(state.first, Owner::Truncate(state.entry));
         }
         let cut = mutation::fat_chain_cut(&mut self.dev, &mut self.block, &self.fat, state.first, keep).await?;
         let mut entry = dirs::read_short(&mut self.dev, &mut self.block, state.entry).await?;
@@ -1265,13 +1273,7 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         if let Some((last, next)) = cut {
             self.pending = Pending::chain(next, Owner::Tail(last));
         }
-        self.record(index, first, len as u32, ChainPos::NONE);
-        for slot in self.files.iter_mut() {
-            if !slot.is_free() && slot.entry == state.entry {
-                slot.flags &= !FLAG_DIRTY;
-                slot.at = ChainPos::NONE;
-            }
-        }
+        self.record_shrink(state.entry, first, bytes);
         if state.first == 0 {
             self.pending = Pending::NONE;
             return Ok(());
@@ -1522,7 +1524,8 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         self.invalidate_listings();
         let first = found.entry.first_cluster(self.kind());
         if first != 0 {
-            self.pending = Pending::chain(first, Owner::Entry(found.offset));
+            let owner = if found.entry.is_dir() { Owner::RemovedDir(found.offset) } else { Owner::Entry(found.offset) };
+            self.pending = Pending::chain(first, owner);
         }
         self.run = Some(Run { dir, first: found.first, short: found.slot });
         self.put(found.offset, &[raw::ENTRY_FREE]).await?;
@@ -1674,6 +1677,13 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         let linked = head != 0 && self.links(pending.owner, head).await?;
         let keep = match pending.owner {
             Owner::Cluster(_) | Owner::Entry(_) => linked,
+            Owner::Truncate(entry) => !self.shrunk(entry, 0).await?,
+            Owner::RemovedDir(_) => {
+                if !linked {
+                    self.retire_dir(head).await?;
+                }
+                linked
+            }
             Owner::Tail(tail) | Owner::Cut { tail, .. } => {
                 let landed = match pending.owner {
                     Owner::Cut { entry, size, .. } => self.shrunk(entry, size).await?,
@@ -1748,9 +1758,11 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
         self.run = None;
         self.rename = None;
         if target.cluster != 0 {
-            self.pending = Pending::chain(target.cluster, Owner::Entry(target.offset));
-            if self.fat.is_cluster(target.cluster) {
+            self.pending = Pending::chain(target.cluster, Owner::None);
+            if self.fat.is_cluster(target.cluster) && rename.expected[11] & raw::ATTR_DIRECTORY != 0 {
+                self.pending.owner = Owner::RemovedDir(target.offset);
                 self.retire_dir(target.cluster).await?;
+                self.pending.owner = Owner::None;
             }
             self.reclaim(self.pending.held).await?;
             self.pending = Pending::NONE;
@@ -1762,29 +1774,36 @@ impl<'mount, D: BlockDevice, const FILES: usize> Fat<'mount, D, FILES> {
     /// interrupted shrink wrote. The open files of that entry then take it,
     /// as the shrink would have given them.
     async fn shrunk(&mut self, offset: u64, size: u32) -> FsResult<bool, D::Error> {
-        let landed = self.visible_at(offset).await?.is_some_and(|entry| entry.size() == size);
-        if landed {
-            for slot in self.files.iter_mut() {
-                if !slot.is_free() && slot.entry == offset {
-                    slot.size = size;
-                    slot.flags &= !FLAG_DIRTY;
-                    slot.at = ChainPos::NONE;
-                }
+        let Some(entry) = self.visible_at(offset).await? else { return Ok(false) };
+        let first = entry.first_cluster(self.kind());
+        if entry.size() != size || (size == 0 && first != 0) {
+            return Ok(false);
+        }
+        self.record_shrink(offset, first, size);
+        Ok(true)
+    }
+
+    fn record_shrink(&mut self, offset: u64, first: u32, size: u32) {
+        for slot in &mut self.files {
+            if !slot.is_free() && slot.entry == offset {
+                slot.first = first;
+                slot.size = size;
+                slot.flags &= !FLAG_DIRTY;
+                slot.at = ChainPos::NONE;
             }
         }
-        Ok(landed)
     }
 
     /// Whether `owner` links the chain at `head` on disk.
     async fn links(&mut self, owner: Owner, head: u32) -> FsResult<bool, D::Error> {
         let kind = self.kind();
         Ok(match owner {
-            Owner::None => false,
+            Owner::None | Owner::Truncate(_) => false,
             Owner::Cluster(prev) | Owner::Tail(prev) | Owner::Cut { tail: prev, .. } => {
                 self.fat.is_cluster(prev)
                     && rawio::get(&mut self.dev, &mut self.block, &self.fat, prev).await? & kind.mask() == head
             }
-            Owner::Entry(offset) | Owner::First(offset) => {
+            Owner::Entry(offset) | Owner::First(offset) | Owner::RemovedDir(offset) => {
                 self.visible_at(offset).await?.is_some_and(|entry| entry.first_cluster(kind) == head)
             }
         })

@@ -1039,6 +1039,46 @@ mod cancel {
     }
 
     type Vol<'m> = AsyncFat<'m, Yielding, 16>;
+
+    #[test]
+    fn sync_releases_cancelled_open_and_close_slots() {
+        let case = CASES[0];
+        let image = common::build(case);
+        for opening in [true, false] {
+            let mut finished = false;
+            for budget in 1..100 {
+                let mut token = MountToken::new();
+                let dev = Yielding(common::device(case, image.clone()));
+                let mut fat: AsyncFat<Yielding, 1> =
+                    block_on(AsyncFat::mount(dev, &mut token)).unwrap();
+                let root = fat.root();
+                let options = OpenOptions::new().write();
+                if opening {
+                    if let Some(result) =
+                        run_for(fat.open(root, "README.TXT", options.truncate()), budget)
+                    {
+                        block_on(fat.close(result.unwrap())).unwrap();
+                        finished = true;
+                    }
+                } else {
+                    let file = block_on(fat.open(root, "README.TXT", options)).unwrap();
+                    block_on(fat.write(&file, b"data")).unwrap();
+                    if let Some(result) = run_for(fat.close(file), budget) {
+                        result.unwrap();
+                        finished = true;
+                    }
+                }
+                block_on(fat.sync()).unwrap();
+                let file = block_on(fat.open(root, "README.TXT", options)).unwrap();
+                block_on(fat.close(file)).unwrap();
+                if finished {
+                    break;
+                }
+            }
+            assert!(finished);
+        }
+    }
+
     #[test]
     fn rename_and_its_recovery_can_be_cancelled_at_every_await() {
         for case in cases() {
@@ -1775,6 +1815,67 @@ mod interrupted {
         }
     }
 
+    #[test]
+    fn landed_zero_shrink_reconciles_both_open_files() {
+        let case = CASES[0];
+        let fail = Rc::new(Cell::new(None));
+        let dev = FailAt {
+            inner: common::device(case, common::blank(case)),
+            fail: fail.clone(),
+            land: true,
+        };
+        let mut token = MountToken::new();
+        let mut fat: Fat<FailAt, 2> = Fat::mount(dev, &mut token).unwrap();
+        let root = fat.root();
+        let options = OpenOptions::new().read().write().create();
+        let a = fat.open(root, "LOG.BIN", options).unwrap();
+        let b = fat.open(root, "LOG.BIN", options).unwrap();
+        fat.write(&a, &[7; 2048]).unwrap();
+        fat.read(&b, &mut [0; 1024]).unwrap();
+        fail.set(Some(0));
+        assert_eq!(fat.set_len(&a, 0).unwrap_err().kind(), ErrorKind::Io);
+        fat.sync().unwrap();
+        for file in [&a, &b] {
+            assert_eq!(fat.seek(file, SeekFrom::End(0)).unwrap(), 0);
+            assert_eq!(fat.read(file, &mut [0]).unwrap(), 0);
+        }
+        fat.write(&b, b"new").unwrap();
+        let mut data = [0; 3];
+        assert_eq!(fat.read(&a, &mut data).unwrap(), 3);
+        assert_eq!(&data, b"new");
+        fat.close(a).unwrap();
+        fat.close(b).unwrap();
+        let image = fat.unmount().unwrap().inner.into_inner();
+        common::assert_checks_clean(case, &image, "zero shrink");
+    }
+
+    #[test]
+    fn interrupted_removal_retires_the_directory_handle() {
+        let case = CASES[0];
+        let fail = Rc::new(Cell::new(None));
+        let dev = FailAt {
+            inner: common::device(case, common::blank(case)),
+            fail: fail.clone(),
+            land: true,
+        };
+        let mut token = MountToken::new();
+        let mut fat: Fat<FailAt> = Fat::mount(dev, &mut token).unwrap();
+        let root = fat.root();
+        let gone = fat.create_dir(root, "GONE").unwrap();
+        fail.set(Some(0));
+        assert_eq!(
+            fat.remove_dir(root, "GONE").unwrap_err().kind(),
+            ErrorKind::Io
+        );
+        fat.sync().unwrap();
+        assert_eq!(
+            fat.open_dir(gone, ".").unwrap_err().kind(),
+            ErrorKind::InvalidHandle
+        );
+        let image = fat.unmount().unwrap().inner.into_inner();
+        common::assert_checks_clean(case, &image, "directory retirement");
+    }
+
     /// A shrink to a non-zero length whose write fails at any step, landed
     /// or not, leaves the old file or the shrunk one, with no lost clusters
     /// once `sync` has recovered.
@@ -2062,7 +2163,8 @@ fn unmount_after_a_refusal_fails_while_sizes_are_unwritten() {
             fat.unmount().unwrap();
             continue;
         }
-        drop(file);
+        assert_eq!(fat.flush(&file).unwrap_err().kind(), ErrorKind::ReadOnly);
+        assert_eq!(fat.close(file).unwrap_err().kind(), ErrorKind::ReadOnly);
         assert_eq!(fat.sync().unwrap_err().kind(), ErrorKind::ReadOnly);
         let err = fat.unmount().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ReadOnly);

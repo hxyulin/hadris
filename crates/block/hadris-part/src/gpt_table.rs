@@ -133,6 +133,7 @@ pub struct Gpt {
     backup_entries_lba: u64,
     entry_size: u32,
     entries: Vec<RawGptEntry>,
+    extensions: Vec<u8>,
     damaged: Option<GptCopy>,
 }
 
@@ -169,6 +170,7 @@ impl Gpt {
             backup_entries_lba: last_usable + 1,
             entry_size: raw::GPT_ENTRY_SIZE,
             entries: alloc::vec![RawGptEntry::default(); raw::GPT_DEFAULT_ENTRIES as usize],
+            extensions: Vec::new(),
             damaged: None,
         })
     }
@@ -178,7 +180,7 @@ impl Gpt {
     pub(crate) fn from_disk(
         header: &RawGptHeader,
         array: Array,
-        entries: Vec<RawGptEntry>,
+        (entries, extensions): (Vec<RawGptEntry>, Vec<u8>),
         damaged: Option<GptCopy>,
         backup_entries: Option<u64>,
         block_count: u64,
@@ -213,6 +215,7 @@ impl Gpt {
             backup_entries_lba,
             entry_size: array.entry_size,
             entries,
+            extensions,
             damaged,
         }
     }
@@ -296,6 +299,7 @@ impl Gpt {
             usable_range(self.primary_entries_lba, self.backup_lba, array)?;
         self.set_usable(first_usable, last_usable)?;
         self.entries.resize(count, RawGptEntry::default());
+        self.extensions.resize(count * self.extension_size(), 0);
         Ok(())
     }
 
@@ -361,9 +365,19 @@ impl Gpt {
         (!entry.is_unused()).then(|| Partition::from_gpt(index, entry, self.block_size))
     }
 
-    /// The raw entry in slot `index`, as it will be written.
+    /// The standard 128-byte prefix of slot `index`. Larger slots retain
+    /// their remaining bytes across edits until the partition is removed.
     pub fn raw_entry(&self, index: usize) -> Option<&RawGptEntry> {
         self.entries.get(index)
+    }
+
+    fn extension_size(&self) -> usize {
+        (self.entry_size - raw::GPT_ENTRY_SIZE) as usize
+    }
+
+    fn clear_extension(&mut self, index: usize) {
+        let size = self.extension_size();
+        self.extensions[index * size..(index + 1) * size].fill(0);
     }
 
     /// Adds a partition in the first unused slot and returns its index.
@@ -380,6 +394,7 @@ impl Gpt {
             .position(RawGptEntry::is_unused)
             .ok_or(TableError::new(ErrorKind::LimitExceeded, Detail::TableFull))?;
         self.check(slot, &entry)?;
+        self.clear_extension(slot);
         self.entries[slot] = entry.raw();
         Ok(slot)
     }
@@ -392,6 +407,7 @@ impl Gpt {
     /// or names an unused slot.
     pub fn remove(&mut self, index: usize) -> Result<(), TableError> {
         self.used(index)?;
+        self.clear_extension(index);
         self.entries[index] = RawGptEntry::default();
         Ok(())
     }
@@ -529,8 +545,15 @@ impl Gpt {
         }
         let size = self.entry_size as usize;
         let mut bytes = alloc::vec![0u8; self.entries.len() * size];
-        for (chunk, entry) in bytes.chunks_exact_mut(size).zip(&self.entries) {
-            chunk[..128].copy_from_slice(bytemuck::bytes_of(entry));
+        let extensions = self.extensions.chunks_exact(self.extension_size());
+        for ((chunk, entry), extension) in bytes
+            .chunks_exact_mut(size)
+            .zip(&self.entries)
+            .zip(extensions)
+        {
+            let (prefix, tail) = chunk.split_at_mut(raw::GPT_ENTRY_SIZE as usize);
+            prefix.copy_from_slice(bytemuck::bytes_of(entry));
+            tail.copy_from_slice(extension);
         }
         Cow::Owned(bytes)
     }

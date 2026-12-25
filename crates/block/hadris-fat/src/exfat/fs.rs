@@ -342,6 +342,17 @@ impl Pending {
     }
 }
 
+struct Replacement {
+    target: Set,
+    phase: ReplacePhase,
+}
+
+#[derive(Clone, Copy)]
+enum ReplacePhase {
+    Restore,
+    Release { next_extra: usize },
+}
+
 /// How the next writing operation finishes an interrupted write of an
 /// entry set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,7 +570,8 @@ fn build_set(
 /// `rename`, `write`, `truncate`, `setattr`, `set_label` or `sync` frees the clusters
 /// unless the interrupted write linked them, removes a new set that did
 /// not land whole or a moved set whose old set was not yet being removed,
-/// completes a removal, reseals an updated set so its
+/// restores the original target of an unpublished replacement, completes
+/// a removal, reseals an updated set so its
 /// checksum and name hash match, and cuts back a chain a dropped write had
 /// grown past the file's size, putting back the file's old sizes when only
 /// part of the entry set that recorded the new ones landed. Only a process that stops, or a driver that
@@ -576,6 +588,7 @@ pub struct ExFatFs<D> {
     pending: Option<Pending>,
     /// An entry set an interrupted operation was writing.
     pending_set: Option<SetPending>,
+    replacement: Option<Box<Replacement>>,
     read_only: bool,
     allocations_checked: Option<bool>,
     clock: &'static dyn Clock,
@@ -675,6 +688,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             block,
             upcase,
             pending: None,
+            replacement: None,
             pending_set: None,
             read_only: read_only || backup || !upcase_valid,
             allocations_checked: None,
@@ -1060,7 +1074,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             self.note_freed_dir(&state).await?;
         }
         let mut append = self.append.take().filter(|index| index.first == start.alloc.first);
-        if let Some(held) = self.held_alloc(&state, Owner::Removed(found.set.offset))? {
+        if let Some(held) = self.held_alloc(state.alloc(), state.len, Owner::Removed(found.set.offset))? {
             self.pending = Some(held);
         }
         self.clear_set(&found.set).await?;
@@ -1090,7 +1104,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// Whether a node's sizes, or what an interrupted operation left, are
     /// not yet written.
     fn unwritten(&self) -> bool {
-        self.pending.is_some() || self.pending_set.is_some() || self.nodes.first_dirty().is_some()
+        self.pending.is_some() || self.pending_set.is_some() || self.replacement.is_some() || self.nodes.first_dirty().is_some()
     }
 
     /// Checks that the volume is writable and finishes what an interrupted
@@ -1128,21 +1142,49 @@ impl<D: BlockDevice> ExFatFs<D> {
     /// operation held, unless it linked them. What cannot be finished
     /// because the volume is corrupt is dropped.
     async fn recover(&mut self) -> FsResult<(), D::Error> {
-        if self.pending_set.is_some() || self.pending.is_some() {
+        if self.pending_set.is_some() || self.pending.is_some() || self.replacement.is_some() {
             self.append = None;
         }
         let result = match self.finish_set().await {
-            Ok(()) => self.finish_pending().await,
+            Ok(()) => self.finish_replacement().await,
             Err(err) => Err(err),
         };
         match result {
             Err(err) if err.kind() == ErrorKind::Corrupt => {
+                self.replacement = None;
                 self.pending_set = None;
                 self.pending = None;
                 Ok(())
             }
             other => other,
         }
+    }
+
+    /// Restore the saved target until placement commits. After that, finish
+    /// freeing its main allocation before starting each vendor allocation.
+    async fn finish_replacement(&mut self) -> FsResult<(), D::Error> {
+        if let Some(saved) = &self.replacement
+            && matches!(saved.phase, ReplacePhase::Restore)
+        {
+            self.writable()?;
+            let set = &saved.target;
+            let result = exio::write_set(
+                &mut self.dev, &mut self.block, &mut self.vol, &set.at[..set.count], &set.raw[..set.count],
+            ).await;
+            crate::note_refusal(&mut self.read_only, result)?;
+            self.replacement = None;
+        }
+        self.finish_pending().await?;
+        while let Some(Replacement { target, phase: ReplacePhase::Release { next_extra } }) = self.replacement.as_deref_mut() {
+            let Some((alloc, len)) = target.extra_allocs().nth(*next_extra) else {
+                self.replacement = None;
+                break;
+            };
+            *next_extra += 1;
+            self.pending = self.held_alloc(alloc, len, Owner::None)?;
+            self.free_alloc(alloc, len).await?;
+        }
+        Ok(())
     }
 
     async fn finish_set(&mut self) -> FsResult<(), D::Error> {
@@ -1169,6 +1211,7 @@ impl<D: BlockDevice> ExFatFs<D> {
                     }
                 }
                 if let SetWrite::Clear = kind
+                    && !self.replacement.as_ref().is_some_and(|saved| matches!(saved.phase, ReplacePhase::Restore))
                     && let Some(id) = self.pinned_at(self.pending_at(0))
                 {
                     self.mark_unlinked(id);
@@ -1330,7 +1373,7 @@ impl<D: BlockDevice> ExFatFs<D> {
     async fn links(&mut self, owner: Owner, head: u32) -> FsResult<bool, D::Error> {
         Ok(match owner {
             Owner::None => false,
-            Owner::Cluster(prev) | Owner::Tail(prev) | Owner::Cut { tail: prev, .. } => {
+            Owner::Cluster(prev) | Owner::Tail(prev) | Owner::Cut { tail: prev, .. } | Owner::Grow { tail: prev, .. } => {
                 self.vol.geometry().is_cluster(prev) && self.fat_entry(prev).await? == head
             }
             Owner::Entry(offset) | Owner::Removed(offset) => {
@@ -2051,7 +2094,7 @@ impl<D: BlockDevice> ExFatFs<D> {
             if available {
                 return Ok(Plan { start, grow: 0, hint: walk.pos() });
             }
-            if dir.size == u64::MAX {
+            if dir.alloc.first == self.vol.geometry().root() {
                 let known = u64::from(walk.pos().index() + 1);
                 let grow = (end.div_ceil(cluster_size) - known) as u32;
                 return Ok(Plan { start, grow, hint: walk.pos() });
@@ -2519,27 +2562,24 @@ impl<D: BlockDevice> ExFatFs<D> {
         let needed = 2 + name.entries() as u32 + src.set.extras().len() as u32;
         let plan = self.plan(to, None, needed, Some(&target.set)).await?;
         let (to, plan) = self.grow_first(to, to_entry, &plan).await?;
-        let held = self.held_alloc(&target_node, Owner::Removed(target.set.offset))?;
-        self.pending = held;
+        let held = self.held_alloc(target_node.alloc(), target_node.len, Owner::None)?;
+        self.replacement = Some(Box::new(Replacement { target: target.set, phase: ReplacePhase::Restore }));
         let placed = match self.clear_set(&target.set).await {
             Ok(()) => self.place_moved(&src.set, src_node, src_id, to, to_entry, &plan, name, hash).await,
             Err(err) => Err(err),
         };
         if let Err(err) = placed {
-            let _ = self.write_set(&target.set, target.set.count, SetWrite::Insert).await;
-            self.pending = held;
             let _ = self.recover().await;
             return Err(err);
         }
-        let removed = self.remove_moved(&src.set).await;
+        self.replacement.as_mut().expect("saved replacement target").phase = ReplacePhase::Release { next_extra: 0 };
         self.pending = held;
         if let Some(id) = target_id {
             self.mark_unlinked(id);
         }
-        let _ = target.slot;
+        self.remove_moved(&src.set).await?;
         self.free_alloc(target_node.alloc(), target_node.len).await?;
-        self.free_extras(&target.set).await?;
-        removed
+        self.finish_replacement().await
     }
 
     /// Stores `value` as the FAT entry of `cluster`.
@@ -2639,20 +2679,18 @@ impl<D: BlockDevice> ExFatFs<D> {
         Ok(())
     }
 
-    /// What freeing the allocation of `node` holds until it is freed,
-    /// linked through `owner`.
-    fn held_alloc(&self, node: &Node, owner: Owner) -> Result<Option<Pending>, ErrorKind> {
-        if node.first == 0 {
+    fn held_alloc(&self, alloc: Alloc, len: u64, owner: Owner) -> Result<Option<Pending>, ErrorKind> {
+        if alloc.first == 0 {
             return Ok(None);
         }
-        if !node.contiguous {
-            return Ok(Some(Pending::chain(node.first, owner)));
+        if !alloc.contiguous {
+            return Ok(Some(Pending::chain(alloc.first, owner)));
         }
-        if node.len == 0 {
+        if len == 0 {
             return Ok(None);
         }
-        let tail = self.run_tail(node.first, node.len)?;
-        Ok(Some(Pending::run(node.first, tail - node.first + 1, owner)))
+        let tail = self.run_tail(alloc.first, len)?;
+        Ok(Some(Pending::run(alloc.first, tail - alloc.first + 1, owner)))
     }
 
     /// Frees the allocations of the benign secondary entries of `set`,
@@ -2763,7 +2801,8 @@ impl<D: BlockDevice> ExFatFs<D> {
         let mut done = 0u64;
         while done < len {
             let at = pos + done;
-            let position = ((at / cluster_size) as u32, at % cluster_size);
+            let index = u32::try_from(at / cluster_size).map_err(|_| ErrorKind::Corrupt)?;
+            let position = (index, at % cluster_size);
             let max = usize::try_from(len - done).unwrap_or(usize::MAX);
             let (offset, n) = read::span(&mut self.dev, &mut self.block, self.vol.geometry(), alloc, &mut hint, position, max).await?;
             let n = n as u64;
@@ -3036,7 +3075,7 @@ impl<D: BlockDevice> ExFatFs<D> {
         let (_, state) = self.file_node(node).await?;
         let reader = read::FileRead { alloc: state.alloc(), len: state.len, valid: state.valid, hint: state.hint };
         let (count, index) = reader.read(
-            &mut self.dev, &mut self.block, self.vol.geometry(), read::ReadOffset::Wrapping(offset), buf,
+            &mut self.dev, &mut self.block, self.vol.geometry(), offset, buf,
         ).await?;
         if let Some(index) = index
             && let Some(state) = self.nodes.get_mut(node)
@@ -3157,13 +3196,13 @@ impl<D: BlockDevice> ExFatFs<D> {
             self.used_run_tail(state.first, state.len).await?;
         }
         let cluster_size = self.vol.geometry().cluster_size();
-        let keep = len.div_ceil(cluster_size) as u32;
-        let had = state.len.div_ceil(cluster_size) as u32;
+        let keep = u32::try_from(len.div_ceil(cluster_size)).map_err(|_| ErrorKind::Corrupt)?;
+        let had = u32::try_from(state.len.div_ceil(cluster_size)).map_err(|_| ErrorKind::Corrupt)?;
         let alloc = if keep == 0 { Alloc { first: 0, contiguous: false } } else { state.alloc() };
         let shrinks = state.first != 0 && keep != had;
         let mut tail = None;
         if shrinks && keep == 0 {
-            self.pending = self.held_alloc(&state, Owner::Entry(state.entry))?;
+            self.pending = self.held_alloc(state.alloc(), state.len, Owner::Entry(state.entry))?;
         } else if shrinks && state.contiguous {
             let cut = Owner::Cut { entry: state.entry, size: len, tail: 0 };
             self.pending = Some(Pending::run(state.first + keep, had - keep, cut));

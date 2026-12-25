@@ -488,6 +488,10 @@ pub(crate) enum Owner {
     /// The first cluster of the short entry at this offset: kept when
     /// linked.
     Entry(u64),
+    /// Reconcile open slots before freeing a published zero-length shrink.
+    Truncate(u64),
+    /// Retire the directory's dot entry once its parent entry is gone.
+    RemovedDir(u64),
     /// The first cluster of the short entry at this offset, of an empty
     /// file being given its first clusters: cleared and freed.
     First(u64),

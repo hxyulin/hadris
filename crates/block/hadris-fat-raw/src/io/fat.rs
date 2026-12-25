@@ -703,7 +703,7 @@ pub async fn free_chain<D: BlockDevice>(
     loop {
         let start = cluster;
         let base = block_base(fat, block, cluster);
-        let mut group = ClusterGroup::new(base);
+        let mut group = ClusterGroup::new(base + (cluster - base) / ClusterGroup::SPAN * ClusterGroup::SPAN);
         let next = loop {
             if group.has(cluster) {
                 break Err(Detail::CyclicChain.corrupt());
@@ -713,7 +713,7 @@ pub async fn free_chain<D: BlockDevice>(
                 group.add(cluster);
             }
             match next {
-                Ok(Some(next)) if next >= base && same_fat_block(fat, block, cluster, next) => cluster = next,
+                Ok(Some(next)) if group.spans(next) && same_fat_block(fat, block, cluster, next) => cluster = next,
                 other => break other,
             }
         };

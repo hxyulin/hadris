@@ -25,6 +25,65 @@ fn a_cancelled_close_can_be_retried_without_closing_a_second_open() {
 }
 
 #[test]
+fn cancelled_replacement_preserves_the_target_or_commits_the_move() {
+    use common::block_on;
+    use hadris_fs::{Name, RenameMode};
+
+    let src = Name::new("source.bin");
+    let long_name = "destination".repeat(20);
+    let dst = Name::new(&long_name);
+    let mut fs = common::small(4 << 20, 512);
+    let root = fs.root();
+    common::write(&mut fs, root, "source.bin", b"source");
+    common::write(&mut fs, root, &long_name, b"target");
+    let image = fs.unmount().unwrap().into_inner();
+    for budget in 0..300 {
+        let dev = cancel::YieldDev(common::device(image.clone(), 512));
+        let mut fs = block_on(ExFatFs::mount(dev, MountOptions::new())).unwrap();
+        let root = fs.root();
+        let source = block_on(fs.lookup(root, src)).unwrap();
+        let target = block_on(fs.lookup(root, dst)).unwrap();
+        let result = cancel::run_for(fs.rename(root, src, root, dst, RenameMode::Replace), budget);
+        for polls in 1..=8 {
+            if let Some(recovered) = cancel::run_for(fs.sync(), polls) {
+                recovered.unwrap();
+                break;
+            }
+        }
+        block_on(fs.sync()).unwrap();
+        let moved = block_on(fs.lookup(root, dst)).unwrap();
+        let mut data = [0; 6];
+        assert_eq!(block_on(fs.read(moved, 0, &mut data)).unwrap(), data.len());
+        match block_on(fs.lookup(root, src)) {
+            Ok(old) => {
+                assert!(result.is_none());
+                assert_eq!((old, moved), (source, target));
+                assert_eq!(&data, b"target");
+                assert_eq!(block_on(fs.read(old, 0, &mut data)).unwrap(), data.len());
+                assert_eq!(&data, b"source");
+            }
+            Err(err) => {
+                assert_eq!(err.kind(), ErrorKind::NotFound);
+                assert_eq!(moved, source);
+                assert_eq!(&data, b"source");
+                assert_eq!(
+                    block_on(fs.stat(target)).unwrap_err().kind(),
+                    ErrorKind::NotFound
+                );
+            }
+        }
+        let mut dev = block_on(fs.unmount()).unwrap().0;
+        let (_, findings) = common::check_dev(&mut dev, 4096);
+        assert!(findings.is_empty(), "budget {budget}: {findings:?}");
+        if let Some(result) = result {
+            result.unwrap();
+            return;
+        }
+    }
+    panic!("replacement never completed");
+}
+
+#[test]
 fn cached_slot_reuse_recovers_when_creation_is_dropped() {
     use hadris_fs::{Name, SetAttr};
 

@@ -14,12 +14,6 @@ pub(crate) struct FileRead {
     pub(crate) hint: ChainPos,
 }
 
-pub(crate) enum ReadOffset {
-    Checked(u64),
-    #[cfg(feature = "alloc")]
-    Wrapping(u64),
-}
-
 fn check_cluster(geo: &Geometry, cluster: u32) -> Result<u32, ErrorKind> {
     geo.is_cluster(cluster)
         .then_some(cluster)
@@ -31,13 +25,8 @@ io_transform! {
 impl FileRead {
     /// Returns the bytes read and the last chain position reached by device I/O.
     pub(crate) async fn read<D: BlockDevice>(
-        self, dev: &mut D, block: &mut BlockBuf, geo: &Geometry, offset: ReadOffset, buf: &mut [u8],
+        self, dev: &mut D, block: &mut BlockBuf, geo: &Geometry, start: u64, buf: &mut [u8],
     ) -> FsResult<(usize, Option<ChainPos>), D::Error> {
-        let (start, checked) = match offset {
-            ReadOffset::Checked(start) => (start, true),
-            #[cfg(feature = "alloc")]
-            ReadOffset::Wrapping(start) => (start, false),
-        };
         let count = self.len.saturating_sub(start).min(buf.len() as u64) as usize;
         let data = self.valid.saturating_sub(start).min(count as u64) as usize;
         let mut hint = self.hint;
@@ -45,13 +34,8 @@ impl FileRead {
         while done < data {
             let offset = start + done as u64;
             let index = offset >> geo.cluster_shift();
-            let want = if checked {
-                let want = u32::try_from(index).map_err(|_| ErrorKind::Corrupt)?;
-                check_cluster(geo, self.alloc.first)?;
-                want
-            } else {
-                index as u32
-            };
+            let want = u32::try_from(index).map_err(|_| ErrorKind::Corrupt)?;
+            check_cluster(geo, self.alloc.first)?;
             let within = offset & (geo.cluster_size() - 1);
             let (at, n) = span(dev, block, geo, self.alloc, &mut hint, (want, within), data - done).await?;
             rawio::read_bytes(dev, block, at, &mut buf[done..done + n]).await?;

@@ -49,6 +49,42 @@ fn block_buf_sizes() {
 }
 
 #[test]
+fn free_chain_splits_large_device_blocks_into_bounded_groups() {
+    let mut image = vec![0; 32 * MIB];
+    format(&mut image, FatKind::Fat16);
+    let mut dev = MemDevice::new(image, BlockSize::new(8192).unwrap());
+    let mut block = BlockBuf::<[u8; 8192]>::new(8192).unwrap();
+    let geo = io::read_geometry(&mut dev, &mut block).unwrap();
+    let mut fat = io::read_fat(&mut dev, &mut block, geo).unwrap();
+    for cyclic in [false, true] {
+        let last = if cyclic {
+            3000
+        } else {
+            FatKind::Fat16.end_of_chain()
+        };
+        for (cluster, next) in [(2, 3000), (3000, 3001), (3001, last)] {
+            io::set(&mut dev, &mut block, &mut fat, cluster, next).unwrap();
+        }
+        let mut held = Held::new(2, 0);
+        let result = io::free_chain(&mut dev, &mut block, &mut fat, &mut held, 2);
+        if cyclic {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Corrupt);
+        } else {
+            result.unwrap();
+            assert_eq!(held, Held::NONE);
+        }
+        for cluster in [2, 3000, 3001] {
+            for copy in 0..2 {
+                assert_eq!(
+                    io::get_copy(&mut dev, &mut block, &fat, copy, cluster).unwrap(),
+                    0
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn allocate_and_free_keep_every_copy_equal() {
     for (kind, size) in [
         (FatKind::Fat12, 2 * MIB),
