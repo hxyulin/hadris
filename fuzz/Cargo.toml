@@ -21,10 +21,13 @@ rust-version = "1.89.0"
 cargo-fuzz = true
 
 [dependencies]
-hadris-apfs = { path = "../crates/block/hadris-apfs", features = ["std", "sync", "write"] }
+bytemuck = "1.25.2"
+hadris = { path = "../crates/core/hadris", features = ["std", "sync", "detect", "part", "unstable-apfs", "unstable-apfs-encryption"] }
+hadris-apfs = { path = "../crates/block/hadris-apfs", features = ["std", "sync", "write", "encryption", "compression", "lzfse"] }
 libfuzzer-sys = "0.4"
 hadris-cpio = { path = "../crates/archive/hadris-cpio" }
 hadris-fat = { path = "../crates/block/hadris-fat" }
+hadris-fat-raw = { path = "../crates/block/hadris-fat-raw", features = ["sync"] }
 hadris-fs = { path = "../crates/core/hadris-fs" }
 hadris-io = { path = "../crates/core/hadris-io" }
 hadris-storage = { path = "../crates/core/hadris-storage" }
@@ -107,6 +110,13 @@ resolver = "3"
 [[bin]]
 name = "apfs_read"
 path = "fuzz_targets/apfs_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "detect_open"
+path = "fuzz_targets/detect_open.rs"
 test = false
 doc = false
 bench = false
