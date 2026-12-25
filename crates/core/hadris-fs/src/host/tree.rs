@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use std::ffi::OsStr;
@@ -8,7 +9,7 @@ use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cap_fs_ext::DirExt;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 
@@ -271,8 +272,121 @@ fn device_number(rdev: u64) -> DeviceNumber {
     }
 }
 
+struct HostFileSource {
+    root: Arc<Dir>,
+    relative: PathBuf,
+    host: PathBuf,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    file: std::sync::Mutex<Option<fs::File>>,
+}
+
+impl HostFileSource {
+    fn open(&self) -> Result<fs::File, PathError> {
+        let name = self.relative.file_name().ok_or_else(|| {
+            PathError::new(ErrorKind::InvalidInput, "host file has no name")
+                .with_host_path(&self.host)
+        })?;
+        let parent = open_host_dir(&self.root, self.relative.parent().unwrap_or(Path::new("")))
+            .map_err(|err| host_error(err, "cannot open host directory", &self.host))?;
+        let link_meta = parent
+            .symlink_metadata(name)
+            .map_err(|err| host_error(err, "cannot read host metadata", &self.host))?;
+        if !link_meta.file_type().is_file() {
+            let kind = if link_meta.file_type().is_symlink() {
+                ErrorKind::Symlink
+            } else {
+                ErrorKind::Corrupt
+            };
+            return Err(
+                PathError::new(kind, "host file changed type after it was read")
+                    .with_host_path(&self.host),
+            );
+        }
+        let file = parent
+            .open_with(
+                name,
+                OpenOptions::new().read(true).follow(FollowSymlinks::No),
+            )
+            .map_err(|err| host_error(err, "cannot open host file", &self.host))?
+            .into_std();
+        let meta = file
+            .metadata()
+            .map_err(|err| host_error(err, "cannot read host metadata", &self.host))?;
+        if !meta.file_type().is_file() {
+            return Err(PathError::new(
+                ErrorKind::Corrupt,
+                "host file changed type after it was read",
+            )
+            .with_host_path(&self.host));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != self.identity {
+                return Err(PathError::new(
+                    ErrorKind::Corrupt,
+                    "host file changed after it was read",
+                )
+                .with_host_path(&self.host));
+            }
+        }
+        let now = hadris_storage::host::file_len(&file)
+            .map_err(|err| host_error(err, "cannot measure host file", &self.host))?;
+        if now != self.len {
+            return Err(PathError::new(
+                ErrorKind::Corrupt,
+                "host file changed length after it was added",
+            )
+            .with_host_path(&self.host));
+        }
+        Ok(file)
+    }
+}
+
+impl crate::tree::SyncSource for HostFileSource {
+    fn source_node(&self, _: *const ()) -> Option<crate::NodeId> {
+        None
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, PathError> {
+        use std::io::{Read as _, Seek as _};
+        if offset >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.file.lock().unwrap_or_else(|err| err.into_inner());
+        let file = match guard.as_mut() {
+            Some(file) => file,
+            None => guard.insert(self.open()?),
+        };
+        let n = file
+            .seek(io::SeekFrom::Start(offset))
+            .and_then(|_| {
+                loop {
+                    match file.read(buf) {
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        read => break read,
+                    }
+                }
+            })
+            .map_err(|err| host_error(err, "reading a host file failed", &self.host))?;
+        if n == 0 || offset.saturating_add(n as u64) >= self.len {
+            *guard = None;
+        }
+        Ok(n)
+    }
+}
+
 impl Reader<'_> {
-    fn attrs(&self, meta: &fs::Metadata) -> SetAttr {
+    fn build_attrs(
+        &self,
+        modified: Option<DateTime>,
+        accessed: Option<DateTime>,
+        created: Option<DateTime>,
+        #[cfg(unix)] unix: (u32, u32, u32),
+        #[cfg(not(unix))] readonly: bool,
+    ) -> SetAttr {
         let clamp = |time: Option<DateTime>| match (time, self.options.clamp) {
             (Some(time), Some(limit))
                 if (time.unix_seconds(), time.nanoseconds())
@@ -283,29 +397,91 @@ impl Reader<'_> {
             (time, _) => time,
         };
         let mut attrs = SetAttr::new();
-        if let Some(time) = clamp(meta.modified().ok().and_then(from_system_time)) {
+        if let Some(time) = clamp(modified) {
             attrs = attrs.with_modified(time);
         }
-        if let Some(time) = clamp(meta.accessed().ok().and_then(from_system_time)) {
+        if let Some(time) = clamp(accessed) {
             attrs = attrs.with_accessed(time);
         }
-        if let Some(time) = clamp(meta.created().ok().and_then(from_system_time)) {
+        if let Some(time) = clamp(created) {
             attrs = attrs.with_created(time);
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            let (mode, uid, gid) = unix;
             attrs = attrs
-                .with_permissions(crate::Permissions::new(meta.mode()))
-                .with_owner(Owner::new(meta.uid(), meta.gid()));
+                .with_permissions(crate::Permissions::new(mode))
+                .with_owner(Owner::new(uid, gid));
         }
         #[cfg(not(unix))]
-        if meta.permissions().readonly() {
+        if readonly {
             attrs = attrs.with_attributes(Attributes::READ_ONLY);
         }
         match self.options.owner {
             Some(owner) => attrs.with_owner(owner),
             None => attrs,
+        }
+    }
+
+    fn attrs(&self, meta: &fs::Metadata) -> SetAttr {
+        #[cfg(unix)]
+        let unix = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.mode(), meta.uid(), meta.gid())
+        };
+        self.build_attrs(
+            meta.modified().ok().and_then(from_system_time),
+            meta.accessed().ok().and_then(from_system_time),
+            meta.created().ok().and_then(from_system_time),
+            #[cfg(unix)]
+            unix,
+            #[cfg(not(unix))]
+            meta.permissions().readonly(),
+        )
+    }
+
+    fn attrs_cap(&self, meta: &cap_std::fs::Metadata) -> SetAttr {
+        #[cfg(unix)]
+        let unix = {
+            use cap_std::fs::MetadataExt;
+            (meta.mode(), meta.uid(), meta.gid())
+        };
+        self.build_attrs(
+            meta.modified()
+                .ok()
+                .map(cap_std::time::SystemTime::into_std)
+                .and_then(from_system_time),
+            meta.accessed()
+                .ok()
+                .map(cap_std::time::SystemTime::into_std)
+                .and_then(from_system_time),
+            meta.created()
+                .ok()
+                .map(cap_std::time::SystemTime::into_std)
+                .and_then(from_system_time),
+            #[cfg(unix)]
+            unix,
+            #[cfg(not(unix))]
+            meta.permissions().readonly(),
+        )
+    }
+
+    fn symlink_target_bytes(target: PathBuf, host: &Path) -> Result<Vec<u8>, PathError> {
+        #[cfg(unix)]
+        {
+            let _ = host;
+            Ok(std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec())
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(target
+                .to_str()
+                .ok_or_else(|| {
+                    PathError::new(ErrorKind::InvalidInput, "symlink target is not UTF-8")
+                        .with_host_path(host)
+                })?
+                .replace('\\', "/")
+                .into_bytes())
         }
     }
 
@@ -320,22 +496,56 @@ impl Reader<'_> {
         if file_type.is_symlink() {
             let target =
                 fs::read_link(host).map_err(|err| host_error(err, "cannot read symlink", host))?;
-            #[cfg(unix)]
-            let target = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec();
-            #[cfg(not(unix))]
-            let target = target
-                .to_str()
-                .ok_or_else(|| {
-                    PathError::new(ErrorKind::InvalidInput, "symlink target is not UTF-8")
-                        .with_host_path(host)
-                })?
-                .replace('\\', "/")
-                .into_bytes();
-            return Ok(Kind::Symlink(target));
+            return Ok(Kind::Symlink(Self::symlink_target_bytes(target, host)?));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if file_type.is_char_device() {
+                return Ok(Kind::Special(
+                    FileType::CharDevice,
+                    Some(device_number(meta.rdev())),
+                ));
+            }
+            if file_type.is_block_device() {
+                return Ok(Kind::Special(
+                    FileType::BlockDevice,
+                    Some(device_number(meta.rdev())),
+                ));
+            }
+            if file_type.is_fifo() {
+                return Ok(Kind::Special(FileType::Fifo, None));
+            }
+            if file_type.is_socket() {
+                return Ok(Kind::Special(FileType::Socket, None));
+            }
+        }
+        Err(PathError::new(ErrorKind::Unsupported, "unknown host file type").with_host_path(host))
+    }
+
+    fn kind_cap(
+        &self,
+        parent: &Dir,
+        name: &OsStr,
+        host: &Path,
+        meta: &cap_std::fs::Metadata,
+    ) -> Result<Kind, PathError> {
+        let file_type = meta.file_type();
+        if file_type.is_dir() {
+            return Ok(Kind::Dir);
+        }
+        if file_type.is_file() {
+            return Ok(Kind::File(meta.len()));
+        }
+        if file_type.is_symlink() {
+            let target = parent
+                .read_link_contents(name)
+                .map_err(|err| host_error(err, "cannot read symlink", host))?;
+            return Ok(Kind::Symlink(Self::symlink_target_bytes(target, host)?));
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::{FileTypeExt, MetadataExt};
             if file_type.is_char_device() {
                 return Ok(Kind::Special(
                     FileType::CharDevice,
@@ -426,6 +636,77 @@ impl Reader<'_> {
         Ok(dir)
     }
 
+    fn add_anchored(
+        &mut self,
+        root_dir: &Arc<Dir>,
+        parent: &Dir,
+        name: &OsStr,
+        relative: &Path,
+        host: &Path,
+        path: &[u8],
+    ) -> Result<bool, PathError> {
+        let meta = parent
+            .symlink_metadata(name)
+            .map_err(|err| host_error(err, "cannot read host metadata", host))?;
+        if meta.file_type().is_symlink() {
+            match self.options.symlinks {
+                Symlinks::Skip => return Ok(false),
+                Symlinks::Fail => {
+                    return Err(PathError::new(ErrorKind::Symlink, "symlinks are refused")
+                        .with_host_path(host));
+                }
+                _ => {}
+            }
+        }
+        let kind = self.kind_cap(parent, name, host, &meta)?;
+        let attrs = self.attrs_cap(&meta);
+        #[cfg(unix)]
+        let identity = {
+            use cap_std::fs::MetadataExt;
+            let key = (meta.dev(), meta.ino());
+            match kind {
+                Kind::Dir if self.dirs.insert(key, ()).is_some() => {
+                    return Err(PathError::new(
+                        ErrorKind::Symlink,
+                        "symlinks lead back to a directory already read",
+                    )
+                    .with_host_path(host));
+                }
+                Kind::File(_) if meta.nlink() > 1 => {
+                    if let Some(first) = self.inodes.get(&key) {
+                        let first = first.clone();
+                        self.tree.link(first, path)?;
+                        return Ok(false);
+                    }
+                    self.inodes.insert(key, path.to_vec());
+                }
+                _ => {}
+            }
+            key
+        };
+        let node = match kind {
+            Kind::Dir => Node::dir(),
+            Kind::File(len) => Node::file(Content::sync_source(
+                Arc::new(HostFileSource {
+                    root: Arc::clone(root_dir),
+                    relative: relative.to_path_buf(),
+                    host: host.to_path_buf(),
+                    len,
+                    #[cfg(unix)]
+                    identity,
+                    file: std::sync::Mutex::new(None),
+                }),
+                len,
+            )),
+            Kind::Symlink(target) => Node::symlink(target),
+            #[cfg(unix)]
+            Kind::Special(file_type, device) => Node::special(file_type, device),
+        };
+        let dir = node.file_type() == FileType::Dir;
+        self.tree.insert(path, node.with_attrs(attrs))?;
+        Ok(dir)
+    }
+
     fn walk(&mut self, root: &Path) -> Result<(), PathError> {
         let mut pending: Vec<(PathBuf, Vec<u8>, usize)> =
             alloc::vec![(root.to_path_buf(), Vec::new(), 0)];
@@ -484,6 +765,80 @@ impl Reader<'_> {
         }
         Ok(())
     }
+
+    fn walk_anchored(&mut self, root_dir: Arc<Dir>, root: &Path) -> Result<(), PathError> {
+        let mut pending: Vec<(PathBuf, Vec<u8>, usize)> =
+            alloc::vec![(PathBuf::new(), Vec::new(), 0)];
+        while let Some((relative_dir, prefix, depth)) = pending.pop() {
+            let host_dir = if relative_dir.as_os_str().is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(&relative_dir)
+            };
+            if depth >= MAX_DEPTH {
+                let err = PathError::new(ErrorKind::LimitExceeded, "the tree is too deep")
+                    .with_path(&prefix)
+                    .with_host_path(&host_dir);
+                self.fail(err)?;
+                continue;
+            }
+            let dir = match open_host_dir(&root_dir, &relative_dir) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    self.fail(
+                        host_error(err, "cannot list host directory", &host_dir).with_path(&prefix),
+                    )?;
+                    continue;
+                }
+            };
+            let entries = match dir.entries() {
+                Ok(entries) => entries,
+                Err(err) => {
+                    self.fail(
+                        host_error(err, "cannot list host directory", &host_dir).with_path(&prefix),
+                    )?;
+                    continue;
+                }
+            };
+            let mut names = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => names.push(entry.file_name()),
+                    Err(err) => self.fail(
+                        host_error(err, "cannot list host directory", &host_dir).with_path(&prefix),
+                    )?,
+                }
+            }
+            names.sort_by(|a, b| name_bytes(a).cmp(&name_bytes(b)));
+            let mut dirs = Vec::new();
+            for name in names {
+                let host = host_dir.join(&name);
+                if self
+                    .options
+                    .exclude
+                    .as_ref()
+                    .is_some_and(|exclude| exclude(&host))
+                {
+                    continue;
+                }
+                let Some(bytes) = name_bytes(&name) else {
+                    let err = PathError::new(ErrorKind::InvalidInput, "host name is not UTF-8")
+                        .with_host_path(&host);
+                    self.fail(err.with_path(&prefix))?;
+                    continue;
+                };
+                let path = child_path(&prefix, bytes);
+                let relative = relative_dir.join(&name);
+                match self.add_anchored(&root_dir, &dir, &name, &relative, &host, &path) {
+                    Ok(true) => dirs.push((relative, path, depth + 1)),
+                    Ok(false) => {}
+                    Err(err) => self.fail(err.with_path(&path))?,
+                }
+            }
+            pending.extend(dirs.into_iter().rev());
+        }
+        Ok(())
+    }
 }
 
 /// A tree of the host directory `root`, as `mkisofs`, `mkfs.fat -d` or
@@ -516,15 +871,6 @@ pub fn read_tree(
     options: &TreeOptions,
 ) -> Result<(Tree, Vec<PathError>), PathError> {
     let root = root.as_ref();
-    let meta =
-        fs::metadata(root).map_err(|err| host_error(err, "cannot read host metadata", root))?;
-    if !meta.is_dir() {
-        return Err(PathError::new(
-            ErrorKind::NotADirectory,
-            "the root of a tree must be a directory",
-        )
-        .with_host_path(root));
-    }
     let mut reader = Reader {
         tree: Tree::new(),
         options,
@@ -534,14 +880,50 @@ pub fn read_tree(
         #[cfg(unix)]
         dirs: BTreeMap::new(),
     };
+    if options.symlinks == Symlinks::Follow {
+        let meta =
+            fs::metadata(root).map_err(|err| host_error(err, "cannot read host metadata", root))?;
+        if !meta.is_dir() {
+            return Err(PathError::new(
+                ErrorKind::NotADirectory,
+                "the root of a tree must be a directory",
+            )
+            .with_host_path(root));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            reader.dirs.insert((meta.dev(), meta.ino()), ());
+        }
+        let attrs = reader.attrs(&meta);
+        reader.tree.replace("/", Node::dir().with_attrs(attrs))?;
+        reader.walk(root)?;
+        return Ok((reader.tree, reader.skipped));
+    }
+    let root_dir = match Dir::open_ambient_dir(root, ambient_authority()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            if fs::metadata(root).is_ok_and(|meta| !meta.is_dir()) {
+                return Err(PathError::new(
+                    ErrorKind::NotADirectory,
+                    "the root of a tree must be a directory",
+                )
+                .with_host_path(root));
+            }
+            return Err(host_error(err, "cannot open host directory", root));
+        }
+    };
+    let meta = root_dir
+        .dir_metadata()
+        .map_err(|err| host_error(err, "cannot read host metadata", root))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use cap_std::fs::MetadataExt;
         reader.dirs.insert((meta.dev(), meta.ino()), ());
     }
-    let attrs = reader.attrs(&meta);
+    let attrs = reader.attrs_cap(&meta);
     reader.tree.replace("/", Node::dir().with_attrs(attrs))?;
-    reader.walk(root)?;
+    reader.walk_anchored(Arc::new(root_dir), root)?;
     Ok((reader.tree, reader.skipped))
 }
 
@@ -580,7 +962,10 @@ fn windows_special(name: &str) -> bool {
 /// no `\`, NUL or drive prefix. On Windows, device names and names Windows
 /// would alter are refused too.
 fn host_name(bytes: &[u8]) -> Option<&OsStr> {
-    if bytes.contains(&b'\\') || bytes.contains(&0) {
+    if bytes.contains(&b'\\')
+        || bytes.contains(&0)
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
         return None;
     }
     #[cfg(unix)]
@@ -604,16 +989,30 @@ fn open_host_dir(root: &Dir, path: &Path) -> io::Result<Dir> {
     })
 }
 
-fn create_host_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
-    match parent.create_dir(name) {
+fn create_dir_entry(parent: &Dir, name: &OsStr, private: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    if private {
+        use cap_std::fs::{DirBuilder, DirBuilderExt};
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        return parent.create_dir_with(name, &builder);
+    }
+    let _ = private;
+    parent.create_dir(name)
+}
+
+fn create_host_dir(parent: &Dir, name: &OsStr, private: bool) -> io::Result<(Dir, bool)> {
+    let created = match create_dir_entry(parent, name, private) {
+        Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             if !parent.symlink_metadata(name)?.is_dir() {
                 return Err(err);
             }
+            false
         }
-        result => result?,
-    }
-    parent.open_dir_nofollow(name)
+        Err(err) => return Err(err),
+    };
+    Ok((parent.open_dir_nofollow(name)?, created))
 }
 
 /// The times and permissions to give a written node, and what the host
@@ -645,7 +1044,7 @@ impl Finish {
             #[cfg(unix)]
             mode: attrs
                 .permissions()
-                .map(|permissions| permissions.bits() & 0o7777),
+                .map(|permissions| permissions.bits() & 0o777),
         }
     }
 
@@ -703,8 +1102,15 @@ impl Writer<'_> {
             return link().map_err(|err| host_error(err, "cannot create hard link", &host));
         }
         let finish = Finish::of(node.attrs(), &mut self.dropped);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if finish.mode.is_some() {
+            use cap_std::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
         let mut file = parent
-            .open_with(name, OpenOptions::new().write(true).create_new(true))
+            .open_with(name, &opts)
             .map_err(|err| host_error(err, "cannot create host file", &host))?
             .into_std();
         if let Some(content) = node.content() {
@@ -811,8 +1217,10 @@ impl Writer<'_> {
 /// the tree are created last, on Unix only, with their targets unchanged: a
 /// link from an untrusted tree can point outside `dir`.
 ///
-/// Permissions (Unix) and modification and access times are kept,
-/// directories' after their children, and hard links become host hard
+/// Permissions (Unix, with setuid, setgid and sticky bits stripped) and
+/// modification and access times are kept for newly created entries,
+/// directories' after their children; pre-existing merged directories keep
+/// their existing permissions and times, and hard links become host hard
 /// links. Owners, creation times and DOS attributes are not restored, and
 /// device nodes, FIFOs and sockets are skipped; the report lists both.
 /// Errors carry the tree path and the host path.
@@ -879,10 +1287,16 @@ pub fn write_tree(dir: impl AsRef<Path>, tree: &Tree) -> Result<Report, PathErro
                             .with_path(&path),
                     );
                 }
-                let child = create_host_dir(parent, host_part).map_err(|err| {
-                    host_error(err, "cannot create host directory", &host).with_path(&path)
-                })?;
-                stack.push((ChildPaths::new(entry, path), relative, Some(*node.attrs())));
+                let private = node.attrs().permissions().is_some();
+                let (child, created) =
+                    create_host_dir(parent, host_part, private).map_err(|err| {
+                        host_error(err, "cannot create host directory", &host).with_path(&path)
+                    })?;
+                stack.push((
+                    ChildPaths::new(entry, path),
+                    relative,
+                    created.then_some(*node.attrs()),
+                ));
                 opened_dir = Some(child);
             }
             FileType::File => writer
@@ -987,6 +1401,67 @@ mod tests {
         assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sensitive_files_and_dirs_are_created_private_before_finalization() {
+        use crate::tree::SyncSource;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct InspectModes {
+            dir_path: PathBuf,
+            file_path: PathBuf,
+        }
+
+        impl SyncSource for InspectModes {
+            fn source_node(&self, _: *const ()) -> Option<crate::NodeId> {
+                None
+            }
+
+            fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, PathError> {
+                let dir_mode = fs::metadata(&self.dir_path).unwrap().permissions().mode() & 0o777;
+                let file_mode = fs::metadata(&self.file_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(dir_mode, 0o700);
+                assert_eq!(file_mode, 0o600);
+                buf[0] = b's';
+                Ok(1)
+            }
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let out = scratch.path().join("out");
+        let dir_path = out.join("private");
+        let file_path = dir_path.join("key");
+        let mut tree = Tree::new();
+        tree.insert(
+            "private",
+            Node::dir().with_attrs(SetAttr::new().with_permissions(crate::Permissions::new(0o750))),
+        )
+        .unwrap();
+        tree.insert(
+            "private/key",
+            Node::file(Content::sync_source(
+                Arc::new(InspectModes {
+                    dir_path: dir_path.clone(),
+                    file_path: file_path.clone(),
+                }),
+                1,
+            ))
+            .with_attrs(SetAttr::new().with_permissions(crate::Permissions::new(0o400))),
+        )
+        .unwrap();
+
+        write_tree(&out, &tree).unwrap();
+
+        assert_eq!(
+            fs::metadata(&dir_path).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(&file_path).unwrap().permissions().mode() & 0o7777,
+            0o400
+        );
+    }
+
     #[test]
     fn host_names_are_single_components() {
         assert!(host_name(b"boot.cfg").is_some());
@@ -999,6 +1474,8 @@ mod tests {
             b"a/",
             b"a\\b",
             b"a\0",
+            b"C:",
+            b"c:foo",
         ] {
             assert!(host_name(bad).is_none(), "{bad:?}");
         }
