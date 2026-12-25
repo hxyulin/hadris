@@ -132,13 +132,53 @@ pub fn read_source(source: &Path) -> Result<Tree> {
     }
     let (tree, _) = host::read_tree(source, &options)
         .with_context(|| format!("cannot read source {}", source.display()))?;
-    // Writers can omit empty extents without ever opening the source file.
-    for (_, entry) in tree.leaf_paths() {
+    let root = cap_std::fs::Dir::open_ambient_dir(source, cap_std::ambient_authority())
+        .with_context(|| format!("cannot read source {}", source.display()))?;
+    // Writers can omit empty extents without ever opening the source file,
+    // and anchored host sources open lazily on the first non-empty read.
+    for (path, entry) in tree.leaf_paths() {
         if let Some(content) = entry.node().content() {
-            ContentReader::open(content)?;
+            let display = String::from_utf8_lossy(&path);
+            ContentReader::open(content).with_context(|| format!("cannot read /{display}"))?;
+            check_source_file_readable(&root, &path)
+                .with_context(|| format!("cannot read /{display}"))?;
         }
     }
     Ok(tree)
+}
+
+fn check_source_file_readable(root: &cap_std::fs::Dir, path: &[u8]) -> std::io::Result<()> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    let mut parts = path.split(|&b| b == b'/').filter(|p| !p.is_empty());
+    let Some(mut current) = parts.next() else {
+        return Ok(());
+    };
+    let mut dir = None;
+    for next in parts {
+        let comp = component_os_str(current)?;
+        let parent = dir.as_ref().unwrap_or(root);
+        dir = Some(parent.open_dir(comp)?);
+        current = next;
+    }
+    let name = component_os_str(current)?;
+    let parent = dir.as_ref().unwrap_or(root);
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    let _ = parent.open_with(name, &opts)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn component_os_str(bytes: &[u8]) -> std::io::Result<&std::ffi::OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn component_os_str(bytes: &[u8]) -> std::io::Result<&std::ffi::OsStr> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    Ok(std::ffi::OsStr::new(text))
 }
 
 /// The time new images are dated with: `SOURCE_DATE_EPOCH` when set, the
