@@ -10,7 +10,7 @@
 //! minor release. See the README for the supported formats and limits.
 //!
 //! On-disk structures live in [`types`]. The readers in the `sync` and
-//! `async` modules walk them over a `hadris-storage` block device.
+//! `async_` modules walk them over a `hadris-storage` block device.
 //!
 //! With `alloc`, each mode also exposes `ApfsFs`, a read-only
 //! shared filesystem driver. Mounting without a selector requires
@@ -43,7 +43,8 @@
 //! `std` implies `alloc`. `sync` enables blocking APIs, and `async` enables
 //! unified asynchronous APIs with local or Send devices. Without `alloc`, the
 //! native container header and block reader remains usable. `encryption`
-//! implies `alloc` and adds optional crypto dependencies.
+//! implies `alloc` and adds optional crypto dependencies. `tracing` emits
+//! operation spans through the `tracing` crate, also without `std`.
 //! With `write`, `ApfsFs::mount_writable` and `mount_volume_writable` explicitly
 //! enable experimental mutations of a restricted single-volume, unencrypted
 //! layout. Ordinary mounts remain read-only. Mutations use copy-on-write

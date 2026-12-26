@@ -7,7 +7,7 @@ macro_rules! io_transform {
 #[allow(clippy::duplicate_mod)]
 #[path = "api.rs"]
 mod api;
-pub use api::{BlockDevice, ByteView, StreamDevice, StreamWrite, read_bytes};
+pub use api::{BlockDevice, ByteView, StreamDevice, StreamWrite, SyncOnFlush, read_bytes};
 #[cfg(feature = "alloc")]
 #[path = "sync_cache.rs"]
 mod cache;
@@ -198,6 +198,12 @@ mod device_tests {
         assert_eq!(image.block_count(), 0);
         assert!(image.writable());
         assert!(image.max_block_count() > 0);
+        image.write_blocks(BlockIndex::new(3), &[]).unwrap();
+        assert!(image.is_empty());
+        assert_eq!(
+            kind(image.write_blocks(BlockIndex::new(u64::MAX), &[])),
+            ErrorKind::InvalidInput
+        );
         let mut block = [0_u8; 512];
         assert_eq!(
             kind(image.read_blocks(BlockIndex::new(0), &mut block)),
@@ -267,6 +273,14 @@ mod device_tests {
         let mut device = StreamDevice::new_growable(stream, B4).unwrap();
         assert_eq!(device.block_count(), 2);
         assert!(device.max_block_count() > u64::from(u32::MAX));
+        device.write_blocks(BlockIndex::new(3), &[]).unwrap();
+        assert_eq!(device.block_count(), 2);
+        assert_eq!(device.get_ref().get_ref().position(), 10);
+        assert_eq!(device.get_ref().get_ref().get_ref().len(), 10);
+        assert_eq!(
+            kind(device.write_blocks(BlockIndex::new(u64::MAX), &[])),
+            ErrorKind::InvalidInput
+        );
         device.write_blocks(BlockIndex::new(3), &[7; 4]).unwrap();
         assert_eq!(device.block_count(), 4);
         let mut buf = [0_u8; 8];
@@ -275,8 +289,13 @@ mod device_tests {
 
         let bytes = counting(8);
         let stream = ReadOnly::new(hadris_io::Cursor::new(&bytes));
-        let device = StreamDevice::new_growable(stream, B4).unwrap();
+        let mut device = StreamDevice::new_growable(stream, B4).unwrap();
         assert_eq!(device.max_block_count(), 2);
+        assert_eq!(
+            kind(device.write_blocks(BlockIndex::new(0), &[])),
+            ErrorKind::ReadOnly
+        );
+        device.flush().unwrap();
     }
 
     #[test]
@@ -540,6 +559,13 @@ mod device_tests {
         assert!(dev.writable());
         assert_eq!(dev.block_count(), 2);
         assert!(dev.max_block_count() > dev.block_count());
+        dev.write_blocks(BlockIndex::new(4), &[]).unwrap();
+        assert_eq!(dev.block_count(), 2);
+        assert_eq!(dev.get_ref().metadata().unwrap().len(), 1100);
+        assert_eq!(
+            kind(dev.write_blocks(BlockIndex::new(u64::MAX), &[])),
+            ErrorKind::InvalidInput
+        );
         dev.write_blocks(BlockIndex::new(1), &[9; 512]).unwrap();
         let mut block = [0u8; 512];
         dev.read_blocks(BlockIndex::new(1), &mut block).unwrap();
@@ -564,6 +590,10 @@ mod device_tests {
         assert_eq!(read_only.block_count(), 4);
         assert_eq!(read_only.max_block_count(), 4);
         read_only.flush().unwrap();
+        assert_eq!(
+            kind(read_only.write_blocks(BlockIndex::new(0), &[])),
+            ErrorKind::ReadOnly
+        );
         assert_eq!(
             kind(read_only.write_blocks(BlockIndex::new(0), &block)),
             ErrorKind::ReadOnly

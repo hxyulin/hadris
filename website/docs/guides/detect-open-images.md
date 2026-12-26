@@ -87,9 +87,8 @@ side does not mount, it opens as ISO 9660. Open `hadris::iso::sync::IsoFs`
 directly to choose an ISO namespace.
 
 A failed open returns the device in a `MountError`. NTFS volumes, partition
-tables and archives fail with `ErrorKind::NotRecognized` (the messages are
-`"ntfs"`, `"partition table"` and `"archive"`), and so does a device with no
-known format. APFS containers do too (`"apfs"`) unless the `unstable-apfs`
+tables, archives and devices with no known format fail with
+`ErrorKind::NotRecognized`. APFS containers do too unless the `unstable-apfs`
 preview feature adds `AnyFs::Apfs`.
 
 ## Open a partition

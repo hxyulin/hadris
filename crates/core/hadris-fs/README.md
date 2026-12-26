@@ -90,8 +90,10 @@ pinning it by a lookup of its name, and `OpenOptions::with_attr` gives a
 created file its initial attributes. `File` has `read_at`, `write_at` and
 `set_attr`.
 
-`async_` has the same API with `Send` futures, so generic code over
-`F: FileSystem + 'static` can spawn on multi-threaded executors.
+`async_` has the same API with async methods. To spawn volume operations
+on a multi-threaded executor in generic code, use `SendVolume<F>` with
+`F: SendFileSystem + 'static`. Wrap the filesystem with `Sendable::new(fs)`
+so the compiler can prove the futures are `Send`.
 
 A panic while a `Volume` holds its filesystem, in the driver, the device or
 code holding the `lock()` guard, fails the volume for good: every later call

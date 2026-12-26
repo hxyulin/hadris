@@ -632,6 +632,8 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// that name it on first use. A record that cannot be used damages the
     /// node, which fails here from then on.
     async fn inode(&mut self, node: NodeId) -> FsResult<InodeRecord, D::Error> {
+        #[cfg(feature = "encryption")]
+        self.container.check_unlocked_volume(&self.volume)?;
         let id = node.get();
         self.nodes.touch(id);
         #[cfg(feature = "write")]
@@ -909,6 +911,8 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// Fusion storage, or an unreadable or malformed space-manager summary. Device
     /// errors propagate.
     pub async fn statfs(&mut self) -> FsResult<FsStats, D::Error> {
+        #[cfg(feature = "encryption")]
+        self.container.check_unlocked_volume(&self.volume)?;
         let summary = self.container.space_manager_summary(&self.checkpoint).await?;
         if summary.main_device.free_count > summary.main_device.block_count {
             return Err(Error::new(ErrorKind::Corrupt, "APFS free count exceeds container"));
@@ -929,6 +933,8 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// Returns [`ErrorKind::LimitExceeded`] if `buf` is too small, or a corruption
     /// error if the volume name is not UTF-8.
     pub async fn label<'b>(&mut self, buf: &'b mut [u8]) -> FsResult<Option<&'b str>, D::Error> {
+        #[cfg(feature = "encryption")]
+        self.container.check_unlocked_volume(&self.volume)?;
         let name = self.volume.name()?;
         if name.is_empty() { return Ok(None); }
         let target = buf.get_mut(..name.len()).ok_or(ErrorKind::LimitExceeded)?;
@@ -1143,8 +1149,6 @@ impl<D: BlockDevice> ApfsFs<D> {
     /// or an encryption key that does not belong to this volume. Inode and device
     /// read errors propagate; `buf` may be partly modified.
     pub async fn read(&mut self, node: NodeId, offset: u64, buf: &mut [u8]) -> FsResult<usize, D::Error> {
-        #[cfg(feature = "encryption")]
-        self.container.check_unlocked_volume(&self.volume)?;
         let inode = self.file_inode(node).await?;
         if inode.is_compressed() {
             #[cfg(not(feature = "compression"))]

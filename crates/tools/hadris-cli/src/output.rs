@@ -20,16 +20,22 @@ pub struct Output {
 impl Output {
     /// Starts writing `path`. An existing path is refused unless `force` is
     /// set, in which case a file is replaced when committed and a device is
-    /// written in place.
+    /// written in place. A symbolic link is always refused.
     pub fn create(path: &Path, force: bool) -> io::Result<(File, Self)> {
-        let (target, permissions) = match fs::metadata(path) {
+        let permissions = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to write through an output symbolic link",
+                ));
+            }
             Ok(_) if !force => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "the output exists; pass --force to replace it",
                 ));
             }
-            Ok(meta) if meta.is_file() => (fs::canonicalize(path)?, kept_permissions(&meta)),
+            Ok(meta) if meta.is_file() => kept_permissions(&meta),
             Ok(_) => {
                 let file = File::options().read(true).write(true).open(path)?;
                 let output = Self {
@@ -39,17 +45,15 @@ impl Output {
                 };
                 return Ok((file, output));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                (path.to_path_buf(), default_permissions())
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => default_permissions(),
             Err(err) => return Err(err),
         };
-        let dir = match target.parent() {
+        let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
         let mut prefix = std::ffi::OsString::from(".");
-        prefix.push(target.file_name().unwrap_or_default());
+        prefix.push(path.file_name().unwrap_or_default());
         prefix.push(".");
         let mut builder = Builder::new();
         builder.prefix(&prefix).suffix(".tmp");
@@ -58,7 +62,7 @@ impl Output {
         }
         let (file, temp) = builder.tempfile_in(dir)?.into_parts();
         let output = Self {
-            path: target,
+            path: path.to_path_buf(),
             temp: Some(temp),
             replace: force,
         };

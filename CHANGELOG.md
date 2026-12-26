@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each published package owns its version and may be released independently.
 
-## [3.0.0] - 2026-12-23
+## [3.0.0] - 2026-12-26
 
 The first stable release of the 3.0 API, described here against 2.5.0. It is a
 new API: every filesystem reads a block device, implements one shared
@@ -67,14 +67,15 @@ lists what changed after rc.5.
 - **hadris-part:** Partition tables work on block devices, `open` returns a
   `hadris_storage::Partition`, and the caller passes in GUIDs.
 - **hadris-cpio:** `CpioReader` streams entries with caller-chosen name
-  storage. `Writer::finish` returns the output, also on failure.
+  storage. `Writer::finish` returns the output, also on failure. If entry
+  emission failed or was cancelled, it skips the trailer and returns an error.
 - **hadris:** Each enabled format has a flat path, such as `hadris::fat`, and
   `hadris::{io, storage, fs}` are always there.
 - **Command line:** One `hadris` binary from `hadris-cli` replaces the
   per-format binaries, as `hadris <format> <command>`. `create` refuses an
   existing output without `--force`, and `extract` never replaces an existing
-  file. `create` fails on a source entry it cannot read instead of skipping
-  it. A failed command exits with status 3, status 1 means that `verify`,
+  file. `create`, `iso mkisofs` and `udf bridge` fail on a source entry they
+  cannot read instead of skipping it. A failed command exits with status 3, status 1 means that `verify`,
   `compare` or `detect` found a problem, a difference or nothing, and invalid
   arguments exit with 2.
 
@@ -106,7 +107,8 @@ lists what changed after rc.5.
   states. `MountOptions::with_durability(Durability::Buffered)` gives that up
   for speed.
 - **hadris-fat:** `CacheOptions` selects bounded caches for metadata blocks,
-  cluster chains and directory entries. Mounts are uncached by default.
+  cluster chains and directory entries. Read caches are off by default
+  (mounts keep a bounded creation cache for one directory).
   `directory_space` reports the deleted and unused slots of a directory.
 - **hadris-iso:** Sessions edit an image in place or export it to another
   device. Hybrid images take MBR, GPT, GRUB2 and isohybrid boot code, and
@@ -117,7 +119,8 @@ lists what changed after rc.5.
 - **hadris-part:** Hybrid MBR editing, `Gpt::relocate_backup` for a grown disk
   and `Gpt::set_entry_count`.
 - **hadris-cpio:** Reads and writes the `odc` format, reads the old binary
-  format, and reads concatenated archives.
+  format, and reads concatenated archives. `read_tree` links each surviving
+  hard link name once, even when every entry carries data.
 - **hadris-storage:** `host::FileDevice` opens image files and whole disks on
   Linux, macOS, FreeBSD and Windows with the block size the system reports.
   `Partition`, `Cache`, `ReadAhead`, `ReadOnly` and `ByteView` wrap any
@@ -139,12 +142,14 @@ lists what changed after rc.5.
 - **hadris-apfs (preview):** `ApfsFs` implements `FileSystem` and reads
   extended attributes, unencrypted snapshots, compressed files
   (`compression`, `lzfse`) and software-encrypted volumes (`encryption`, or
-  `unstable-apfs-encryption` in `hadris`).
+  `unstable-apfs-encryption` in `hadris`). A failed unlock revokes access
+  to cached metadata and symlink targets.
   Faster reads contributed by Theo Paris (@theoparis) in
   [#330](https://github.com/hxyulin/hadris/pull/330).
 - **hadris-apfs (preview):** The opt-in `write` feature formats a container,
   fills it from a tree, and creates, changes and removes files on existing
-  single-volume, unencrypted, case-sensitive containers. Results pass Apple's
+  single-volume, unencrypted, case-sensitive containers. Writable mounts
+  validate both checkpoint rings before checking mappings. Results pass Apple's
   `fsck_apfs -n`; mounting them with macOS is not tested.
   Contributed by Theo Paris (@theoparis) in
   [#369](https://github.com/hxyulin/hadris/pull/369).
@@ -195,6 +200,8 @@ lists what changed after rc.5.
   with them without writing the metadata partition they need.
 - **hadris-cpio:** `070702` archives from GNU cpio that hold symlinks can be
   read. Only regular files carry a checksum there.
+- **hadris-apfs:** Free-space queries follow the checkpoint mapping for the
+  space manager and verify its identity and transaction.
 - **hadris-cli:** A failed `create` no longer truncates an existing output
   file.
 

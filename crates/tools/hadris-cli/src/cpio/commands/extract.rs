@@ -16,6 +16,8 @@ use hadris_cpio::sync::Entry;
 
 use super::{GroupKey, Input, entry_chunks, for_each_entry, link_key, open_reader};
 
+const MAX_SYMLINK_TARGET: usize = 64 * 1024;
+
 fn destination(name: &str) -> Result<Option<PathBuf>> {
     let mut dest = PathBuf::new();
     for component in Path::new(name).components() {
@@ -516,12 +518,30 @@ impl Extractor {
     }
 
     fn symlink(&mut self, entry: &mut Entry<'_, Input>, dest: &Destination<'_>) -> Result<()> {
+        if entry.len() > MAX_SYMLINK_TARGET as u64 {
+            bail!(
+                "symlink target for {} ({} bytes) exceeds maximum length of {} bytes",
+                dest.path.display(),
+                entry.len(),
+                MAX_SYMLINK_TARGET
+            );
+        }
         let mut target = Vec::new();
+        target
+            .try_reserve_exact(entry.len() as usize)
+            .context("Failed to allocate buffer for symlink target")?;
         entry_chunks(
             entry,
             &mut self.buf,
             "Failed to read symlink target",
             |chunk| {
+                if target.len().saturating_add(chunk.len()) > MAX_SYMLINK_TARGET {
+                    bail!(
+                        "symlink target for {} exceeds maximum length of {} bytes",
+                        dest.path.display(),
+                        MAX_SYMLINK_TARGET
+                    );
+                }
                 target.extend_from_slice(chunk);
                 Ok(())
             },

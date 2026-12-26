@@ -328,7 +328,7 @@ impl<'a, D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'a, D, F> {
             self.findings.once(found(detail).with_location(Location::Cluster(cluster as u64)), Scope::Entry);
         }
         let claim = Claim { first, contiguous, clusters: chain.len };
-        if len == u64::MAX {
+        if entry == ROOT_ENTRY {
             return Ok(Some(claim));
         }
         let clusters = chain.len as u64;
@@ -390,7 +390,7 @@ impl<'a, D: BlockDevice, F: FnMut(&Finding<'_>)> Checker<'a, D, F> {
         self.findings.reset_path();
         (self.claimed, self.exhausted) = (0, false);
         let root = self.vol.geometry().root();
-        let Some(claim) = self.claim(ROOT_ENTRY, root, u64::MAX, false).await? else {
+        let Some(claim) = self.claim(ROOT_ENTRY, root, 0, false).await? else {
             return Ok(());
         };
         self.mark(claim).await?;

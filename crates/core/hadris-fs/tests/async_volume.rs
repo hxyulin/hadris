@@ -5,7 +5,9 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Wake, Waker};
 
 use common::asynch::{MemFs, fixture};
 use common::block_on;
@@ -88,8 +90,6 @@ fn copies_read_lazy_content_from_the_target_volume() {
 
 #[test]
 fn caught_panic_in_guarded_read_marks_volume_failed() {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     let mut fs = MemFs::new();
     fs.add("/", "file", hadris_fs::FileType::File, b"payload");
     let vol = SendVolume::new(Sendable::new(fs));
@@ -156,6 +156,103 @@ fn volumes_copy_through_trees() {
         let src = vol.into_inner().await.ok().unwrap();
         assert_eq!((src.open_nodes(), dst.open_nodes()), (1, 1));
     });
+}
+
+struct LockWaiter {
+    vol: Volume<MemFs>,
+    failed_on_wake: OnceLock<bool>,
+}
+
+impl LockWaiter {
+    fn new(vol: &Volume<MemFs>) -> Arc<Self> {
+        Arc::new(Self {
+            vol: vol.clone(),
+            failed_on_wake: OnceLock::new(),
+        })
+    }
+}
+
+impl Wake for LockWaiter {
+    fn wake(self: Arc<Self>) {
+        self.failed_on_wake.get_or_init(|| self.vol.is_failed());
+    }
+}
+
+#[test]
+fn whole_file_operations_hold_the_lock_through_close() {
+    fn check<T>(
+        vol: &Volume<MemFs>,
+        operation: impl Future<Output = FsResult<T, common::MemError>>,
+    ) {
+        let mut fs = block_on(vol.lock()).unwrap();
+        fs.stall_in(0);
+        fs.stall_close = true;
+        drop(fs);
+
+        let mut first = core::pin::pin!(operation);
+        assert!(poll_once(first.as_mut()));
+        let waiter = LockWaiter::new(vol);
+        let waker = Waker::from(waiter.clone());
+        let mut second = core::pin::pin!(vol.write("/a.txt", b"x"));
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        assert!(poll_once(first.as_mut()));
+        assert_eq!(waiter.failed_on_wake.get(), None);
+        block_on(first).unwrap();
+        assert_eq!(waiter.failed_on_wake.get(), Some(&false));
+        block_on(second).unwrap();
+        assert_eq!(block_on(vol.read("/a.txt")).unwrap(), b"x");
+    }
+
+    let vol = Volume::new(fixture());
+    check(&vol, vol.write("/a.txt", b"long contents"));
+    check(&vol, vol.read("/a.txt"));
+}
+
+#[test]
+fn queued_close_panic_fails_the_volume_before_unlock() {
+    let vol = Volume::new(fixture());
+    let file = block_on(vol.open("/a.txt", OpenOptions::new().read())).unwrap();
+    let mut fs = block_on(vol.lock()).unwrap();
+    fs.stall_close = true;
+    fs.panic_close = true;
+    drop(fs);
+    drop(file);
+
+    let mut cleanup = core::pin::pin!(vol.lock());
+    assert!(poll_once(cleanup.as_mut()));
+    let waiter = LockWaiter::new(&vol);
+    let waker = Waker::from(waiter.clone());
+    let mut next = core::pin::pin!(vol.lock());
+    assert!(
+        next.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(catch_unwind(AssertUnwindSafe(|| block_on(cleanup))).is_err());
+    assert_eq!(waiter.failed_on_wake.get(), Some(&true));
+    assert_eq!(
+        block_on(next).unwrap_err().detail(),
+        Some(hadris_fs::Detail::VolumeFailed.code())
+    );
+}
+
+#[test]
+fn direct_forget_panic_fails_the_volume() {
+    let vol = Volume::new(fixture());
+    let dir = block_on(vol.read_dir("/etc")).unwrap();
+    block_on(vol.lock()).unwrap().panic_forget = true;
+    assert!(catch_unwind(AssertUnwindSafe(|| drop(dir))).is_err());
+    assert!(vol.is_failed());
+    assert_eq!(
+        block_on(vol.lock()).unwrap_err().detail(),
+        Some(hadris_fs::Detail::VolumeFailed.code())
+    );
 }
 
 #[test]

@@ -18,9 +18,7 @@ pub(super) enum Pending {
     Forget(NodeId),
 }
 
-/// `how` for the last component of `symlink_metadata`, `read_link` and
-/// `remove_dir_all`: a
-/// symlink there is returned, not followed.
+/// Resolution policy for `symlink_metadata` and `read_link`.
 const fn no_follow(how: Resolve) -> Resolve {
     match how {
         Resolve::Follow => Resolve::NoFollow,
@@ -206,14 +204,22 @@ async_only! {
 
 io_transform! {
 
+impl Held<'_> {
+    pub(super) async fn close<F: FileSystem + ?Sized>(mut self, fs: &mut F) -> FsResult<(), F::DeviceError> {
+        let closed = fs.close(self.node()).await;
+        self.closed();
+        self.forget(fs);
+        closed
+    }
+}
+
 pub(super) async fn read_opened<F: FileSystem + ?Sized>(
     fs: &mut F, scope: ReadScope<'_>, node: NodeId, offset: u64, buf: &mut [u8],
 ) -> Result<usize, PathError> {
     fs.open(node, OpenMode::Read).await?;
     let open = Held { pending: scope, node: Some(node), open: true, pinned: false };
     let read = fs.read(node, offset, buf).await;
-    let closed = fs.close(node).await;
-    open.keep();
+    let closed = open.close(fs).await;
     let n = read?;
     closed?;
     Ok(n)
@@ -360,7 +366,8 @@ impl<F: FileSystem> Volume<F> {
         if self.shared.failed.load(Ordering::Acquire) {
             return Err(crate::Detail::VolumeFailed.error());
         }
-        run_pending(&self.shared.pending, &mut *fs).await;
+        let driver = &mut *fs;
+        watched!(self, { run_pending(&self.shared.pending, driver).await });
         Ok(VolumeGuard { fs, pending: &self.shared.pending, failed: &self.shared.failed })
     }
 
@@ -424,7 +431,12 @@ impl<F: FileSystem> Volume<F> {
                 && let Some(mut fs) = self.shared.fs.try_lock()
                 && self.shared.pending.lock().is_empty()
             {
+                if self.shared.failed.load(Ordering::Acquire) {
+                    return;
+                }
+                let armed = Unwinding(&self.shared.failed);
                 fs.forget(node, 1);
+                core::mem::forget(armed);
                 return;
             }
         }
@@ -459,37 +471,48 @@ impl<F: FileSystem> Volume<F> {
     pub async fn open(&self, path: impl AsRef<[u8]>, options: OpenOptions) -> FsResult<File<F>, F::DeviceError> {
         watched!(self, {
             options.validate()?;
-            let how = self.shared.resolve;
             let path = path.as_ref();
             let mut fs = self.enter().await?;
-            if options.is_write() && !fs.capabilities().writable() {
-                return Err(ErrorKind::ReadOnly.into());
-            }
-            let node = if options.is_create() || options.is_create_new() {
-                let (dir, name) = self.hold_parent(&mut *fs, path).await?;
-                let found = match fs.lookup(dir.node(), name).await {
-                    Ok(node) if options.is_create_new() => {
-                        fs.forget(node, 1);
-                        Err(ErrorKind::AlreadyExists.into())
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => fs.create(dir.node(), name, options.attr()).await,
-                    other => other,
-                };
-                dir.forget(&mut *fs);
-                let node = self.hold(found?);
-                if how == Resolve::Follow && is_symlink(&mut *fs, node.node()).await {
-                    node.forget(&mut *fs);
-                    self.hold(fs.resolve(path, how).await?)
-                } else {
-                    node
-                }
-            } else {
-                self.hold(fs.resolve(path, how).await?)
-            };
-            let node = open_held(&mut *fs, node, options).await?;
-            drop(fs);
-            Ok(File::new(self.clone(), node, options))
+            let node = self.open_path(&mut *fs, path, options).await?;
+            Ok(File::new(self.clone(), node.keep(), options))
         })
+    }
+
+    async fn open_path(&self, fs: &mut F, path: &[u8], options: OpenOptions) -> FsResult<Held<'_>, F::DeviceError> {
+        let how = self.shared.resolve;
+        if options.is_write() && !fs.capabilities().writable() {
+            return Err(ErrorKind::ReadOnly.into());
+        }
+        let creating = options.is_create() || options.is_create_new();
+        if creating && self.requires_directory(path) {
+            split_parent(path)?;
+            let dir = self.resolve_directory(fs, path).await?;
+            fs.forget(dir, 1);
+            let kind = if options.is_create_new() { ErrorKind::AlreadyExists } else { ErrorKind::IsADirectory };
+            return Err(kind.into());
+        }
+        let node = if creating {
+            let (dir, name) = self.hold_parent(fs, path).await?;
+            let found = match fs.lookup(dir.node(), name).await {
+                Ok(node) if options.is_create_new() => {
+                    fs.forget(node, 1);
+                    Err(ErrorKind::AlreadyExists.into())
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => fs.create(dir.node(), name, options.attr()).await,
+                other => other,
+            };
+            dir.forget(fs);
+            let node = self.hold(found?);
+            if how == Resolve::Follow && is_symlink(fs, node.node()).await {
+                node.forget(fs);
+                self.hold(fs.resolve(path, how).await?)
+            } else {
+                node
+            }
+        } else {
+            self.hold(fs.resolve(path, how).await?)
+        };
+        open_held(fs, node, options).await
     }
 
     /// Opens the file `entry` names in the directory `dir`, as `readdir`
@@ -533,8 +556,7 @@ impl<F: FileSystem> Volume<F> {
                 return Err(ErrorKind::NotFound.into());
             }
             let node = open_held(&mut *fs, node, options).await?;
-            drop(fs);
-            Ok(File::new(self.clone(), node, options))
+            Ok(File::new(self.clone(), node.keep(), options))
         })
     }
 
@@ -550,11 +572,10 @@ impl<F: FileSystem> Volume<F> {
     /// Bytes already read are discarded if a later operation fails.
     pub async fn read(&self, path: impl AsRef<[u8]>) -> FsResult<Vec<u8>, F::DeviceError> {
         watched!(self, {
-            let file = self.open(path, OpenOptions::new().read()).await?;
             let mut fs = self.enter().await?;
+            let file = self.open_path(&mut *fs, path.as_ref(), OpenOptions::new().read()).await?;
             let read = read_all(&mut *fs, file.node()).await;
-            drop(fs);
-            let closed = file.close().await;
+            let closed = file.close(&mut *fs).await;
             let data = read?;
             closed?;
             Ok(data)
@@ -570,11 +591,11 @@ impl<F: FileSystem> Volume<F> {
     /// Failure may leave the file created, truncated, or partly written.
     pub async fn write(&self, path: impl AsRef<[u8]>, contents: impl AsRef<[u8]>) -> FsResult<(), F::DeviceError> {
         watched!(self, {
-            let file = self.open(path, OpenOptions::new().write().create().truncate()).await?;
             let mut fs = self.enter().await?;
+            let options = OpenOptions::new().write().create().truncate();
+            let file = self.open_path(&mut *fs, path.as_ref(), options).await?;
             let written = write_all_at(&mut *fs, file.node(), 0, contents.as_ref()).await;
-            drop(fs);
-            let closed = file.close().await;
+            let closed = file.close(&mut *fs).await;
             written?;
             closed
         })
@@ -665,12 +686,26 @@ impl<F: FileSystem> Volume<F> {
     }
 
     async fn resolve_directory(&self, fs: &mut F, path: &[u8]) -> FsResult<NodeId, F::DeviceError> {
-        let node = self.hold(fs.resolve(path, self.shared.resolve).await?);
-        if let Err(error) = check_directory(fs, node.node()).await {
+        let node = fs.resolve(path, self.shared.resolve).await?;
+        Ok(self.hold_directory(fs, node).await?.keep())
+    }
+
+    fn requires_directory(&self, path: &[u8]) -> bool {
+        self.shared.resolve != Resolve::Lexical && path.ends_with(b"/")
+    }
+
+    async fn lookup_directory(&self, fs: &mut F, dir: NodeId, name: &Name) -> FsResult<Held<'_>, F::DeviceError> {
+        let node = fs.lookup(dir, name).await?;
+        self.hold_directory(fs, node).await
+    }
+
+    async fn hold_directory(&self, fs: &mut F, node: NodeId) -> FsResult<Held<'_>, F::DeviceError> {
+        let node = self.hold(node);
+        if let Err(err) = check_directory(fs, node.node()).await {
             node.forget(fs);
-            return Err(error);
+            return Err(err);
         }
-        Ok(node.keep())
+        Ok(node)
     }
 
     async fn hold_parent<'p>(&self, fs: &mut F, path: &'p [u8]) -> FsResult<(Held<'_>, &'p Name), F::DeviceError> {
@@ -683,7 +718,8 @@ impl<F: FileSystem> Volume<F> {
     /// # Errors
     ///
     /// Returns an error if the path cannot be resolved, is not a symlink,
-    /// or its target cannot be read within the supported buffer size.
+    /// or its target cannot be read. A reported or actual target longer
+    /// than 4096 bytes returns [`ErrorKind::LimitExceeded`].
     pub async fn read_link(&self, path: impl AsRef<[u8]>) -> FsResult<Vec<u8>, F::DeviceError> {
         watched!(self, {
             let mut fs = self.enter().await?;
@@ -729,7 +765,9 @@ impl<F: FileSystem> Volume<F> {
     /// # Errors
     ///
     /// Propagates path resolution and [`FileSystem::unlink`] errors, including
-    /// [`ErrorKind::IsADirectory`] and [`ErrorKind::Busy`].
+    /// [`ErrorKind::IsADirectory`] and [`ErrorKind::Busy`]. With [`Resolve::Follow`]
+    /// or [`Resolve::NoFollow`], a trailing slash on a file returns
+    /// [`ErrorKind::NotADirectory`].
     pub async fn remove_file(&self, path: impl AsRef<[u8]>) -> FsResult<(), F::DeviceError> {
         watched!(self, {
             let mut fs = self.enter().await?;
@@ -754,6 +792,11 @@ impl<F: FileSystem> Volume<F> {
         let (dir, name) = self.hold_parent(fs, path).await?;
         let removed = if directory {
             fs.rmdir(dir.node(), name).await
+        } else if self.requires_directory(path) {
+            self.lookup_directory(fs, dir.node(), name).await.and_then(|node| {
+                node.forget(fs);
+                Err(ErrorKind::IsADirectory.into())
+            })
         } else {
             fs.unlink(dir.node(), name).await
         };
@@ -773,24 +816,30 @@ impl<F: FileSystem> Volume<F> {
     /// are not rolled back.
     pub async fn remove_dir_all(&self, path: impl AsRef<[u8]>) -> FsResult<(), F::DeviceError> {
         watched!(self, {
-            let path = path.as_ref();
-            let how = self.shared.resolve;
-            split_parent(path)?;
             let mut fs = self.enter().await?;
-            let node = self.hold(fs.resolve(path, no_follow(how)).await?);
-            let emptied = match check_directory(&mut *fs, node.node()).await {
-                Ok(()) if node.node() == fs.root() => Err(ErrorKind::InvalidInput.into()),
-                Ok(()) => empty_dir(&mut *fs, &self.shared.pending, node.node()).await,
-                Err(err) => Err(err),
-            };
-            node.forget(&mut *fs);
-            emptied?;
-            self.remove_entry(&mut *fs, path, true).await
+            let (dir, name) = self.hold_parent(&mut *fs, path.as_ref()).await?;
+            let removed = self.remove_tree(&mut *fs, dir.node(), name).await;
+            dir.forget(&mut *fs);
+            removed
         })
     }
 
+    async fn remove_tree(&self, fs: &mut F, dir: NodeId, name: &Name) -> FsResult<(), F::DeviceError> {
+        let node = self.lookup_directory(fs, dir, name).await?;
+        let emptied = if node.node() == fs.root() {
+            Err(ErrorKind::InvalidInput.into())
+        } else {
+            empty_dir(fs, &self.shared.pending, node.node()).await
+        };
+        node.forget(fs);
+        emptied?;
+        fs.rmdir(dir, name).await
+    }
+
     /// Moves `from` to `to`, replacing an existing `to` as
-    /// `std::fs::rename` does. The node keeps its id.
+    /// `std::fs::rename` does. The node keeps its id. With [`Resolve::Follow`]
+    /// or [`Resolve::NoFollow`], a trailing slash on either path requires
+    /// the moved entry to be a directory.
     ///
     /// # Errors
     ///
@@ -799,8 +848,18 @@ impl<F: FileSystem> Volume<F> {
     pub async fn rename(&self, from: impl AsRef<[u8]>, to: impl AsRef<[u8]>) -> FsResult<(), F::DeviceError> {
         watched!(self, {
             let mut fs = self.enter().await?;
-            let (from_dir, from_name) = self.hold_parent(&mut *fs, from.as_ref()).await?;
-            let moved = match self.hold_parent(&mut *fs, to.as_ref()).await {
+            let (from, to) = (from.as_ref(), to.as_ref());
+            let (from_dir, from_name) = self.hold_parent(&mut *fs, from).await?;
+            if self.requires_directory(from) || self.requires_directory(to) {
+                match self.lookup_directory(&mut *fs, from_dir.node(), from_name).await {
+                    Ok(node) => node.forget(&mut *fs),
+                    Err(err) => {
+                        from_dir.forget(&mut *fs);
+                        return Err(err);
+                    }
+                }
+            }
+            let moved = match self.hold_parent(&mut *fs, to).await {
                 Ok((to_dir, to_name)) => {
                     let moved = fs
                         .rename(from_dir.node(), from_name, to_dir.node(), to_name, RenameMode::Replace)
@@ -835,11 +894,11 @@ impl<F: FileSystem> Volume<F> {
 
 /// Opens the pinned `node` for `options`, emptying it for `truncate`, and
 /// hands its pin to the caller. On an error the pin is forgotten.
-async fn open_held<F: FileSystem + ?Sized>(
+async fn open_held<'a, F: FileSystem + ?Sized>(
     fs: &mut F,
-    mut node: Held<'_>,
+    mut node: Held<'a>,
     options: OpenOptions,
-) -> FsResult<NodeId, F::DeviceError> {
+) -> FsResult<Held<'a>, F::DeviceError> {
     let mode = if options.is_write() { OpenMode::Write } else { OpenMode::Read };
     if let Err(err) = fs.open(node.node(), mode).await {
         node.forget(fs);
@@ -853,13 +912,11 @@ async fn open_held<F: FileSystem + ?Sized>(
             Err(err) => Err(err),
         };
         if let Err(err) = emptied {
-            let _ = fs.close(node.node()).await;
-            node.closed();
-            node.forget(fs);
+            let _ = node.close(fs).await;
             return Err(err);
         }
     }
-    Ok(node.keep())
+    Ok(node)
 }
 
 /// The most `read_all` reserves up front from a file's reported length.
@@ -897,8 +954,7 @@ async fn read_link_of<F: FileSystem + ?Sized>(fs: &mut F, node: NodeId) -> FsRes
     if !meta.file_type().is_symlink() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let len = usize::try_from(meta.len()).map_err(|_| ErrorKind::LimitExceeded)?;
-    let mut buf = alloc::vec![0u8; len.max(1)];
+    let mut buf = super::read_tree::link_buffer(meta.len())?;
     let n = fs.readlink(node, &mut buf).await?.len();
     buf.truncate(n);
     Ok(buf)

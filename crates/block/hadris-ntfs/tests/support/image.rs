@@ -154,12 +154,13 @@ pub fn seal(buf: &mut [u8], usa: usize) {
     }
 }
 
-pub fn file_record(flags: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
+pub fn file_record_with_base(base_ref: u64, flags: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
     let mut r = vec![0u8; REC];
     r[0..4].copy_from_slice(b"FILE");
     r[0x10..0x12].copy_from_slice(&SEQ.to_le_bytes());
     r[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
     r[0x16..0x18].copy_from_slice(&flags.to_le_bytes());
+    r[0x20..0x28].copy_from_slice(&base_ref.to_le_bytes());
     let mut off = 0x38;
     for a in attrs {
         r[off..off + a.len()].copy_from_slice(a);
@@ -169,6 +170,14 @@ pub fn file_record(flags: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
     r[0x18..0x1C].copy_from_slice(&((off + 8) as u32).to_le_bytes());
     seal(&mut r, 0x30);
     r
+}
+
+pub fn file_record(flags: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
+    file_record_with_base(0, flags, attrs)
+}
+
+pub fn extension_record(base: u64, flags: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
+    file_record_with_base(reference(base), flags, attrs)
 }
 
 pub const FILE: u16 = raw::MFT_RECORD_IN_USE;
@@ -399,8 +408,8 @@ pub fn listed_image(second_vcn: u64) -> (Vec<u8>, Vec<u8>) {
         second_vcn,
     );
     let alt = with_id(resident(raw::ATTR_DATA, &utf16("alt"), b"alternate"), 1);
-    put(&mut image, 22, &file_record(FILE, &[first, alt]));
-    put(&mut image, 23, &file_record(FILE, &[second]));
+    put(&mut image, 22, &extension_record(18, FILE, &[first, alt]));
+    put(&mut image, 23, &extension_record(18, FILE, &[second]));
     let mut list = list_entry(raw::ATTR_FILE_NAME, &[], 0, 18, 3);
     list.extend(list_entry(raw::ATTR_DATA, &[], 0, 22, 0));
     list.extend(list_entry(raw::ATTR_DATA, &[], second_vcn, 23, 0));
@@ -439,7 +448,11 @@ pub fn fragmented_mft_image() -> Vec<u8> {
         non_resident(raw::ATTR_DATA, &[], 63, 0, 0, &[0x21, 0x20, 200, 0, 0]),
         32,
     );
-    put(&mut image, 15, &file_record(FILE, &[second]));
+    put(
+        &mut image,
+        15,
+        &extension_record(raw::RECORD_MFT, FILE, &[second]),
+    );
     let mut list = list_entry(raw::ATTR_FILE_NAME, &[], 0, 0, 1);
     list.extend(list_entry(raw::ATTR_DATA, &[], 0, 0, 2));
     list.extend(list_entry(raw::ATTR_DATA, &[], 32, 15, 0));
@@ -533,8 +546,8 @@ pub fn huge_index_image(bitmap: HugeBitmap, first: u8) -> Vec<u8> {
                 ),
                 1,
             );
-            put(&mut image, 22, &file_record(FILE, &[head]));
-            put(&mut image, 23, &file_record(FILE, &[tail]));
+            put(&mut image, 22, &extension_record(17, FILE, &[head]));
+            put(&mut image, 23, &extension_record(17, FILE, &[tail]));
             let mut list = list_entry(raw::ATTR_FILE_NAME, &[], 0, 17, 0);
             list.extend(list_entry(raw::ATTR_INDEX_ROOT, &raw::I30, 0, 17, 1));
             list.extend(list_entry(raw::ATTR_INDEX_ALLOCATION, &raw::I30, 0, 17, 2));

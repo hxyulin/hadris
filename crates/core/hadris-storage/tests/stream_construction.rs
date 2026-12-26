@@ -20,6 +20,8 @@ struct Stream {
     marker: u32,
     position: u64,
     fail: bool,
+    #[cfg(feature = "async")]
+    writable: bool,
 }
 
 impl Stream {
@@ -28,6 +30,8 @@ impl Stream {
             marker: 42,
             position: 0,
             fail: true,
+            #[cfg(feature = "async")]
+            writable: false,
         }
     }
 
@@ -124,6 +128,10 @@ mod asynchronous {
     impl hadris_storage::async_::Stream for Stream {
         type State = ();
 
+        fn writable(&self) -> bool {
+            self.writable
+        }
+
         fn poll_read(
             &mut self,
             _: &mut (),
@@ -146,6 +154,18 @@ mod asynchronous {
         }
 
         fn cancel(&mut self, _: &mut ()) {}
+    }
+
+    #[test]
+    fn default_flush_only_succeeds_for_read_only_streams() {
+        let mut device =
+            StreamDevice::with_block_count(Stream::new(), BlockSize::new(4).unwrap(), 4);
+        ready(device.flush()).unwrap();
+        let error = ready(device.write_blocks(BlockIndex::new(0), &[])).unwrap_err();
+        assert_eq!(error.kind(), hadris_io::ErrorKind::ReadOnly);
+        device.get_mut().writable = true;
+        let error = ready(device.flush()).unwrap_err();
+        assert_eq!(error.kind(), hadris_io::ErrorKind::Unsupported);
     }
 
     #[test]

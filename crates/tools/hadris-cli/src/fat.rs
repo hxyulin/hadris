@@ -1,5 +1,6 @@
 //! `hadris fat`: FAT12/16/32 and exFAT images.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::common::{
@@ -498,35 +499,37 @@ fn cmd_stat(image: &Image) -> Result<()> {
     let free = free_clusters * cluster_size;
     let kind = type_name(&volume);
 
-    println!("{kind} Filesystem Statistics");
-    println!("{}", "=".repeat(kind.len() + 22));
-    println!("Filesystem Type:     {kind}");
-    println!("Volume Label:        {label}");
-    println!();
-    println!("Cluster Information:");
-    println!("  Cluster Size:      {cluster_size} bytes");
-    println!("  Total Clusters:    {}", stats.total_blocks());
-    println!("  Used Clusters:     {used_clusters}");
-    println!("  Free Clusters:     {free_clusters}");
-    println!();
-    println!("Space Usage:");
-    println!(
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{kind} Filesystem Statistics")?;
+    writeln!(stdout, "{}", "=".repeat(kind.len() + 22))?;
+    writeln!(stdout, "Filesystem Type:     {kind}")?;
+    writeln!(stdout, "Volume Label:        {label}")?;
+    writeln!(stdout)?;
+    writeln!(stdout, "Cluster Information:")?;
+    writeln!(stdout, "  Cluster Size:      {cluster_size} bytes")?;
+    writeln!(stdout, "  Total Clusters:    {}", stats.total_blocks())?;
+    writeln!(stdout, "  Used Clusters:     {used_clusters}")?;
+    writeln!(stdout, "  Free Clusters:     {free_clusters}")?;
+    writeln!(stdout)?;
+    writeln!(stdout, "Space Usage:")?;
+    writeln!(
+        stdout,
         "  Total Capacity:    {} ({total} bytes)",
         format_size(total)
-    );
+    )?;
     for (label, bytes) in [("Used", used), ("Free", free)] {
-        println!(
+        writeln!(
+            stdout,
             "  {label} Space:        {} ({:.1}%)",
             format_size(bytes),
             percent(bytes, total)
-        );
+        )?;
     }
-    println!();
-    println!("File System Contents:");
-    println!("  Files:             {files}");
-    println!("  Directories:       {directories}");
-
-    Ok(())
+    writeln!(stdout)?;
+    writeln!(stdout, "File System Contents:")?;
+    writeln!(stdout, "  Files:             {files}")?;
+    writeln!(stdout, "  Directories:       {directories}")?;
+    stdout.flush().context("Failed to write to stdout")
 }
 
 /// The clusters of the file or directory at `path`, from its extents.

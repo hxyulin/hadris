@@ -361,6 +361,9 @@ fn crafted_gpt(blocks: u64, count: u32, size: u32, entries: &[(usize, [u8; 128])
         let at = slot * size as usize;
         array[at..at + 128].copy_from_slice(entry);
     }
+    for (slot, bytes) in array.chunks_exact_mut(size as usize).enumerate() {
+        bytes[128..].fill(slot as u8 + 1);
+    }
     let backup_array = blocks - 1 - array_blocks;
     image[1024..1024 + array_bytes].copy_from_slice(&array);
     let at = backup_array as usize * 512;
@@ -430,6 +433,29 @@ fn crafted_gpt_parses_and_large_entries_are_supported() {
         assert_eq!(read(&mut dev).unwrap(), disk);
         assert_eq!(gpt(&mut dev).damaged_copy(), None);
     }
+}
+
+#[test]
+fn extended_gpt_slots_keep_opaque_data_until_removed() {
+    let mut dev = device(crafted_gpt(
+        200,
+        8,
+        1024,
+        &[(0, entry(1, 80, 89)), (5, entry(2, 90, 99))],
+    ));
+    let mut disk = read(&mut dev).unwrap();
+    let PartitionTable::Gpt(table) = disk.table_mut() else {
+        panic!()
+    };
+    table.resize(0, 5).unwrap();
+    table.remove(5).unwrap();
+    table.set_entry_count(9).unwrap();
+    write(&mut dev, &disk).unwrap();
+    for (slot, value) in [(0, 1), (1, 2), (5, 0), (8, 0)] {
+        let at = 1024 + slot * 1024;
+        assert_eq!(&dev.get_ref()[at + 128..at + 1024], &[value; 896]);
+    }
+    assert_eq!(read(&mut dev).unwrap(), disk);
 }
 
 #[test]

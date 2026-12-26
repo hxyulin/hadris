@@ -406,6 +406,6 @@ exception the `FileSystem` contract makes for `Busy`, and CPIO writing without
 | Shared tier | `Volume::with_lock` for `no_std` sync users; `Content::source` for user-supplied lazy content; `copy_tree` merge and overwrite policies; `write_planned` |
 | FAT and exFAT | `repair` and analysis after `check`; embedded exFAT write through a new entry point; an embedded FAT-or-exFAT type |
 | ISO 9660 | `check`; opt-in Joliet beyond the BMP and long Joliet names; zisofs and RRIP SF, opt-in at mount, and zisofs write; opt-in RRIP RR; Apple Partition Map in hybrid images; `iso::SystemArea`; a two-pass `write_stream` to non-seekable sinks; `Session::plan`; raw record, Rock Ridge and descriptor decoders in `hadris-iso-raw` |
-| UDF | `UdfFs::mount_writable` (`mount` stays read-only); VAT, sparing tables, metadata partitions, stream directories; `check`; UDF 2.50 and 2.60 |
+| UDF | `UdfFs::mount_writable` (`mount` stays read-only); writing VAT, sparing tables, metadata partitions and UDF 2.50/2.60; stream directories; `check` |
 | CPIO | write without `alloc`; `Entry::link_id()` |
 | NTFS | Promotion once its read side passes a conformance slice, then write support and an `AnyFs::Ntfs` variant |

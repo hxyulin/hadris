@@ -257,27 +257,36 @@ pub fn run(args: Args) -> Result<()> {
             let node = fs.resolve(source.path.as_bytes(), Resolve::Lexical)?;
             let metadata = fs.stat(node);
             let root = node == fs.root();
-            fs.forget(node, 1);
-            let metadata = metadata?;
-            let target = if root || !metadata.file_type().is_dir() {
-                output
-            } else {
-                let parent =
-                    fs.resolve(format!("{}/..", source.path).as_bytes(), Resolve::Lexical)?;
-                let entry = find_entry(&mut fs, parent, node)?
-                    .context("path is not listed in its parent directory")?;
-                let name = entry.name().as_bytes().to_vec();
-                fs.forget(parent, 1);
-                let name = std::str::from_utf8(&name)?;
-                if !is_plain_name(name) {
-                    bail!("directory name is not a plain host path component");
+            let wrap_dir = match metadata {
+                Ok(metadata) if !root && metadata.file_type().is_dir() => {
+                    let result = (|| -> Result<String> {
+                        let parent =
+                            fs.resolve(format!("{}/..", source.path).as_bytes(), Resolve::Lexical)?;
+                        let entry = find_entry(&mut fs, parent, node);
+                        fs.forget(parent, 1);
+                        let entry = entry?.context("path is not listed in its parent directory")?;
+                        let name = std::str::from_utf8(entry.name().as_bytes())?;
+                        if !is_plain_name(name) {
+                            bail!("directory name is not a plain host path component");
+                        }
+                        Ok(name.to_owned())
+                    })();
+                    fs.forget(node, 1);
+                    Some(result?)
                 }
-                output.join(name)
+                other => {
+                    fs.forget(node, 1);
+                    other?;
+                    None
+                }
             };
             let volume = Volume::new(fs);
             let tree = read_tree(&volume, &source.path)?;
-            std::fs::create_dir_all(&target)?;
-            print_warnings(&host::write_tree(&target, &tree)?, true);
+            let tree = match wrap_dir {
+                Some(name) => crate::vfs::wrap_dir_tree(&name, &tree)?,
+                None => tree,
+            };
+            print_warnings(&host::write_tree(&output, &tree)?, true);
         }
     }
     Ok(())

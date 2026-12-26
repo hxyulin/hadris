@@ -247,6 +247,24 @@ fn all_pending_stream_phases_cancel_and_allow_reuse() {
     }
 }
 #[test]
+fn empty_growing_write_validates_range_without_seeking() {
+    let mut native = Native::new();
+    native.instant = true;
+    native.error = Some("seek");
+    let mut device = StreamDevice::with_block_count(native, BlockSize::new(4).unwrap(), 4);
+    run(device.write_blocks(BlockIndex::new(8), &[])).0.unwrap();
+    assert_eq!(device.block_count(), 4);
+    assert_eq!(device.get_ref().data.len(), 16);
+    assert_eq!(
+        run(device.write_blocks(BlockIndex::new(u64::MAX), &[]))
+            .0
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn cancelled_growing_write_keeps_the_completed_blocks() {
     let mut native = Native::new();
     native.instant = true;
@@ -307,6 +325,27 @@ fn stream_errors_zero_progress_and_read_only_are_reported() {
 }
 #[cfg(all(feature = "sync", feature = "std"))]
 #[test]
+fn blocking_bridge_uses_the_configured_barrier() {
+    use hadris_storage::async_::BlockingStream;
+    use hadris_storage::sync::SyncOnFlush;
+
+    let cursor = hadris_io::StdIo::new(std::io::Cursor::new(vec![0; 8]));
+    let mut synced = Vec::new();
+    let stream = SyncOnFlush::new(cursor, |cursor| {
+        synced.clone_from(cursor.get_ref().get_ref());
+        Ok(())
+    });
+    let mut device =
+        StreamDevice::with_block_count(BlockingStream::new(stream), BlockSize::new(4).unwrap(), 2);
+    run(device.write_blocks(BlockIndex::new(1), &[3; 4]))
+        .0
+        .unwrap();
+    run(device.flush()).0.unwrap();
+    assert_eq!(synced, [0, 0, 0, 0, 3, 3, 3, 3]);
+}
+
+#[cfg(all(feature = "sync", feature = "std"))]
+#[test]
 fn explicit_blocking_bridge_grows_only_when_requested() {
     use hadris_storage::async_::BlockingStream;
     let cursor = hadris_io::StdIo::new(std::io::Cursor::new(vec![0; 8]));
@@ -331,10 +370,19 @@ fn explicit_blocking_bridge_grows_only_when_requested() {
     ))
     .0
     .unwrap();
+    run(growable.write_blocks(BlockIndex::new(4), &[]))
+        .0
+        .unwrap();
+    assert_eq!(growable.block_count(), 2);
+    assert_eq!(growable.get_ref().get_ref().get_ref().position(), 8);
     run(growable.write_blocks(BlockIndex::new(2), &[1; 4]))
         .0
         .unwrap();
     assert_eq!(growable.block_count(), 3);
+    assert_eq!(
+        run(growable.flush()).0.unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
     let cursor = hadris_io::StdIo::new(std::io::Cursor::new(vec![0; 8]));
     let read_only = hadris_storage::ReadOnly::new(cursor);
     let mut device = run(StreamDevice::new(
@@ -343,6 +391,14 @@ fn explicit_blocking_bridge_grows_only_when_requested() {
     ))
     .0
     .unwrap();
+    run(device.flush()).0.unwrap();
+    assert_eq!(
+        run(device.write_blocks(BlockIndex::new(0), &[]))
+            .0
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReadOnly
+    );
     assert_eq!(
         run(device.write_blocks(BlockIndex::new(0), &[1; 4]))
             .0

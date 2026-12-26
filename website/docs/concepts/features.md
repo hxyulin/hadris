@@ -97,10 +97,10 @@ lazy `read_tree`, whose content sources still require Send and Sync.
 | `hadris-fat` `exfat` | exFAT, including TexFAT volumes with two FATs | Yes | Yes | Yes | Yes | `alloc` (checking is allocation-free) | Stable |
 | `hadris-part` | MBR (with logical partitions), GPT, hybrid MBR | Yes | Yes | Yes | Yes | Allocation-free (`scan`, `open`) | Stable |
 | `hadris-iso` | ISO 9660, Joliet, Rock Ridge, El Torito | Yes | Yes | Yes | Yes | Allocation-free (writing and sessions need `write`) | Stable |
-| `hadris-udf` | UDF 1.02 to 2.01, type 1 partitions; ISO 9660 and UDF bridge images | Yes | Yes | Yes | Yes | Allocation-free (writing needs `write`, bridge images `bridge`) | Stable |
+| `hadris-udf` | UDF 1.02 to 2.60 read (virtual, sparable and metadata partitions with `alloc`); UDF 1.02 to 2.01 type 1 and ISO/UDF bridge write | Yes | Yes | Yes | Yes | Allocation-free (type 1; other partitions need `alloc`, writing `write`, bridge images `bridge`) | Stable |
 | `hadris-cpio` | CPIO newc, CRC and odc; old binary read | Yes | Yes | Yes | Yes | Allocation-free (writing needs `write`) | Stable |
 | `hadris-ntfs` | NTFS | Yes | No | Yes | Yes | Allocation-free | Preview |
-| `hadris-apfs` | APFS containers and volumes | Yes | No | Yes | Yes | `alloc` | Preview |
+| `hadris-apfs` | APFS containers and volumes | Yes | Experimental (`write`) | Yes | Yes | `alloc` | Preview |
 | `hadris` `detect` | Detection of every format above, opening FAT, exFAT, ISO 9660 and UDF as `AnyFs`, and single-volume APFS with `unstable-apfs` | Yes | N/A | Yes | Yes | Allocation-free detection; `open` needs `alloc` | Stable |
 
 "Allocation-free" means the core parser can operate without a global

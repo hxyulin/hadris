@@ -24,6 +24,38 @@ use hadris_io::Error;
 use hadris_storage::sync::BlockDevice;
 use hadris_storage::{BlockIndex, BlockSize};
 
+#[test]
+fn transient_fat_read_preserves_the_remaining_bitmap_chain() {
+    use hadris_fat_raw::exfat::io::{Upcase, sync as io};
+    use hadris_fat_raw::io::{BlockBuf, Held};
+
+    let mut fs = common::small(4 << 20, 512);
+    let root = fs.root();
+    let node = common::write(&mut fs, root, "data", &[7; 130 * 512]);
+    let chain = common::chain(&mut fs, node);
+    let image = fs.unmount().unwrap().into_inner();
+    let geo = Geometry::of(&image);
+    let (mut dev, script) = Scripted::new(common::device(image, 512));
+    let mut block = BlockBuf::<[u8; 512]>::new(512).unwrap();
+    let (geometry, _) = io::read_boot(&mut dev, &mut block).unwrap();
+    let mut vol = io::read_volume(&mut dev, &mut block, geometry, &mut Upcase::new()).unwrap();
+    let mut held = Held::NONE;
+    let next_block = chain
+        .iter()
+        .copied()
+        .find(|c| c / 128 != chain[0] / 128)
+        .unwrap();
+    script.borrow_mut().fail_read_at = Some(geo.fat as u64 + 4 * u64::from(next_block));
+    let err = io::free_chain(&mut dev, &mut block, &mut vol, &mut held, chain[0]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Io);
+    let remaining = held.head();
+    assert_eq!(remaining, chain[0]);
+    io::free_chain(&mut dev, &mut block, &mut vol, &mut held, remaining).unwrap();
+    for cluster in chain {
+        assert!(!io::bit(&mut dev, &mut block, &mut vol, cluster).unwrap());
+    }
+}
+
 fn name(text: &str) -> &Name {
     Name::new(text)
 }

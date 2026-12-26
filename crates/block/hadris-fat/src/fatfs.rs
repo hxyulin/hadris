@@ -1254,6 +1254,13 @@ impl<D: BlockDevice> FatFs<D> {
         let Some(mut pending) = self.pending else {
             return Ok(());
         };
+        if let Owner::Grow { entry, size, tail } = pending.owner {
+            if dirs::visible_short(&mut self.dev, &mut self.block, entry).await?.is_some_and(|short| short.size() == size) {
+                self.pending = None;
+                return Ok(());
+            }
+            pending.owner = Owner::Tail(tail);
+        }
         if let Owner::Cut { entry, size, tail } = pending.owner {
             if !self.shrunk(entry, size).await? {
                 self.pending = None;
@@ -1298,7 +1305,7 @@ impl<D: BlockDevice> FatFs<D> {
     async fn links(&mut self, owner: Owner, head: u32) -> FsResult<bool, D::Error> {
         Ok(match owner {
             Owner::None => false,
-            Owner::Cluster(prev) | Owner::Tail(prev) | Owner::Cut { tail: prev, .. } => {
+            Owner::Cluster(prev) | Owner::Tail(prev) | Owner::Cut { tail: prev, .. } | Owner::Grow { tail: prev, .. } => {
                 self.check_cluster(prev).is_ok()
                     && rawio::get(&mut self.dev, &mut self.block, &self.fat, prev).await? & self.fat.geometry().kind().mask() == head
             }
@@ -2105,7 +2112,14 @@ impl<D: BlockDevice> FatFs<D> {
                 }
             }
         }
-        if let Err(err) = self.publish(id, state, growth.first, old.max(end) as u32, hint).await {
+        let size = old.max(end) as u32;
+        if id.is_none()
+            && let Some(pending) = &mut self.pending
+            && let Owner::Tail(tail) = pending.owner
+        {
+            pending.owner = Owner::Grow { entry: state.entry, size, tail };
+        }
+        if let Err(err) = self.publish(id, state, growth.first, size, hint).await {
             self.undo_growth(growth).await;
             return Err(err);
         }

@@ -22,6 +22,8 @@ pub struct Script {
     /// The next write that covers this byte offset fails with a device
     /// error, and is then forgotten.
     pub fail_at: Option<u64>,
+    /// Fail one read covering this byte offset.
+    pub fail_read_at: Option<u64>,
     /// How many further writes covering `fail_at` fail before it is
     /// forgotten.
     pub fail_more: u32,
@@ -75,6 +77,18 @@ impl BlockDevice for Scripted {
     }
 
     fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<Self::Error>> {
+        let mut script = self.script.borrow_mut();
+        let at = first.get() * self.inner.block_size().get() as u64;
+        if script
+            .fail_read_at
+            .is_some_and(|fail| (at..at + buf.len() as u64).contains(&fail))
+        {
+            script.fail_read_at = None;
+            return Err(Error::device(
+                std::io::Error::other("injected fault"),
+                "read failed",
+            ));
+        }
         self.inner
             .read_blocks(first, buf)
             .map_err(|err| err.map_device(|never| match never {}))

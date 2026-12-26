@@ -26,7 +26,7 @@ released and lets us coordinate a security advisory.
 
 Please include:
 
-- affected crate and version (e.g. `hadris-cpio 3.0.0-rc.1`)
+- affected crate and version (e.g. `hadris-cpio 3.0.0`)
 - a description of the impact (e.g. unbounded allocation / DoS)
 - a minimal reproducer or proof-of-concept
 - the target environment where it bites (e.g. no-std / initramfs)

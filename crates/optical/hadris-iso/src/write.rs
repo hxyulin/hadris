@@ -75,8 +75,9 @@ fn planned_content<'t>(tree: &'t Tree, path: &[u8], len: u64) -> Result<&'t Cont
         .ok_or_else(|| PathError::from(Detail::Content.corrupt::<Infallible>()).with_path(path))
 }
 
-/// Checks that this mode can read the planned content. Exports also validate
-/// stored extents against the size of their source device.
+/// Checks that this mode can read the planned content. When `source_len` is
+/// given, stored extents are validated against the size of their source device;
+/// without a source device, stored content is rejected.
 pub(crate) fn check_contents(tree: &Tree, plan: &Plan, source_len: Option<u64>) -> Result<(), PathError> {
     for region in &plan.regions {
         let (content, path) = match region {
@@ -92,7 +93,7 @@ pub(crate) fn check_contents(tree: &Tree, plan: &Plan, source_len: Option<u64>) 
                     Ok(())
                 }
             }
-            (Some(_), None) if path.is_some() => Ok(()),
+            (Some(_), None) => Err(Detail::StoredContent.error::<Infallible>(ErrorKind::Unsupported).into()),
             _ => ContentReader::check(content),
         };
         checked.map_err(|err| match path { Some(path) => err.with_path(path), None => err })?;
@@ -349,6 +350,29 @@ mod tests {
         tree.replace("a.txt", Node::file(Content::bytes("abcd")))
             .unwrap();
         let err = check_contents(&tree, &plan, None).unwrap_err();
+        assert_eq!(err.path(), Some(&b"/a.txt"[..]));
+    }
+
+    #[test]
+    fn stored_content_without_source_fails_the_check() {
+        use crate::error::Detail;
+        use hadris_fs::Extent;
+
+        let mut tree = Tree::new();
+        tree.insert("a.txt", Node::file(Content::bytes("abc")))
+            .unwrap();
+        let plan = planned(&tree);
+        tree.replace(
+            "a.txt",
+            Node::file(Content::stored([Extent::new(0, 3)]).unwrap()),
+        )
+        .unwrap();
+        let err = check_contents(&tree, &plan, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            err.detail().and_then(Detail::from_code),
+            Some(Detail::StoredContent)
+        );
         assert_eq!(err.path(), Some(&b"/a.txt"[..]));
     }
 }

@@ -73,7 +73,9 @@ io_transform! {
 ///   carries no byte count and must not be treated as proof that no bytes
 ///   were written. Durability still requires `fsync` or `sync`.
 /// - In the async mode a call whose future is dropped before it completes
-///   leaves no newly acquired pin. This resource guarantee does not imply
+///   leaves no newly acquired pin. A failed or cancelled `open` acquires no
+///   open handle. A completed `close` consumes one open even on error.
+///   A cancelled `close` leaves that open for retry. These guarantees do not imply
 ///   rollback of filesystem changes. Compound helpers may have completed
 ///   earlier operations before a later one fails.
 ///
@@ -177,7 +179,7 @@ pub trait FileSystem {
     async fn readlink<'b>(&mut self, node: NodeId, buf: &'b mut [u8]) -> FsResult<&'b [u8], Self::DeviceError>;
 
     /// Opens a pinned file for `mode`. The caller keeps its pin while the
-    /// file is open.
+    /// file is open. A failed or cancelled call acquires no open handle.
     ///
     /// # Errors
     ///
@@ -195,7 +197,7 @@ pub trait FileSystem {
     /// # Errors
     ///
     /// Returns an error if the pending size or timestamps cannot be published.
-    /// An error does not guarantee that the open remains available for retry.
+    /// A completed call consumes one open even on error. Do not retry it.
     async fn close(&mut self, node: NodeId) -> FsResult<(), Self::DeviceError>;
 
     /// Reads from an open file at `offset`. Returns 0 at or past the end.

@@ -563,7 +563,7 @@ fn coalesced_reads_reject_cycles_and_contiguous_heap_overflow() {
 }
 
 #[test]
-fn oversized_cluster_index_preserves_the_readers_offset_checks() {
+fn both_readers_reject_oversized_cluster_indices() {
     let mut fs = common::small(4 << 20, 512);
     let root = fs.root();
     common::write(&mut fs, root, "big.bin", b"data");
@@ -599,8 +599,11 @@ fn oversized_cluster_index_preserves_the_readers_offset_checks() {
     let node = hosted
         .lookup(hosted.root(), hadris_fs::Name::new("big.bin"))
         .unwrap();
-    assert_eq!(hosted.read(node, offset, &mut buf).unwrap(), 4);
-    assert_eq!(&buf, b"data");
+    assert_eq!(
+        hosted.read(node, offset, &mut buf).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(buf, [0; 4]);
 }
 
 #[test]

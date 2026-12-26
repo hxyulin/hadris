@@ -1424,3 +1424,208 @@ fn a_damaged_rock_ridge_directory_entry_is_refused() {
     let err = Session::open(MemDevice::new(bytes, common::SECTOR)).unwrap_err();
     assert_eq!(err.kind(), hadris_fs::ErrorKind::Corrupt);
 }
+
+/// Crafts a Rock Ridge image with a file-backed symlink (`PX` mode `S_IFLNK`
+/// and no `SL` entry) having the given logical `extent` block and `data_len`.
+fn file_backed_symlink_image(extent: u32, data_len: u32) -> Vec<u8> {
+    let mut tree = hadris_fs::Tree::new();
+    tree.insert("LINK.TXT", Node::file(Content::bytes(b"target")))
+        .unwrap();
+    let mut bytes = image(&tree, &IsoOptions::default().with_rock_ridge()).into_inner();
+    let root =
+        u32::from_le_bytes(bytes[16 * 2048 + 158..16 * 2048 + 162].try_into().unwrap()) as usize;
+    let at = record_in(&bytes, root, b"LINK.TXT;1");
+    bytes[at + 2..at + 6].copy_from_slice(&extent.to_le_bytes());
+    bytes[at + 6..at + 10].copy_from_slice(&extent.to_be_bytes());
+    bytes[at + 10..at + 14].copy_from_slice(&data_len.to_le_bytes());
+    bytes[at + 14..at + 18].copy_from_slice(&data_len.to_be_bytes());
+    let len = bytes[at] as usize;
+    let id_len = bytes[at + 32] as usize;
+    let su_start = at + ((33 + id_len + 1) & !1);
+    let px = su_start
+        + bytes[su_start..at + len]
+            .windows(2)
+            .position(|w| w == b"PX")
+            .unwrap();
+    let mode = 0o120_777u32;
+    bytes[px + 4..px + 8].copy_from_slice(&mode.to_le_bytes());
+    bytes[px + 8..px + 12].copy_from_slice(&mode.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn file_backed_symlink_with_huge_length_fails_without_allocating() {
+    let bytes = file_backed_symlink_image(20, u32::MAX);
+    let err = Session::open(MemDevice::new(bytes, common::SECTOR)).unwrap_err();
+    assert_eq!(err.kind(), hadris_fs::ErrorKind::LimitExceeded);
+    assert_eq!(
+        hadris_iso::Detail::of(err.error()),
+        Some(hadris_iso::Detail::DirectoryRecord)
+    );
+}
+
+#[test]
+fn file_backed_symlink_outside_image_fails_before_allocating() {
+    let bytes = file_backed_symlink_image(0x0010_0000, 4096);
+    let err = Session::open(MemDevice::new(bytes, common::SECTOR)).unwrap_err();
+    assert_eq!(err.kind(), hadris_fs::ErrorKind::Corrupt);
+    assert_eq!(
+        hadris_iso::Detail::of(err.error()),
+        Some(hadris_iso::Detail::OutsideImage)
+    );
+}
+
+#[test]
+fn session_write_rejects_out_of_bounds_unaligned_and_overlapping_stored_extents() {
+    use hadris_fs::{ErrorKind, Extent};
+
+    for mode in [SessionMode::Append, SessionMode::Rewrite] {
+        let base = grown(image(&sample(false, false), &IsoOptions::default()));
+        let original = base.get_ref().clone();
+        let dev_len = original.len() as u64;
+
+        let mut session = Session::open(MemDevice::new(original.clone(), common::SECTOR)).unwrap();
+        let opts = session.options();
+        session
+            .tree_mut()
+            .insert(
+                "OOB.BIN",
+                Node::file(Content::stored([Extent::new(dev_len, 2048)]).unwrap()),
+            )
+            .unwrap();
+        let err = session.write(&opts, mode).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{mode:?}");
+        assert_eq!(
+            err.detail().and_then(hadris_iso::Detail::from_code),
+            Some(hadris_iso::Detail::OutsideImage)
+        );
+        assert_eq!(err.path(), Some(&b"/OOB.BIN"[..]));
+        assert_eq!(session.into_inner().into_inner(), original);
+
+        let mut session = Session::open(MemDevice::new(original.clone(), common::SECTOR)).unwrap();
+        let opts = session.options();
+        session
+            .tree_mut()
+            .insert(
+                "UNALIGNED.BIN",
+                Node::file(Content::stored([Extent::new(20 * 2048 + 1, 16)]).unwrap()),
+            )
+            .unwrap();
+        let err = session.write(&opts, mode).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{mode:?}");
+        assert_eq!(
+            err.detail().and_then(hadris_iso::Detail::from_code),
+            Some(hadris_iso::Detail::StoredContent)
+        );
+        assert_eq!(err.path(), Some(&b"/UNALIGNED.BIN"[..]));
+        assert_eq!(session.into_inner().into_inner(), original);
+
+        let mut session = Session::open(MemDevice::new(original.clone(), common::SECTOR)).unwrap();
+        let opts = session.options();
+        let floor = session.volume_blocks();
+        let overlap_block = if mode == SessionMode::Append {
+            floor + 16
+        } else {
+            floor
+        };
+        session
+            .tree_mut()
+            .insert(
+                "OVERLAP.BIN",
+                Node::file(Content::stored([Extent::new(overlap_block * 2048, 2048)]).unwrap()),
+            )
+            .unwrap();
+        let err = session.write(&opts, mode).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{mode:?}");
+        assert_eq!(
+            err.detail().and_then(hadris_iso::Detail::from_code),
+            Some(hadris_iso::Detail::Session)
+        );
+        assert_eq!(err.path(), Some(&b"/OVERLAP.BIN"[..]));
+        assert_eq!(session.into_inner().into_inner(), original);
+
+        let mut session = Session::open(MemDevice::new(original.clone(), common::SECTOR)).unwrap();
+        let opts = session.options();
+        session
+            .tree_mut()
+            .insert(
+                "MOVED_OOB.BIN",
+                Node::file(
+                    Content::stored([Extent::new(16 * 2048, 2048), Extent::new(dev_len, 2048)])
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let err = session.write(&opts, mode).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{mode:?}");
+        assert_eq!(
+            err.detail().and_then(hadris_iso::Detail::from_code),
+            Some(hadris_iso::Detail::OutsideImage)
+        );
+        assert_eq!(err.path(), Some(&b"/MOVED_OOB.BIN"[..]));
+        assert_eq!(session.into_inner().into_inner(), original);
+    }
+}
+
+#[test]
+fn export_session_rejects_unaligned_stored_extents() {
+    use hadris_fs::{ErrorKind, Extent};
+
+    let dev = image(&sample(false, false), &IsoOptions::default());
+    let mut session = Session::open(dev).unwrap();
+    let start = session.volume_blocks() + 16;
+    session
+        .tree_mut()
+        .insert(
+            "UNALIGNED.BIN",
+            Node::file(Content::stored([Extent::new(20 * 2048 + 7, 16)]).unwrap()),
+        )
+        .unwrap();
+    let initial = vec![0xA5; 1 << 20];
+    let mut out = MemDevice::new(initial.clone(), common::SECTOR);
+    let err = session
+        .export_session(&mut out, &session.options(), start)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(
+        err.detail().and_then(hadris_iso::Detail::from_code),
+        Some(hadris_iso::Detail::StoredContent)
+    );
+    assert_eq!(out.into_inner(), initial);
+}
+
+#[test]
+fn session_write_rebuilds_explicit_boot_info_for_stored_boot_image() {
+    let mut tree = hadris_fs::Tree::new();
+    let boot_bytes = pattern(4096);
+    tree.insert("BOOT.IMG", Node::file(Content::bytes(boot_bytes.clone())))
+        .unwrap();
+    let dev = grown(image(&tree, &IsoOptions::default()));
+    let mut session = Session::open(dev).unwrap();
+    let old_extent = session
+        .tree()
+        .get("BOOT.IMG")
+        .unwrap()
+        .content()
+        .unwrap()
+        .stored_extents()
+        .unwrap()[0];
+    let opts = session.options().with_el_torito(
+        ElTorito::new().with_entry(BootEntry::bios("BOOT.IMG").with_boot_info(BootInfo::Table)),
+    );
+    let report = session.write(&opts, SessionMode::Append).unwrap();
+    let new_extent = report.extents("BOOT.IMG").unwrap()[0];
+    assert_ne!(new_extent.offset(), old_extent.offset());
+    let mut iso = IsoFs::mount(session.into_inner(), MountOptions::new()).unwrap();
+    let patched = iso.read_to_vec("/BOOT.IMG").unwrap();
+    let file_lba = (new_extent.offset() / 2048) as u32;
+    assert_eq!(
+        u32::from_le_bytes(patched[12..16].try_into().unwrap()),
+        file_lba
+    );
+    assert_eq!(
+        u32::from_le_bytes(patched[16..20].try_into().unwrap()),
+        boot_bytes.len() as u32
+    );
+    assert_eq!(&patched[64..], &boot_bytes[64..]);
+}

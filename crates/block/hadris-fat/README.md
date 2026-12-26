@@ -172,8 +172,8 @@ cargo run -p hadris-fat --example shared_volume -- disk.img
 
 | Feature | Description | Dependencies |
 |---------|-------------|--------------|
-| `write` | `format` in each mode; `FatFs` and `ExFatFs` write without it | None |
-| `alloc` | `FatFs`, `ExFatFs` and the tree writers; without it the embedded API, `format`, `check` and the raw layer | `alloc` crate |
+| `write` | `format`, `FatOptions`/`ExFatOptions`, and (with `alloc`) the tree writers in each mode; `FatFs` and `ExFatFs` write without it | None |
+| `alloc` | `FatFs`, `ExFatFs`, and (with `write`) the tree writers; without it the embedded API, `format`, `check` and the raw layer | `alloc` crate |
 | `sync` | Synchronous API in `sync` | `hadris-io/sync` |
 | `async` | Asynchronous API for local and `Send` devices in `async_` | `hadris-io/async` |
 | `std` | `hadris_storage::host::FileDevice` for image files and `SystemClock` | `std`, `alloc` |

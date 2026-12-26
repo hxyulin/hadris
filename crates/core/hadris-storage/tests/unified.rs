@@ -64,6 +64,16 @@ fn local_adapter_preserves_growth_and_read_only_errors() {
         let mut growable = Vec::<u8>::new();
         assert!(growable.max_block_count() > growable.block_count());
         growable
+            .write_blocks(BlockIndex::new(3), &[])
+            .await
+            .unwrap();
+        assert!(growable.is_empty());
+        let error = growable
+            .write_blocks(BlockIndex::new(u64::MAX), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        growable
             .write_blocks(BlockIndex::new(1), &[7; 512])
             .await
             .unwrap();

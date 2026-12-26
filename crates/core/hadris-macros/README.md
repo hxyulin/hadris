@@ -85,7 +85,7 @@ The shared file wraps its items in `io_transform! { ... }`, writes
 `async fn` and `.await` throughout, and names I/O traits through the
 per-mode alias (`storage::BlockDevice`). A crate whose shared source
 declares traits that must prove `Send` futures uses `send_async!` in its
-`async_` module instead, as `hadris-io` and `hadris-fs` do.
+`async_` module instead, as `hadris-fs` does.
 
 ## Rules of thumb
 

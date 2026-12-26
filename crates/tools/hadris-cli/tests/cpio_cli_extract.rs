@@ -401,3 +401,47 @@ fn selected_hard_link_retains_latest_data_after_names_are_replaced() {
         b"new"
     );
 }
+
+#[test]
+fn extraction_rejects_oversized_symlink_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = vec![b'a'; 64 * 1024 + 1];
+    let archive = newc(&[entry("oversized_link", 0o120777, &target)]);
+    let output = extract(dir.path(), &archive, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exceeds maximum length"), "{stderr}");
+    assert!(
+        dir.path()
+            .join("out/oversized_link")
+            .symlink_metadata()
+            .is_err()
+    );
+
+    // Crafted header claiming a 256 MiB symlink target fails immediately without allocating.
+    let mut huge_header = Vec::new();
+    huge_header.extend_from_slice(b"070701");
+    for value in [
+        0u32,
+        0o120777,
+        0,
+        0,
+        1,
+        0,
+        256 * 1024 * 1024,
+        0,
+        0,
+        0,
+        0,
+        5,
+        0,
+    ] {
+        huge_header.extend_from_slice(format!("{value:08X}").as_bytes());
+    }
+    huge_header.extend_from_slice(b"link\0\0");
+    let dir2 = tempfile::tempdir().unwrap();
+    let output = extract(dir2.path(), &huge_header, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exceeds maximum length"), "{stderr}");
+}

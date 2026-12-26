@@ -165,6 +165,7 @@ async fn visit_entries<D: TableSource>(
     dev: &mut D,
     array: &Array,
     buf: &mut [u8],
+    mut extensions: &mut [u8],
     mut f: impl FnMut(usize, RawGptEntry) -> ControlFlow<()>,
 ) -> Result<(), Error<D::Error>> {
     let block = buf.len() as u64;
@@ -179,6 +180,17 @@ async fn visit_entries<D: TableSource>(
         }
         let at = (offset % block) as usize;
         let entry = bytemuck::pod_read_unaligned(&buf[at..at + size_of::<RawGptEntry>()]);
+        if !extensions.is_empty() {
+            let (tail, rest) = extensions.split_at_mut(size as usize - size_of::<RawGptEntry>());
+            extensions = rest;
+            let start = at + size_of::<RawGptEntry>();
+            let (here, following) = tail.split_at_mut(tail.len().min(buf.len() - start));
+            here.copy_from_slice(&buf[start..start + here.len()]);
+            // Both sizes are powers of two, so any remaining blocks are whole.
+            for (i, bytes) in following.chunks_exact_mut(buf.len()).enumerate() {
+                dev.read_block(array.lba + index + 1 + i as u64, bytes).await?;
+            }
+        }
         if f(slot as usize, entry).is_break() {
             break;
         }
@@ -288,8 +300,11 @@ async fn read_table<D: TableSource>(dev: &mut D) -> Result<Disk, Error<D::Error>
         }
         _ => {
             let found = find_gpt(dev, block_count, &mut buf).await?;
-            let mut entries = alloc::vec::Vec::with_capacity(found.array.count as usize);
-            visit_entries(dev, &found.array, &mut buf, |_, entry| {
+            let count = found.array.count as usize;
+            let mut entries = alloc::vec::Vec::with_capacity(count);
+            let extra = found.array.entry_size as usize - size_of::<RawGptEntry>();
+            let mut extensions = alloc::vec![0; count * extra];
+            visit_entries(dev, &found.array, &mut buf, &mut extensions, |_, entry| {
                 entries.push(entry);
                 ControlFlow::Continue(())
             })
@@ -297,7 +312,7 @@ async fn read_table<D: TableSource>(dev: &mut D) -> Result<Disk, Error<D::Error>
             let gpt = Gpt::from_disk(
                 &found.header,
                 found.array,
-                entries,
+                (entries, extensions),
                 found.damaged,
                 found.backup_entries,
                 block_count,
@@ -359,7 +374,7 @@ pub async fn scan<D: BlockDevice>(
         return Ok(kind);
     }
     let found = find_gpt(dev, block_count, buf).await?;
-    visit_entries(dev, &found.array, buf, |slot, entry| {
+    visit_entries(dev, &found.array, buf, &mut [], |slot, entry| {
         if entry.is_unused() {
             return ControlFlow::Continue(());
         }

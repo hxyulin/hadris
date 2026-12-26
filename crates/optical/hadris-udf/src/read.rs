@@ -25,6 +25,12 @@ use hadris_udf_raw::{
 
 /// Allocation descriptors walked for one file.
 const MAX_DESCRIPTORS: u32 = 1 << 20;
+/// Partition map spans kept per partition map copy.
+#[cfg(feature = "alloc")]
+const MAX_MAP_SPANS: usize = 1 << 18;
+/// Entries read from a Virtual Allocation Table.
+#[cfg(feature = "alloc")]
+const MAX_VAT_ENTRIES: u64 = 1 << 20;
 /// Allocation extent descriptors followed for one file.
 const MAX_CONTINUATIONS: u32 = 1 << 12;
 /// Blocks read from one volume descriptor sequence, pointers included.
@@ -204,13 +210,14 @@ fn map_spec<E>(map: &[u8], revision: UdfRevision) -> FsResult<MapSpec, E> {
         b"*UDF Sparable Partition" => {
             let packet = u32::from(u16::from_le_bytes([map[40], map[41]]));
             let count = map[42];
-            if packet == 0 || !(1..=4).contains(&count) {
+            let size = word(44);
+            if packet == 0 || !(1..=4).contains(&count) || size < 56 {
                 return Err(Detail::PartitionMap.corrupt());
             }
             Ok(MapSpec::Sparable {
                 packet,
                 count,
-                size: word(44),
+                size,
                 tables: core::array::from_fn(|index| word(48 + index * 4)),
             })
         }
@@ -252,7 +259,7 @@ fn add_span<E>(
             return Ok(());
         }
     }
-    if spans.len() >= MAX_DESCRIPTORS as usize {
+    if spans.len() >= MAX_MAP_SPANS {
         return Err(ErrorKind::LimitExceeded.into());
     }
     spans.try_reserve(1).map_err(|_| ErrorKind::LimitExceeded)?;
@@ -395,7 +402,7 @@ async fn find_anchor<D: BlockDevice>(
         }
     }
     for size in sizes {
-        if !(512..=MAX_BLOCK as u32).contains(&size) {
+        if !(512..=MAX_BLOCK as u32).contains(&size) || !size.is_power_of_two() {
             continue;
         }
         let blocks = len / u64::from(size);
@@ -640,10 +647,18 @@ async fn sparing_spans<D: BlockDevice>(
     let bad = || Detail::PartitionMap.corrupt();
     let size = u64::from(size).min(56 + u64::from(u16::MAX) * 8) as usize;
     if size < 56 { return Err(bad()); }
+    let bs = u64::from(info.block_size);
+    if !tables.iter().any(|&block| {
+        u64::from(block)
+            .checked_mul(bs)
+            .and_then(|offset| offset.checked_add(size as u64))
+            .is_some_and(|end| end <= info.len)
+    }) {
+        return Err(Detail::OutsideImage.corrupt());
+    }
     let mut bytes = alloc::vec::Vec::new();
     bytes.try_reserve_exact(size).map_err(|_| ErrorKind::LimitExceeded)?;
     bytes.resize(size, 0);
-    let bs = u64::from(info.block_size);
     let mut best = None;
     let mut failure = None;
     for &block in tables {
@@ -652,7 +667,12 @@ async fn sparing_spans<D: BlockDevice>(
             .and_then(|()| sparing_table(&bytes, block, part, packet, info.len / bs));
         match table {
             Ok((seq, spans)) if best.as_ref().is_none_or(|(seen, _)| seq > *seen) => best = Some((seq, spans)),
-            Err(error) => { failure.get_or_insert(error); }
+            Err(error) => {
+                failure = Some(match failure {
+                    Some(first) => prefer_io(first, error),
+                    None => error,
+                });
+            }
             _ => {}
         }
     }
@@ -700,7 +720,7 @@ async fn metadata_map<D: BlockDevice>(
         (Ok((len, main)), Ok((other, mirror))) if len == other => Ok((len, PartitionMap { main, mirror })),
         (Ok((len, main)), _) => Ok((len, PartitionMap { main, mirror: alloc::vec::Vec::new() })),
         (Err(_), Ok((len, mirror))) => Ok((len, PartitionMap { main: alloc::vec::Vec::new(), mirror })),
-        (Err(error), Err(_)) => Err(error),
+        (Err(error), Err(other)) => Err(prefer_io(error, other)),
     }
 }
 
@@ -761,7 +781,12 @@ async fn virtual_spans<D: BlockDevice>(
                 let at_media_end = u64::from(block) + 1 == media_end && info.len % block_size == 0;
                 return Ok((len, spans, at_media_end));
             }
-            Err(error) if error.kind() == ErrorKind::Io => { failure.get_or_insert(error); }
+            Err(error) if matches!(error.kind(), ErrorKind::Io | ErrorKind::LimitExceeded) => {
+                failure = Some(match failure {
+                    Some(first) => prefer_io(first, error),
+                    None => error,
+                });
+            }
             Err(_) => {}
         }
     }
@@ -783,6 +808,9 @@ async fn read_vat<D: BlockDevice>(
         (start, icb.size)
     } else {
         let end = icb.size.checked_sub(36).ok_or_else(bad)?;
+        if end > MAX_VAT_ENTRIES * 4 {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
         read_exact(info, dev, icb, &mut resume, end, &mut buf[..32], Detail::PartitionMap).await?;
         let id: EntityId = bytemuck::pod_read_unaligned(&buf[..32]);
         if id.name() != b"*UDF Virtual Alloc Tbl" { return Err(bad()); }
@@ -791,7 +819,10 @@ async fn read_vat<D: BlockDevice>(
     };
     let bytes = end - pos;
     if bytes == 0 || bytes % 4 != 0 { return Err(bad()); }
-    let count = u32::try_from(bytes / 4).map_err(|_| bad())?;
+    if bytes / 4 > MAX_VAT_ENTRIES {
+        return Err(ErrorKind::LimitExceeded.into());
+    }
+    let count = (bytes / 4) as u32;
     let mut spans = alloc::vec::Vec::new();
     let mut block = 0;
     let bs = u64::from(info.block_size);
@@ -812,9 +843,17 @@ async fn read_vat<D: BlockDevice>(
     Ok((count, spans))
 }
 
-/// Reads the volume structures of `dev`; with `backup` from the anchors at
-/// the end of the volume and the reserve descriptor sequence.
-async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<D::Error>> {
+struct ParsedVolume {
+    info: Info,
+    fsd_at: Location,
+    integrity_sequence: raw::ExtentAd,
+    #[cfg(feature = "alloc")]
+    specs: [MapSpec; MAX_PARTITIONS],
+}
+
+/// Reads and validates the volume descriptors and partition map headers without
+/// allocating or loading type-2 partition maps.
+async fn parse_volume<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<ParsedVolume, Error<D::Error>> {
     let device_block = dev.block_size().get();
     if device_block as usize > MAX_BLOCK {
         return Err(Detail::BlockSize.error(ErrorKind::Unsupported));
@@ -894,8 +933,20 @@ async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<
         count += 1;
         at += map_len;
     }
+    #[cfg(feature = "alloc")]
+    for index in 0..count {
+        if matches!(specs[index], MapSpec::Metadata { .. } | MapSpec::Virtual { .. }) {
+            let number = partitions[index].number();
+            if !partitions[..count].iter().any(|p| {
+                p.number() == number
+                    && matches!(p.kind(), PartitionKind::Physical | PartitionKind::Sparable)
+            }) {
+                return Err(Detail::PartitionMap.corrupt());
+            }
+        }
+    }
     let (_, pvd) = found.primary.ok_or(Detail::DescriptorSequence.corrupt())?;
-    let mut info = Info {
+    let info = Info {
         block_size,
         len,
         root: Location { partition: 0, block: 0 },
@@ -919,11 +970,67 @@ async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<
             was_dirty: None,
         },
     };
-    #[cfg(feature = "alloc")]
-    let vats_at_media_end = load_maps(&mut info, dev, &specs[..count]).await?;
+    let fsd_ad: LongAd = bytemuck::pod_read_unaligned(&lvd.contents_use);
+    Ok(ParsedVolume {
+        info,
+        fsd_at: Location::from_long(&fsd_ad),
+        integrity_sequence: lvd.integrity_sequence,
+        #[cfg(feature = "alloc")]
+        specs,
+    })
+}
 
-    let fsd_at: LongAd = bytemuck::pod_read_unaligned(&lvd.contents_use);
-    let fsd_at = Location::from_long(&fsd_at);
+/// Bounded, allocation-free validation of a UDF volume's leading structures.
+async fn probe<D: BlockDevice>(dev: &mut D) -> Result<(), Error<D::Error>> {
+    let parsed = parse_volume(dev, false).await?;
+    let fsd_part = parsed
+        .info
+        .partitions()
+        .get(usize::from(parsed.fsd_at.partition))
+        .ok_or(Detail::FileSet.corrupt())?;
+    if fsd_part.kind() != PartitionKind::Physical {
+        return Ok(());
+    }
+    let mut buf = [0u8; MAX_BLOCK];
+    let fsd: FileSetDescriptor = read_tagged(&parsed.info, dev, parsed.fsd_at, &mut buf, false, Detail::FileSet, |data, _, id| {
+        if id != tag::FILE_SET { return Err(Detail::FileSet.corrupt()); }
+        Ok(bytemuck::pod_read_unaligned(&data[..512]))
+    }).await?;
+    let root_at = Location::from_long(&fsd.root);
+    let root_part = parsed
+        .info
+        .partitions()
+        .get(usize::from(root_at.partition))
+        .ok_or(Detail::FileSet.corrupt())?;
+    if root_part.kind() != PartitionKind::Physical {
+        return Ok(());
+    }
+    let root = icb_at(&parsed.info, dev, root_at).await.map_err(|err| match err.kind() {
+        ErrorKind::Io => err,
+        _ => Detail::FileSet.corrupt(),
+    })?;
+    if !root.is_dir() {
+        return Err(Detail::FileSet.corrupt());
+    }
+    Ok(())
+}
+
+/// Reads the volume structures of `dev`; with `backup` from the anchors at
+/// the end of the volume and the reserve descriptor sequence.
+async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<D::Error>> {
+    let ParsedVolume {
+        mut info,
+        fsd_at,
+        integrity_sequence,
+        #[cfg(feature = "alloc")]
+        specs,
+    } = parse_volume(dev, backup).await?;
+    #[cfg(feature = "alloc")]
+    let vats_at_media_end = {
+        let count = info.volume.partition_count;
+        load_maps(&mut info, dev, &specs[..count]).await?
+    };
+
     let mut buf = [0u8; MAX_BLOCK];
     let fsd: FileSetDescriptor = read_tagged(&info, dev, fsd_at, &mut buf, false, Detail::FileSet, |data, _, id| {
         if id != tag::FILE_SET { return Err(Detail::FileSet.corrupt()); }
@@ -938,7 +1045,7 @@ async fn mount<D: BlockDevice>(dev: &mut D, backup: bool) -> Result<Info, Error<
     if !root.is_dir() {
         return Err(Detail::FileSet.corrupt());
     }
-    let integrity = integrity(dev, len, block_size, lvd.integrity_sequence, info.partitions()).await;
+    let integrity = integrity(dev, info.len, info.block_size, integrity_sequence, info.partitions()).await;
     if !info.recording_space {
         info.free_blocks = integrity.free;
     }
@@ -1330,17 +1437,30 @@ async fn link_target<D: BlockDevice>(info: &Info, dev: &mut D, icb: &Icb, out: &
             return if plain_target(text) { Ok(size) } else { Err(Detail::PathComponent.corrupt()) };
         }
     }
+    let mut components = 0usize;
+    let max_components = out.len().saturating_add(1);
     while pos < icb.size {
+        components += 1;
+        if components > max_components {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
         let mut head = [0u8; 4];
         read_exact(info, dev, icb, &mut resume, pos, &mut head, Detail::PathComponent).await?;
         let component: PathComponent = bytemuck::pod_read_unaligned(&head);
         pos += 4;
+        let ident_len = usize::from(component.identifier_length);
+        if component.component_type != 5 && ident_len != 0 {
+            return Err(Detail::PathComponent.corrupt());
+        }
         let mut ident = [0u8; 255];
-        let ident = &mut ident[..usize::from(component.identifier_length)];
+        let ident = &mut ident[..ident_len];
         read_exact(info, dev, icb, &mut resume, pos, ident, Detail::PathComponent).await?;
         pos += ident.len() as u64;
         match component.component_type {
             1 | 2 => {
+                if len != 0 {
+                    return Err(Detail::PathComponent.corrupt());
+                }
                 *out.get_mut(0).ok_or(ErrorKind::LimitExceeded)? = b'/';
                 len = 1;
             }
@@ -1402,6 +1522,20 @@ pub struct UdfFs<D> {
 }
 
 impl<D: BlockDevice> UdfFs<D> {
+    /// Checks that `dev` holds a valid UDF volume without allocating or
+    /// loading type-2 partition maps or the integrity sequence.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`mount`](Self::mount) on missing recognition sequences,
+    /// invalid anchors, descriptor sequences, partition map headers, or
+    /// (for physical partitions) file set and root directory structures, as
+    /// well as device I/O errors.
+    #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::udf", level = "trace", skip_all))]
+    pub async fn probe(mut dev: D) -> FsResult<(), D::Error> {
+        probe(&mut dev).await
+    }
+
     /// Mounts the volume on `dev`, read-only in every version: finds an
     /// anchor, checks the recognition sequence, and reads the prevailing
     /// volume descriptors, from the reserve sequence when the main one is

@@ -22,7 +22,7 @@ supports hosted tools, bootloaders, kernels and embedded firmware, with `std`,
 Use one format crate, or the umbrella crate to detect and open multiple formats
 through a shared filesystem API.
 
-**Stable:** V3 [3.0.0](CHANGELOG.md#300---2026-12-23), which the recipes below
+**Stable:** V3 [3.0.0](CHANGELOG.md#300---2026-12-26), which the recipes below
 use. The previous version, V2 [2.5.0](https://github.com/hxyulin/hadris/tree/v2.5.0),
 is maintained on [`v2`](https://github.com/hxyulin/hadris/tree/v2).
 The [migration guide](docs/hadris-3.0.0-migration.md) covers the API and CLI changes.
@@ -111,7 +111,7 @@ The [embedded guide](website/docs/guides/embedded.md) and
 For hosted use, [hadris-fs](crates/core/hadris-fs) provides `FileSystem`, `Volume`,
 file handles and tree operations. The
 [async guide](website/docs/guides/async-io.md) covers asynchronous use and explicit
-close/sync. Add `alloc` to the ISO crate for image writing and sessions.
+close/sync. Add `write` to the ISO crate for image writing and sessions.
 
 </details>
 

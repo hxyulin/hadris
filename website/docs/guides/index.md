@@ -28,6 +28,7 @@ These guides use the one-dependency umbrella with explicit feature sets for
 - [Use Hadris without the standard library](./no-std.md)
 - [Use FAT and exFAT on a microcontroller](./embedded.md)
 - [Use asynchronous I/O](./async-io.md)
+- [Implement an asynchronous block device](./async-devices.md)
 - [Adapt a custom device or firmware reader](./custom-io.md)
 
 ## Qualify output

@@ -180,6 +180,9 @@ mod sync_cases {
             ApfsFs::mount_with_password(device(), MountOptions::new(), PASSWORD, None).unwrap();
         let root = fs.root();
         let file = fs.lookup(root, Name::new("hello.txt")).unwrap();
+        let symlink = fs.lookup(root, Name::new("symlink")).unwrap();
+        let mut bytes = [0xa5; 64];
+        assert_eq!(fs.readlink(symlink, &mut bytes).unwrap(), b"hello.txt");
         let volume = fs.volume_superblock().clone();
         let wrong = fs
             .container_mut()
@@ -189,12 +192,20 @@ mod sync_cases {
             hadris_apfs::Detail::of(&wrong),
             Some(hadris_apfs::Detail::Credentials)
         );
-        let mut bytes = [0xa5; 64];
+        bytes.fill(0xa5);
+        assert!(fs.stat(file).is_err());
+        assert!(fs.lookup(root, Name::new("symlink")).is_err());
+        let error = fs.readlink(symlink, &mut bytes).unwrap_err();
+        assert_eq!(
+            hadris_apfs::Detail::of(&error),
+            Some(hadris_apfs::Detail::Credentials)
+        );
         assert!(fs.read(file, 0, &mut bytes).is_err());
         assert!(bytes.iter().all(|byte| *byte == 0xa5));
         fs.container_mut()
             .unlock_volume(&volume, PASSWORD, Some(volume.volume_id))
             .unwrap();
+        assert_eq!(fs.readlink(symlink, &mut bytes).unwrap(), b"hello.txt");
         let count = fs.read(file, 0, &mut bytes).unwrap();
         assert_eq!(&bytes[..count], b"hadris encrypted APFS fixture\n");
         let mut container = fs.into_container();
@@ -401,6 +412,12 @@ mod async_cases {
             .unwrap();
         let root = fs.root();
         let file = fs.lookup(root, Name::new("hello.txt")).await.unwrap();
+        let symlink = fs.lookup(root, Name::new("symlink")).await.unwrap();
+        let mut bytes = [0xa5; 64];
+        assert_eq!(
+            fs.readlink(symlink, &mut bytes).await.unwrap(),
+            b"hello.txt"
+        );
         let volume = fs.volume_superblock().clone();
         let wrong = fs
             .container_mut()
@@ -411,13 +428,24 @@ mod async_cases {
             hadris_apfs::Detail::of(&wrong),
             Some(hadris_apfs::Detail::Credentials)
         );
-        let mut bytes = [0xa5; 64];
+        bytes.fill(0xa5);
+        assert!(fs.stat(file).await.is_err());
+        assert!(fs.lookup(root, Name::new("symlink")).await.is_err());
+        let error = fs.readlink(symlink, &mut bytes).await.unwrap_err();
+        assert_eq!(
+            hadris_apfs::Detail::of(&error),
+            Some(hadris_apfs::Detail::Credentials)
+        );
         assert!(fs.read(file, 0, &mut bytes).await.is_err());
         assert!(bytes.iter().all(|byte| *byte == 0xa5));
         fs.container_mut()
             .unlock_volume(&volume, PASSWORD, Some(volume.volume_id))
             .await
             .unwrap();
+        assert_eq!(
+            fs.readlink(symlink, &mut bytes).await.unwrap(),
+            b"hello.txt"
+        );
         let count = fs.read(file, 0, &mut bytes).await.unwrap();
         assert_eq!(&bytes[..count], b"hadris encrypted APFS fixture\n");
         let mut container = fs.into_container();
@@ -558,6 +586,11 @@ mod async_cases {
             .unwrap()
             .remove(0);
         block_on(container.unlock_volume(&volume, PASSWORD, None)).unwrap();
+        assert!(
+            block_on(container.inode_record(&volume, 2))
+                .unwrap()
+                .is_some()
+        );
         let root = block_on(container.resolve_volume_object(&volume, volume.root_tree_oid))
             .unwrap()
             .unwrap();

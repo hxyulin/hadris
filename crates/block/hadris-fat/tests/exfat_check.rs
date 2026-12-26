@@ -156,6 +156,32 @@ fn boot_region_damage_is_found() {
 }
 
 #[test]
+fn maximum_file_length_is_not_the_root_chain() {
+    let mut image = base();
+    let geo = Geometry::of(&image);
+    let set = geo.set(&image, geo.root, "lower.txt");
+    for field in [8, 24] {
+        image[set[1] + field..set[1] + field + 8].fill(0xff);
+    }
+    geo.reseal(&mut image, &set);
+    assert!(kinds(&image).contains(&Detail::SizeMismatch));
+    let mut fs = common::mount(&image);
+    let node = fs
+        .lookup(fs.root(), hadris_fs::Name::new("lower.txt"))
+        .unwrap();
+    let offset = (1u64 << 32) * geo.cluster as u64;
+    assert_eq!(
+        fs.read(node, offset, &mut [0]).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        fs.write(node, offset, &[1]).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(common::image(fs), image);
+}
+
+#[test]
 fn entry_set_damage_is_found() {
     let image = base();
     let geo = Geometry::of(&image);

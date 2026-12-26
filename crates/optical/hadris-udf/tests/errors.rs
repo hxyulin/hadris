@@ -814,3 +814,49 @@ fn a_skipped_entry_may_have_a_name_too_long() {
         assert_eq!(report.warnings()[0].kind(), hadris_fs::WarningKind::Skipped);
     }
 }
+
+#[test]
+fn symlink_with_repeated_root_or_nonzero_special_component_is_rejected() {
+    let (base, node, payload) = symlink_image();
+    let icb = 290 + node.get() - 1;
+
+    // Repeated root components `[1, 0, 0, 0]` across a 16 MiB ICB must fail
+    // immediately as Corrupt instead of looping millions of times.
+    let mut repeated = base.clone();
+    let block = &mut repeated[payload as usize * 2048..(payload as usize + 1) * 2048];
+    for chunk in block.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&[1, 0, 0, 0]);
+    }
+    let mut ads = Vec::new();
+    for _ in 0..16 {
+        ads.extend_from_slice(&2048u32.to_le_bytes());
+        ads.extend_from_slice(&((payload - 290) as u32).to_le_bytes());
+    }
+    let fe = &mut repeated[icb as usize * 2048..(icb as usize + 1) * 2048];
+    fe[56..64].copy_from_slice(&(16 * 2048u64).to_le_bytes());
+    fe[172..176].copy_from_slice(&(ads.len() as u32).to_le_bytes());
+    fe[176..176 + ads.len()].copy_from_slice(&ads);
+    reseal(&mut repeated, icb, 160 + ads.len());
+    let mut udf = open(repeated);
+    let err = udf.readlink(node, &mut [0; 64]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert_eq!(
+        hadris_udf::Detail::of(&err),
+        Some(hadris_udf::Detail::PathComponent)
+    );
+    assert_eq!(udf.stat(node).unwrap_err().kind(), ErrorKind::Corrupt);
+
+    // Non-zero identifier length on a non-named component (type 3 = parent).
+    let mut bad_ident = base;
+    let block = &mut bad_ident[payload as usize * 2048..(payload as usize + 1) * 2048];
+    block[..8].copy_from_slice(&[3, 4, 0, 0, b'x', b'y', b'z', b'w']);
+    let fe = &mut bad_ident[icb as usize * 2048..(icb as usize + 1) * 2048];
+    fe[56..64].copy_from_slice(&8u64.to_le_bytes());
+    let crc_len = u16::from_le_bytes(fe[10..12].try_into().unwrap());
+    reseal(&mut bad_ident, icb, usize::from(crc_len));
+    let mut udf = open(bad_ident);
+    assert_eq!(
+        udf.readlink(node, &mut [0; 64]).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+}

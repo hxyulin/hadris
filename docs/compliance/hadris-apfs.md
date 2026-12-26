@@ -24,5 +24,5 @@ opt-in and restricted to the layout documented in the
 Persistence, interrupted-checkpoint and format tests exercise that subset. On
 macOS, `fsck_macos.rs` also runs Apple's `fsck_apfs -n` on newly formatted and
 modified images and requires no errors or warnings. Mounting a written image
-with macOS itself is not qualified. Snapshots, Fusion containers, hardware-encrypted
-volumes and per-file keys remain out of scope.
+with macOS itself is not qualified. Dataless and encrypted snapshots, Fusion
+containers, hardware-encrypted volumes and per-file keys remain out of scope.

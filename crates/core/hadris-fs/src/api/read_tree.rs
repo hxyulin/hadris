@@ -3,8 +3,8 @@ use super::handle::{PathWalk, Pinned};
 use super::volume::{Held, Volume};
 use crate::tree::Content;
 use crate::{
-    DeviceNumber, DirCursor, ErrorKind, FileType, FsResult, Metadata, Node, NodeId,
-    PathError, ReadTreeOptions, Resolve, SetAttr, Tree,
+    DeviceNumber, DirCursor, ErrorKind, FileType, FsResult, Metadata, Node, NodeId, PathError,
+    ReadTreeOptions, Resolve, SetAttr, Tree,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -14,12 +14,17 @@ const MAX_LINK_TARGET: usize = 4096;
 
 /// A buffer for the target of a symlink whose metadata reports `len` bytes.
 /// [`ErrorKind::LimitExceeded`] above [`MAX_LINK_TARGET`].
-fn link_buffer(len: u64) -> Result<Vec<u8>, ErrorKind> {
-    match usize::try_from(len) {
-        Ok(0) => Ok(alloc::vec![0u8; MAX_LINK_TARGET]),
-        Ok(len) if len <= MAX_LINK_TARGET => Ok(alloc::vec![0u8; len]),
-        _ => Err(ErrorKind::LimitExceeded),
-    }
+pub(super) fn link_buffer(len: u64) -> Result<Vec<u8>, ErrorKind> {
+    let size = match usize::try_from(len) {
+        Ok(0) => MAX_LINK_TARGET,
+        Ok(len) if len <= MAX_LINK_TARGET => len,
+        _ => return Err(ErrorKind::LimitExceeded),
+    };
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| ErrorKind::LimitExceeded)?;
+    buf.resize(size, 0);
+    Ok(buf)
 }
 
 /// The tree node of a device node, FIFO or socket.
@@ -181,24 +186,33 @@ async fn read_tree_of<F: Lazy>(vol: &Volume<F>, path: &[u8], options: ReadTreeOp
 
 /// The name `node`, found at `path`, is listed under in its directory: the
 /// stored spelling, which on a case-insensitive volume may differ from the
-/// one in `path`. The last component of `path` when the directory does not
-/// list it.
+/// one in `path`. Prefer an exact match among hard links, then the first
+/// name for the node, then the last component of `path`.
 async fn stored_name<F: FileSystem>(
     fs: &mut F,
     vol: &Volume<F>,
     path: &[u8],
     node: NodeId,
 ) -> FsResult<Vec<u8>, F::DeviceError> {
-    let given = path.rsplit(|&byte| byte == b'/').find(|part| !part.is_empty()).unwrap_or(path).to_vec();
+    let given = path.rsplit(|&byte| byte == b'/').find(|part| !part.is_empty()).unwrap_or(path);
     let mut parent_path = path.to_vec();
     parent_path.extend_from_slice(b"/..");
     let parent = vol.hold(fs.resolve(&parent_path, Resolve::Lexical).await?);
     let mut cursor = DirCursor::START;
+    let mut first = None;
     let found = loop {
         match fs.readdir(parent.node(), cursor).await {
-            Ok(Some(entry)) if entry.node() == node => break Ok(entry.name().as_bytes().to_vec()),
-            Ok(Some(entry)) => cursor = entry.next_cursor(),
-            Ok(None) => break Ok(given),
+            Ok(Some(entry)) => {
+                cursor = entry.next_cursor();
+                if entry.node() == node {
+                    let name = entry.name().as_bytes();
+                    if name == given {
+                        break Ok(name.to_vec());
+                    }
+                    first.get_or_insert_with(|| name.to_vec());
+                }
+            }
+            Ok(None) => break Ok(first.unwrap_or_else(|| given.to_vec())),
             Err(err) => break Err(err),
         }
     };

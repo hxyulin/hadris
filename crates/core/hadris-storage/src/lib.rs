@@ -12,8 +12,8 @@
 //! a [`Partition`], answers an [`ErrorKind`](hadris_io::ErrorKind) with the
 //! block it concerns. Adapters keep the error type of the device underneath.
 //!
-//! The `async` feature enables the common [`async_::BlockDevice`] contract
-//! and the stronger [`async_::SendBlockDevice`] contract in one namespace.
+//! The `async` feature enables the common `async_::BlockDevice` contract
+//! and the stronger `async_::SendBlockDevice` contract in one namespace.
 //! Send capability derives automatically from the device and operation state.
 //! Mode-independent devices such as [`MemDevice`], [`Partition`] and `Vec<u8>`
 //! also support the synchronous contract.

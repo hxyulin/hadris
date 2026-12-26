@@ -12,7 +12,7 @@ enum Kind {
     Dir,
     File(Vec<u8>),
     Link(Vec<u8>),
-    /// A directory entry for another directory, as a corrupt image can hold.
+    /// Another entry for a file or, on a corrupt image, a directory.
     Alias(usize),
 }
 
@@ -36,9 +36,12 @@ pub struct MemFs {
     fail_listing: Option<(NodeId, DirCursor)>,
     fail_readlink: Option<MemError>,
     stall_next: bool,
+    pub stall_close: bool,
     stall_in: Option<u32>,
     fail_truncate: bool,
     panic_read: bool,
+    pub panic_close: bool,
+    pub panic_forget: bool,
     scanned: u64,
     lookups: u64,
     stats: u64,
@@ -74,9 +77,12 @@ impl MemFs {
             fail_listing: None,
             fail_readlink: None,
             stall_next: false,
+            stall_close: false,
             stall_in: None,
             fail_truncate: false,
             panic_read: false,
+            panic_close: false,
+            panic_forget: false,
             scanned: 0,
             lookups: 0,
             stats: 0,
@@ -107,7 +113,7 @@ impl MemFs {
         }));
     }
 
-    /// Adds `name` in `parent` as an entry for the directory `target`.
+    /// Adds `name` in `parent` as an entry for `target`.
     pub fn alias(&mut self, parent: &str, name: &str, target: &str) {
         let parent = self.find(parent).expect("fixture parent exists");
         let target = self.find(target).expect("fixture target exists");
@@ -407,6 +413,7 @@ impl FileSystem for MemFs {
     }
 
     fn forget(&mut self, node: NodeId, count: u64) {
+        assert!(!self.panic_forget, "injected forget panic");
         if let Some(pins) = self.pins.get_mut(&node.get()) {
             *pins = pins.saturating_sub(count);
         }
@@ -495,6 +502,10 @@ impl FileSystem for MemFs {
 
     async fn close(&mut self, node: NodeId) -> FsResult<(), MemError> {
         self.tick().await;
+        if core::mem::take(&mut self.stall_close) {
+            super::yield_now().await;
+        }
+        assert!(!self.panic_close, "injected close panic");
         if let Some(count) = self.opens.get_mut(&node.get()) {
             *count = count.saturating_sub(1);
         }

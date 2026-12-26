@@ -30,7 +30,7 @@ pub struct Walk<'s> {
     len: usize,
     /// The directory `next` just returned, to descend into.
     pending: Option<NodeId>,
-    done: bool,
+    pub(super) done: bool,
 }
 
 #[derive(Debug)]

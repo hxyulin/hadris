@@ -28,6 +28,7 @@ pub(crate) enum Owner<S> {
     Tail(u32),
     Entry(u64),
     Removed(u64),
+    Grow { entry: u64, size: S, tail: u32 },
     Cut { entry: u64, size: S, tail: u32 },
 }
 

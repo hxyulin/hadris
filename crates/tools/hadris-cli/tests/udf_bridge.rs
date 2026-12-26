@@ -157,6 +157,15 @@ fn bridge_stores_symbolic_links_with_rock_ridge() {
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("link.txt"), "{stderr}");
+    let compare = |name: &str| {
+        hadris("udf")
+            .arg("compare")
+            .arg(temp.path().join(name))
+            .output()
+            .unwrap()
+    };
+    let missing = compare("plain.iso");
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
 
     let output = hadris("udf")
         .args(["bridge", "-R", source.to_str().unwrap(), "--output"])
@@ -165,6 +174,19 @@ fn bridge_stores_symbolic_links_with_rock_ridge() {
         .unwrap();
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("link.txt"));
+    let matching = compare("rr.iso");
+    assert!(matching.status.success(), "{matching:?}");
+    assert!(String::from_utf8_lossy(&matching.stdout).contains("2 shared entries"));
+
+    let image = temp.path().join("rr.iso");
+    let mut bytes = std::fs::read(&image).unwrap();
+    let link = b"SL\x11\x01\0\0\x0atarget.txt";
+    let at = bytes.windows(link.len()).position(|w| w == link).unwrap();
+    bytes[at + 7] = b'x';
+    std::fs::write(image, bytes).unwrap();
+    let changed = compare("rr.iso");
+    assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("mismatch: link.txt"));
 }
 
 #[test]

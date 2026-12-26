@@ -27,6 +27,7 @@ block 0 on the disk a device is a window of. `physical_block_size()` is the
 unit the media writes without a read-modify-write, such as 4096 bytes on a
 512e disk; it defaults to `block_size()`, every wrapper forwards it, and the
 FAT and exFAT formatters align their layout to it.
+Empty writes still check access and range. They never extend a device.
 
 ## Core types
 
@@ -105,6 +106,34 @@ let mut disk = StreamDevice::new(image, BlockSize::new(2048).unwrap())?;
 disk.write_blocks(BlockIndex::new(16), &[1; 2048]).unwrap();
 Ok::<(), std::io::Error>(())
 ```
+
+## Flush and durability
+
+`BlockDevice::flush` makes earlier writes durable on persistent storage.
+`host::FileDevice` requests a storage barrier. Read-only devices have
+nothing to flush. Writes to `MemDevice` and `Vec<u8>` already reach volatile
+memory, so flushing succeeds without persisting data across power loss.
+
+On a plain writable stream, `sync::StreamDevice` and `async_::BlockingStream`
+flush buffered output and then return `ErrorKind::Unsupported`.
+Wrap the stream in `sync::SyncOnFlush` to run a durability barrier after
+the buffer flush succeeds. Both operations propagate failures.
+
+```rust,no_run
+use hadris_io::StdIo;
+use hadris_storage::BlockSize;
+use hadris_storage::sync::{BlockDevice, StreamDevice, SyncOnFlush};
+
+let file = std::fs::File::options().read(true).write(true).open("disk.img")?;
+let stream = SyncOnFlush::new(StdIo::new(file), |io| io.get_ref().sync_all());
+let mut disk = StreamDevice::new(stream, BlockSize::new(512).unwrap())?;
+disk.flush()?;
+Ok::<(), std::io::Error>(())
+```
+
+For a synchronous `hadris_fs::File`, use `SyncOnFlush::new(file, |f| f.sync_all())`.
+Native async streams provide their barrier through `Stream::poll_flush`.
+Its default returns `Unsupported` for writable streams.
 
 ## Features
 

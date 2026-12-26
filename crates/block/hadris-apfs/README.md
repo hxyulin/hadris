@@ -325,9 +325,10 @@ APFS partition first, for example with `hadris-part`.
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `std`   | Yes     | Standard library support (enables `alloc`) |
-| `alloc` | Yes     | Heap allocation; required by the B-tree and file readers |
+| `alloc` | via `std` | Heap allocation; required by the B-tree and file readers |
 | `sync`  | Yes     | Synchronous readers in `hadris_apfs::sync` |
 | `async` | No      | Unified asynchronous readers in `hadris_apfs::async_` |
+| `write` | No      | Experimental container formatting and restricted mutations; implies `alloc` |
 | `encryption` | No | Password-based software FileVault unlocking; implies `alloc` |
 | `compression` | No | Stored and zlib-compressed files; implies `alloc` |
 | `lzfse` | No | LZVN and LZFSE compression; implies `compression` and `std` |
