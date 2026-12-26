@@ -10,13 +10,15 @@ and upload crash inputs. `Cargo.lock` is committed so those builds are reproduci
 
 | Target      | Entry point                          | Exercises |
 |-------------|--------------------------------------|-----------|
-| `cpio_read` | `CpioReader::next_entry`, partial reads and skips, `next_segment()` | newc, newc-crc, odc and old binary headers, names, sizes, checksums and concatenated archives |
-| `fat_read`  | `check` + `FatFs::mount` + recursive read | BPB, FAT chain, directory + LFN parsing, lookups, file reads, the checker |
-| `exfat_read`| `check` + `ExFatFs::mount` + recursive read | boot region, entry sets across clusters, FAT and contiguous allocations, the up-case table, lookups, `parent`, the checker |
+| `cpio_read` | `CpioReader::next_entry`, partial reads and skips, `next_segment()`, `read_tree` | newc, newc-crc, odc and old binary headers, names, sizes, checksums, hard-link groups, strict trailers and concatenated archives |
+| `fat_read`  | `check` + `hadris-fat-raw` checkers + `embedded::sync::Fat` + `FatFs::mount` + recursive read | BPB, FSInfo, FAT chain, directory + LFN parsing, lookups, file reads, embedded reader, raw and windowed checkers |
+| `exfat_read`| `check` + `hadris-fat-raw` checkers + `exfat::embedded::sync::ExFat` + `ExFatFs::mount` + recursive read | boot region, entry sets across clusters, FAT and contiguous allocations, the up-case table, lookups, `parent`, embedded reader, `check_allocations` |
 | `ntfs_read` | `NtfsFs::mount` + recursive read      | boot sector, MFT records, attributes, index walks |
 | `part_read` | `sync::read` + `scan`, edits, `write` and re-read | MBR, EBR chains, GPT with the backup fallback, hybrid MBR, table edits |
-| `iso_read`  | `IsoFs::mount` + recursive read       | volume descriptors, directory records, RRIP, multi-extent reads |
-| `udf_read`  | `UdfFs::mount` + node API walk        | anchor/VDS/FSD, File Entry, allocation descriptors, FIDs |
+| `iso_read`  | `IsoFs::mount` + `Session::open` + `Volume::read_link` / `read_tree` + recursive read | volume descriptors, El Torito and hybrid boot tables, directory records, RRIP (including file-backed symlinks), multi-extent reads |
+| `udf_read`  | `UdfFs::mount` + node API walk + `read_tree` | anchor/VDS/FSD, physical/VAT/sparable/metadata partitions, File Entry, allocation descriptors, FIDs |
+| `apfs_read` | `Container` + `ApfsFs::mount` / `mount_snapshot` / `mount_with_password` / `mount_writable` | container/volume superblocks, B-trees, decmpfs (stored/zlib/LZVN/LZFSE), snapshots, keybags/encryption, bounded writable mutations |
+| `detect_open`| `hadris::sync::detect`, `detect_partitions`, `open`, `open_partition`, `open_apfs` | umbrella format detection, partition probing, and `AnyFs` mounting across block sizes |
 | `fat_ops`   | `format` + fuzz-driven create/write/delete/rename/write-at/set-len ops on `FatFs` | FAT write path vs a shadow model, `check` after sync, verified after remount |
 | `exfat_ops` | `format` + the same op stream on `ExFatFs` with 512-byte clusters | exFAT write path, directory growth and entry sets across clusters vs a shadow model, `check` after sync, verified after remount |
 
@@ -45,7 +47,7 @@ cargo +nightly fuzz run cpio_read -- -runs=0           # replay corpus only, the
 Replay every corpus after pulling or before a release:
 
 ```bash
-for t in cpio_read fat_read exfat_read ntfs_read part_read iso_read udf_read apfs_read fat_ops exfat_ops; do
+for t in cpio_read fat_read exfat_read ntfs_read part_read iso_read udf_read apfs_read detect_open fat_ops exfat_ops; do
   cargo +nightly fuzz run "$t" -- -runs=0
 done
 ```
@@ -83,14 +85,22 @@ These seeds are committed as well, and `gen-seeds.sh` does not rewrite them:
   512-byte clusters, nested directories, a long Unicode name and an empty
   file, cut after its last non-zero sector; the target zero-extends it.
 - `corpus/udf_read/seed-mkudffs-*-512.udf`: empty UDF 1.02 and 2.01 volumes
-  with 512-byte blocks made by `mkudffs`.
+  with 512-byte blocks made by `mkudffs`, plus `seed-vat-512.udf`,
+  `seed-sparable-512.udf` and `seed-metadata-512.udf` covering virtual (VAT),
+  sparable and mirrored metadata partitions.
 - `corpus/fat_read/seed-hadris-fat*.img`: FAT12 and FAT16 volumes written by
   `hadris fat create`, with nested directories, a long Unicode name and an
   empty file, cut after their last non-zero byte; the target zero-extends
   them.
 - `corpus/iso_read/seed-hadris-rr-joliet.iso`: a Joliet and Rock Ridge image of
   the same tree with a symlink, written by `hadris iso create` and cut after its
-  last non-zero sector.
+  last non-zero sector; plus `seed-boot-hybrid.iso` (El Torito + hybrid MBR)
+  and `seed-file-backed-symlink.iso` (Rock Ridge file-backed symlink).
+- `corpus/apfs_read/seed-*`: 1-byte selector seeds exercising the plain
+  writable, compressed (`decmpfs`/zlib/LZVN/LZFSE) + snapshot, and encrypted
+  keybag APFS templates.
+- `corpus/detect_open/seed-*`: small FAT12, MBR+FAT12, GPT+FAT12, hybrid ISO,
+  CPIO and APFS images for umbrella detection and partition opening.
 - `corpus/exfat_ops/seed-ops-*`: op streams taken from the `fat_ops` corpus,
   which uses the same encoding.
 
@@ -157,7 +167,8 @@ cargo-fuzz writes the crashing input to `artifacts/<target>/crash-<hash>`.
 - Sync the grown corpus between machines with rsync and minimize periodically
   with `cargo +nightly fuzz cmin <target>`.
 
-The `apfs_read` target covers the experimental APFS reader and needs no seeds.
-An input without a container superblock is read as a list of patches to a small
-container that the target formats, and the target repairs the object checksums
-that the patches break.
+The `apfs_read` target covers the experimental APFS reader, `decmpfs`
+(stored/zlib/LZVN/LZFSE), snapshots, encryption keybags, and bounded writable
+mounts. An input without a container superblock uses its first byte to pick a
+built-in template container and applies the remaining bytes as block patches
+with Fletcher-64 checksum repair.
