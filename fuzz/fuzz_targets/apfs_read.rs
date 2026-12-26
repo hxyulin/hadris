@@ -361,7 +361,7 @@ fn build_compressed_snapshot_template() -> Base {
     put(&mut vol, 128, &4u64.to_le_bytes());
     put(&mut vol, 136, &FS_OID.to_le_bytes());
     put(&mut vol, 144, &11u64.to_le_bytes());
-    put(&mut vol, 168, &10u64.to_le_bytes());
+    put(&mut vol, 152, &10u64.to_le_bytes());
     put(&mut vol, 264, &1u64.to_le_bytes());
     put(&mut vol, 704, b"CompSnap\0");
     write_block(3, seal(vol));
@@ -664,6 +664,7 @@ fn exercise_fs(
 ) {
     let mut image = image;
     image.resize(image.len().next_multiple_of(512), 0);
+    let password = &raw_input[..raw_input.len().min(64)];
     let dev = MemDevice::new(image.clone(), BlockSize::new(512).unwrap());
     let opts = MountOptions::new().with_node_limit(256);
     match ApfsFs::mount(dev, opts.clone()) {
@@ -674,9 +675,7 @@ fn exercise_fs(
         Err(err) => {
             if err.kind() == ErrorKind::Unsupported || encrypted_hint {
                 let dev = err.into_device();
-                if let Ok(mut fs) =
-                    ApfsFs::mount_with_password(dev, opts.clone(), b"password", None)
-                {
+                if let Ok(mut fs) = ApfsFs::mount_with_password(dev, opts.clone(), password, None) {
                     walk_fs(&mut fs, 128, 16);
                 }
             }
@@ -690,7 +689,7 @@ fn exercise_fs(
                 dev,
                 MountOptions::new().with_node_limit(128),
                 VolumeSelector::Index(index),
-                b"password",
+                password,
                 Some(uuid),
             ) {
                 walk_fs(&mut fs, 128, 16);

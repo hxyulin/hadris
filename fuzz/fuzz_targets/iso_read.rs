@@ -43,12 +43,19 @@ fn read_pass(view: &mut View<'_>, node: NodeId) -> (Vec<u8>, bool) {
     }
 }
 
-fn walk(view: &mut View<'_>, budget: &mut u32, symlinks: &mut Vec<Vec<u8>>, visited: &mut u32) {
+fn walk(
+    view: &mut View<'_>,
+    budget: &mut u32,
+    symlinks: &mut Vec<Vec<u8>>,
+    visited: &mut u32,
+    complete: &mut bool,
+) {
     let _ = view.statfs();
     let _ = view.label(&mut [0u8; 384]);
     let mut stack: Vec<(NodeId, Vec<u8>, u32)> = vec![(view.root(), Vec::new(), 0u32)];
     'walk: while let Some((dir, prefix, depth)) = stack.pop() {
         if depth > 64 {
+            *complete = false;
             continue;
         }
         let _ = view.parent(dir);
@@ -59,6 +66,7 @@ fn walk(view: &mut View<'_>, budget: &mut u32, symlinks: &mut Vec<Vec<u8>>, visi
         let mut cursor = DirCursor::START;
         loop {
             if *budget == 0 {
+                *complete = false;
                 break 'walk;
             }
             *budget -= 1;
@@ -165,11 +173,18 @@ fn drive(data: &[u8]) {
     let mut budget: u32 = 200_000;
     let mut symlinks = Vec::new();
     let mut visited = 0u32;
+    let mut complete = true;
     let namespaces: Vec<_> = image.namespaces().iter().collect();
     drop(image);
     for namespace in namespaces {
         if let Ok(mut view) = IsoFs::mount_namespace(&mut dev, MountOptions::new(), namespace) {
-            walk(&mut view, &mut budget, &mut symlinks, &mut visited);
+            walk(
+                &mut view,
+                &mut budget,
+                &mut symlinks,
+                &mut visited,
+                &mut complete,
+            );
         }
     }
 
@@ -180,7 +195,7 @@ fn drive(data: &[u8]) {
             let _ = vol.symlink_metadata(path);
             let _ = vol.read_link(path);
         }
-        if visited <= MAX_TREE_ENTRIES {
+        if complete && visited <= MAX_TREE_ENTRIES {
             let _ = read_tree(&vol, "/");
             let _ = read_tree_with_options(
                 &vol,
@@ -190,7 +205,7 @@ fn drive(data: &[u8]) {
         }
     }
 
-    if visited <= MAX_TREE_ENTRIES {
+    if complete && visited <= MAX_TREE_ENTRIES {
         bytes.resize(bytes.len().next_multiple_of(2048), 0);
         let session_dev = MemDevice::new(bytes, BlockSize::new(2048).unwrap());
         if let Ok(session) = Session::open(session_dev) {
