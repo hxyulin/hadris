@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use hadris_fs::{Content, Node, Permissions, SetAttr, Tree};
+use hadris_fs::{Content, Node, Tree};
+#[cfg(unix)]
+use hadris_fs::{Permissions, SetAttr};
 use hadris_iso::IsoOptions;
 use hadris_storage::{BlockSize, MemDevice};
 

@@ -2,9 +2,14 @@
 
 #![cfg(all(feature = "sync", feature = "std"))]
 
-use hadris_fs::host::{self, OnError, Symlinks, TreeOptions};
+use hadris_fs::host;
+#[cfg(unix)]
+use hadris_fs::host::{OnError, Symlinks, TreeOptions};
+#[cfg(unix)]
 use hadris_fs::sync::ContentReader;
-use hadris_fs::{Content, DateTime, ErrorKind, Node, Permissions, SetAttr, Tree};
+use hadris_fs::{Content, ErrorKind, Node, Tree};
+#[cfg(unix)]
+use hadris_fs::{DateTime, Permissions, SetAttr};
 
 #[cfg(unix)]
 #[test]
