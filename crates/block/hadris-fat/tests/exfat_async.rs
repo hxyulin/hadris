@@ -468,7 +468,7 @@ fn closing_another_file_after_a_cancelled_rename_keeps_the_volume_consistent() {
                 fs.write(other, 1, b"more").await.unwrap();
                 let (source, dest) = (Name::new("source.bin"), Name::new("dest.bin"));
                 let rename = fs.rename(root, source, root, dest, RenameMode::Replace);
-                let finished = cancel::run_for(rename, polls).is_some();
+                let finished = cancel::run_for(rename, polls).map(Result::unwrap).is_some();
                 if fsync {
                     fs.fsync(other).await.unwrap();
                 }

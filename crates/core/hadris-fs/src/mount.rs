@@ -7,6 +7,11 @@ use crate::{Clock, CodePage, Cp437, DateTimeError, NoClock};
 /// Both policies honor explicit synchronization and retain dirty-marker
 /// ordering and allocation ownership checks. Neither makes multi-block
 /// operations atomic after power loss.
+///
+/// Both rely on the device's `flush` being durable. A plain writable
+/// `StreamDevice` only flushes its stream, so after power loss neither
+/// ordering nor synchronization holds there; wrap the stream in
+/// `SyncOnFlush` to supply a barrier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Durability {

@@ -221,8 +221,9 @@ implements `write_blocks`; it may still refuse a write with `ReadOnly`, for
 example when its media become write-protected, and drivers then stop
 writing. A request past the end fails with
 kind `InvalidInput`.
-`flush` must make earlier writes durable, because `sync` and `fsync`
-rely on it.
+`flush` should make earlier writes durable, because `sync`, `fsync` and the
+write order that protects against power cuts rely on it. A device that only
+buffers, such as a plain `StreamDevice`, gives none of those guarantees.
 
 Keep the device's block size and the filesystem's logical sector size
 distinct: the drivers read whole device blocks and take their own sector

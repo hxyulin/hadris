@@ -177,7 +177,8 @@ impl<F: FileSystem> File<F> {
         watched!(self.pin.vol, { self.pin.vol.enter().await?.stat(self.node()).await })
     }
 
-    /// Makes the file durable, as `fsync` does.
+    /// Makes the file durable, as `fsync` does, if the device's `flush` is
+    /// durable.
     ///
     /// # Errors
     ///
