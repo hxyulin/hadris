@@ -959,13 +959,10 @@ fn windows_special(name: &str) -> bool {
 }
 
 /// `bytes` as a host file name, if it is exactly one plain component with
-/// no `\`, NUL or drive prefix. On Windows, device names and names Windows
-/// would alter are refused too.
+/// no `\` or NUL. On Windows, drive prefixes, device names and names
+/// Windows would alter are refused too.
 fn host_name(bytes: &[u8]) -> Option<&OsStr> {
-    if bytes.contains(&b'\\')
-        || bytes.contains(&0)
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-    {
+    if bytes.contains(&b'\\') || bytes.contains(&0) {
         return None;
     }
     #[cfg(unix)]
@@ -1208,9 +1205,9 @@ impl Writer<'_> {
 /// one file is a `read_tree` of that path.
 ///
 /// Writes are relative to the opened output directory. Tree paths hold no
-/// `..`. Names with a `\`, a NUL or a drive prefix fail with
-/// [`ErrorKind::InvalidInput`], as do Windows device names such as `CON`
-/// and names Windows would alter.
+/// `..`. Names with a `\` or a NUL fail with [`ErrorKind::InvalidInput`], as
+/// do, on Windows, names with a `:`, device names such as `CON` and names
+/// Windows would alter.
 /// No existing symlink under `dir` is followed: an existing symlink or file
 /// in the way fails with [`ErrorKind::AlreadyExists`], files are created
 /// with `create_new`, and existing directories are merged. Symlinks from
@@ -1474,10 +1471,11 @@ mod tests {
             b"a/",
             b"a\\b",
             b"a\0",
-            b"C:",
-            b"c:foo",
         ] {
             assert!(host_name(bad).is_none(), "{bad:?}");
+        }
+        for drive in [&b"C:"[..], b"c:foo"] {
+            assert_eq!(host_name(drive).is_none(), cfg!(windows), "{drive:?}");
         }
     }
 
