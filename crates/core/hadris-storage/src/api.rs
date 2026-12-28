@@ -118,8 +118,9 @@ pub trait BlockDevice: ErrorType {
     /// # Errors
     ///
     /// Returns an error if pending writes or a durability barrier fail.
-    /// A persistent device without a barrier must return [`ErrorKind::Unsupported`]
-    /// unless its writes are already durable.
+    /// A persistent device without a barrier should return [`ErrorKind::Unsupported`]
+    /// unless its writes are already durable, or document that flushing is
+    /// not durable, as [`StreamDevice`] does.
     /// The default implementation succeeds without accessing storage.
     async fn flush(&mut self) -> Result<(), Error<Self::Error>> {
         Ok(())
@@ -260,12 +261,13 @@ pub trait StreamWrite: ErrorType + sealed::Sealed {
     /// propagate write failures, including a zero write before completion.
     async fn stream_write_all(&mut self, buf: &[u8]) -> Result<(), Error<Self::Error>>;
 
-    /// Makes earlier writes durable. Read-only streams have nothing to flush.
+    /// Flushes earlier writes to the stream. Only [`SyncOnFlush`] also makes
+    /// them durable. Read-only streams have nothing to flush.
     ///
     /// # Errors
     ///
-    /// Plain [`Write`] streams flush buffered output and then return
-    /// [`ErrorKind::Unsupported`]. [`SyncOnFlush`] propagates flush and sync errors.
+    /// Returns an error if the stream fails to flush, or if the callback of a
+    /// [`SyncOnFlush`] fails.
     async fn stream_flush(&mut self) -> Result<(), Error<Self::Error>>;
 }
 
@@ -282,8 +284,7 @@ impl<T: Write + ?Sized> StreamWrite for T {
     }
 
     async fn stream_flush(&mut self) -> Result<(), Error<Self::Error>> {
-        flush_output(self).await?;
-        Err(crate::device::unsupported_stream_flush())
+        flush_output(self).await
     }
 }
 
@@ -367,9 +368,9 @@ impl<T: ErrorType> StreamWrite for ReadOnly<T> {
 /// [`ReadOnly`] when it does not implement [`Write`]. A device made with
 /// [`new_growable`](Self::new_growable) grows when written past its end.
 ///
-/// For plain writable streams, [`BlockDevice::flush`] drains buffered output
-/// and then returns [`ErrorKind::Unsupported`]. Wrap the stream in
-/// [`SyncOnFlush`] to supply a durability barrier.
+/// For plain writable streams, [`BlockDevice::flush`] only calls
+/// [`Write::flush`], which does not make data durable: it does not sync a
+/// file. Wrap the stream in [`SyncOnFlush`] to supply a durability barrier.
 #[derive(Debug)]
 pub struct StreamDevice<T> {
     inner: T,

@@ -157,15 +157,14 @@ mod asynchronous {
     }
 
     #[test]
-    fn default_flush_only_succeeds_for_read_only_streams() {
+    fn default_flush_succeeds_for_read_only_and_writable_streams() {
         let mut device =
             StreamDevice::with_block_count(Stream::new(), BlockSize::new(4).unwrap(), 4);
         ready(device.flush()).unwrap();
         let error = ready(device.write_blocks(BlockIndex::new(0), &[])).unwrap_err();
         assert_eq!(error.kind(), hadris_io::ErrorKind::ReadOnly);
         device.get_mut().writable = true;
-        let error = ready(device.flush()).unwrap_err();
-        assert_eq!(error.kind(), hadris_io::ErrorKind::Unsupported);
+        ready(device.flush()).unwrap();
     }
 
     #[test]

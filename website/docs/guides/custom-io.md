@@ -206,7 +206,9 @@ let volume = hadris::fat::sync::FatFs::mount(disk, hadris::fs::MountOptions::new
 A byte stream implementing the `hadris-io` traits becomes a block device
 through `hadris::storage::sync::StreamDevice`, and
 `hadris::storage::host::FileDevice`, `Vec<u8>` and
-`hadris::storage::MemDevice` are block devices already.
+`hadris::storage::MemDevice` are block devices already. Flushing a
+`StreamDevice` only flushes the stream; wrap the stream in
+`hadris::storage::sync::SyncOnFlush` if its writes must survive a power cut.
 
 ## Device requirements
 

@@ -115,9 +115,10 @@ nothing to flush. Writes to `MemDevice` and `Vec<u8>` already reach volatile
 memory, so flushing succeeds without persisting data across power loss.
 
 On a plain writable stream, `sync::StreamDevice` and `async_::BlockingStream`
-flush buffered output and then return `ErrorKind::Unsupported`.
-Wrap the stream in `sync::SyncOnFlush` to run a durability barrier after
-the buffer flush succeeds. Both operations propagate failures.
+only flush buffered output. That succeeds without making the data durable: a
+file is not synced, so a power cut can lose or reorder writes. Wrap the stream
+in `sync::SyncOnFlush` to run a durability barrier after the buffer flush
+succeeds. Both operations propagate failures.
 
 ```rust,no_run
 use hadris_io::StdIo;
@@ -133,7 +134,7 @@ Ok::<(), std::io::Error>(())
 
 For a synchronous `hadris_fs::File`, use `SyncOnFlush::new(file, |f| f.sync_all())`.
 Native async streams provide their barrier through `Stream::poll_flush`.
-Its default returns `Unsupported` for writable streams.
+Its default succeeds without doing anything.
 
 ## Features
 

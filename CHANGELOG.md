@@ -124,7 +124,8 @@ lists what changed after rc.5.
 - **hadris-storage:** `host::FileDevice` opens image files and whole disks on
   Linux, macOS, FreeBSD and Windows with the block size the system reports.
   `Partition`, `Cache`, `ReadAhead`, `ReadOnly` and `ByteView` wrap any
-  device.
+  device. `sync::SyncOnFlush` gives a `StreamDevice` a durability barrier;
+  without it, flushing only flushes the stream.
 - **hadris-io:** The `embedded-io-07` feature bridges the embedded-io and
   embedded-io-async 0.7 traits.
 - **hadris-cli:** `hadris ls`, `cat`, `extract` and `stat` work on any
