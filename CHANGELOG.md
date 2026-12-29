@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each published package owns its version and may be released independently.
 
+## [hadris-dmg 3.1.0] - Unreleased
+
+### Added
+
+- **hadris-dmg** opens single-segment UDIF disk images as read-only block
+  devices with synchronous and asynchronous access to raw, zero-filled and
+  zlib-compressed sectors.
+
 ## [3.0.0] - 2026-12-26
 
 The first stable release of the 3.0 API, described here against 2.5.0. It is a

@@ -113,6 +113,26 @@
   ],
   "block": [
     {
+      "crate": "hadris-dmg",
+      "tier": "trailer",
+      "features": ""
+    },
+    {
+      "crate": "hadris-dmg",
+      "tier": "no-std-sync",
+      "features": "sync"
+    },
+    {
+      "crate": "hadris-dmg",
+      "tier": "no-std-async",
+      "features": "async"
+    },
+    {
+      "crate": "hadris-dmg",
+      "tier": "all-modes",
+      "features": "std,sync,async"
+    },
+    {
       "crate": "hadris-part",
       "tier": "no-std-sync",
       "features": "sync"

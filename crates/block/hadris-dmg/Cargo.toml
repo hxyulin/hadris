@@ -1,0 +1,40 @@
+[package]
+name = "hadris-dmg"
+version = "3.1.0"
+readme = "README.md"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Read-only Apple UDIF disk images for Hadris"
+
+[features]
+default = ["std", "sync"]
+std = ["hadris-io/std", "hadris-storage/std"]
+sync = ["hadris-io/sync", "hadris-storage/sync"]
+async = ["hadris-io/async", "hadris-storage/async"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+hadris-io.workspace = true
+hadris-storage = { workspace = true, features = ["alloc"] }
+hadris-macros.workspace = true
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+roxmltree = { version = "0.21.3", default-features = false }
+miniz_oxide = { version = "0.9", default-features = false }
+
+[dev-dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+hadris-part = { workspace = true, features = ["sync", "alloc"] }
+hadris-apfs = { workspace = true, features = ["sync", "alloc"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
