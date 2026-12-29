@@ -133,6 +133,19 @@ mod sync {
     }
 
     #[test]
+    fn unnumbered_single_segment_from_srcfolder() {
+        let mut file = fixture(|_| {});
+        let start = file.len() - 512 + 56;
+        file[start..start + 8].fill(0);
+        assert_eq!(open(source(&file)).unwrap().sector_count(), 4);
+        file[start + 7] = 1;
+        assert_eq!(
+            open(source(&file)).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
     fn rejects_invalid_trailers_and_plists() {
         assert_eq!(
             open(source(&[0; 511])).unwrap_err().kind(),

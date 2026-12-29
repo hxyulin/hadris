@@ -2,7 +2,7 @@
 
 `hadris` creates, inspects, extracts and checks FAT12/16/32, exFAT,
 ISO 9660, UDF, APFS and cpio images, and ISO 9660 and UDF bridge images, with one
-binary.
+binary. The generic read commands also open HFS+ and HFSX volumes.
 
 With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installed,
 download a prebuilt binary:
@@ -38,7 +38,7 @@ cargo build --locked --release -p hadris-cli
 | `hadris apfs` | `info`, `ls`, `stat`, `cat`, `extract` (experimental, read-only) |
 | `hadris cpio` | `info`, `ls`, `cat`, `extract`, `create` |
 | `hadris detect` | Lists every format an image or device holds |
-| `hadris ls`, `cat`, `extract`, `stat` | Any FAT, exFAT, ISO 9660, UDF or APFS volume an image holds |
+| `hadris ls`, `cat`, `extract`, `stat` | Any FAT, exFAT, ISO 9660, UDF, APFS, HFS+ or HFSX volume an image holds |
 
 `list` is an alias of `ls` and `check` of `verify` in every format. Run
 `hadris <format> <command> --help` for the options of a command.
@@ -98,7 +98,11 @@ hadris dmg convert disk.dmg -o disk.img
 The CLI reads single-segment UDIF v4 images with XML block maps, including
 uncompressed, ADC, zlib, bzip2, LZFSE and XZ/LZMA2 images. Encrypted DMG
 wrappers are unsupported. The filesystem inside must be supported to list
-or extract files. An HFS+ image can still be converted to a raw disk.
+or extract files. HFS+ and HFSX support is read-only.
+Use `hadris ls disk.dmg`, `hadris cat disk.dmg /README` or
+`hadris extract disk.dmg -o files` directly. The reader supports data forks
+and file hard links. It skips resource forks and extended attributes.
+It cannot decode files compressed with `decmpfs` or replay a journal.
 
 UDF `create` and `bridge` accept writable revisions `1.02`, `1.50`, `2.00`
 and `2.01`. Revisions `2.50` and `2.60` require metadata partitions and are

@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "hadris", author, version)]
-#[command(about = "Work with FAT, exFAT, ISO 9660, UDF, APFS, DMG and cpio images")]
+#[command(about = "Work with FAT, exFAT, ISO 9660, UDF, APFS, HFS+, DMG and cpio images")]
 struct Cli {
     #[command(subcommand)]
     command: Format,

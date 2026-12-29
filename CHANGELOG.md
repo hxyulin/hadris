@@ -10,6 +10,12 @@ Each published package owns its version and may be released independently.
 
 ### Added
 
+- **hadris-hfsplus** reads HFS+ and HFSX volumes, including fragmented
+  data forks, symbolic links and file hard links. The CLI opens raw volumes,
+  partitions and DMGs through `detect`, `ls`, `stat`, `cat` and `extract`.
+  The umbrella crate enables mounting with `unstable-hfsplus` and `detect`.
+- **hadris-dmg** also accepts unnumbered single images created by
+  `hdiutil create -srcfolder`.
 - **hadris-dmg** opens single-segment UDIF disk images as read-only block
   devices. Both I/O modes read raw, zero-filled, ADC, zlib, bzip2, LZFSE
   and XZ/LZMA2 chunks.

@@ -27,6 +27,8 @@
 //!   partition, and with `write`, `format` writes an empty FAT or exFAT
 //!   volume from a `FormatOptions`. `AnyFs` reaches the format extras
 //!   `extents`, `volume_serial` and `set_label` by `match`.
+//! - `hfsplus`: read-only HFS+ and HFSX volumes behind `unstable-hfsplus`.
+//!   With `detect`, both mount through `AnyFs::HfsPlus`.
 //! - `apfs`: the read-only APFS preview, behind `unstable-apfs`. With
 //!   `detect` it also adds `AnyFs::Apfs`, APFS mounting in `open` and
 //!   `open_apfs`.
@@ -40,7 +42,7 @@
 //! One feature per format (`fat`, `part`, `iso`, `udf`, `cpio`) adds
 //! that crate. `detect` adds `detect`, `open`, `open_partition`,
 //! `detect_partitions` and `AnyFs` with `fat`, `part`, `iso`, `udf` and
-//! `cpio`. `detect` lists APFS containers and NTFS volumes from their
+//! `cpio`. By default, `detect` lists APFS, HFS+, HFSX and NTFS from their
 //! signatures but does not mount them. The platform (`std`, `alloc`) and
 //! mode (`sync`, `async`) features are forwarded to every enabled crate.
 //! `write` adds the writers of every enabled format: FAT and exFAT
@@ -56,7 +58,7 @@
 //! `unstable-apfs-encryption` implies `unstable-apfs` and adds software
 //! FileVault unlocking. Everything an
 //! `unstable-*` feature adds is outside semver and may change in any
-//! release; `hadris-ntfs` and `hadris-apfs` may break in a minor release.
+//! release; `hadris-ntfs`, `hadris-apfs` and `hadris-hfsplus` may change in minor releases.
 //! No other feature changes what an item does.
 //!
 //! # Quick start
@@ -232,6 +234,8 @@ pub mod sync {
     use hadris_fat::sync::FatFs;
     use hadris_fat_raw::exfat::io::sync as exio;
     use hadris_fat_raw::io::sync as rawio;
+    #[cfg(feature = "unstable-hfsplus")]
+    use hadris_hfsplus::sync::HfsPlusFs;
     #[allow(unused_macros)]
     macro_rules! send_filesystem {
         ($($item:tt)*) => {};
@@ -300,3 +304,8 @@ pub use hadris_cpio as cpio;
 #[cfg(feature = "unstable-apfs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-apfs")))]
 pub use hadris_apfs as apfs;
+
+/// The read-only HFS+ and HFSX preview, outside semver.
+#[cfg(feature = "unstable-hfsplus")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-hfsplus")))]
+pub use hadris_hfsplus as hfsplus;

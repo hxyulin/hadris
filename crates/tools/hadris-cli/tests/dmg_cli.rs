@@ -124,3 +124,94 @@ fn invalid_input_does_not_replace_the_output() {
     assert!(String::from_utf8(output.stderr).unwrap().contains("DMG"));
     assert!(!run(dir, &["dmg", "info", "kept"]).status.success());
 }
+
+#[path = "../../../block/hadris-hfsplus/tests/common/mod.rs"]
+mod hfsplus;
+
+#[test]
+fn raw_and_compressed_hfsplus() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let raw = hfsplus::image();
+    fs::write(dir.join("volume.img"), &raw).unwrap();
+    fs::write(dir.join("volume.dmg"), image(&raw)).unwrap();
+    for file in ["volume.img", "volume.dmg"] {
+        let info = run(dir, &["detect", file]);
+        assert!(info.status.success(), "{info:?}");
+        assert!(info.stdout.ends_with(b"HFS+\n"));
+        let stat = run(dir, &["stat", file]);
+        assert!(stat.status.success(), "{stat:?}");
+        assert!(String::from_utf8(stat.stdout).unwrap().contains("Sample"));
+        let cat = run(dir, &["cat", file, "/docs/Café.txt"]);
+        assert!(cat.status.success(), "{cat:?}");
+        assert_eq!(cat.stdout.len(), 4100);
+        assert!(cat.stdout.ends_with(b"tail"));
+    }
+    let list = run(dir, &["ls", "volume.dmg"]);
+    assert!(list.status.success(), "{list:?}");
+    assert!(String::from_utf8(list.stdout).unwrap().contains("Docs/"));
+    let extract = run(
+        dir,
+        &["extract", "volume.dmg", "-p", "/Docs", "-o", "files"],
+    );
+    assert!(extract.status.success(), "{extract:?}");
+    let file = fs::read_dir(dir.join("files/Docs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(fs::read(file.path()).unwrap().ends_with(b"tail"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "creates a partitioned HFS+ image with hdiutil"]
+fn macos_hfsplus_dmg() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("input/Docs")).unwrap();
+    let content = b"shared data";
+    fs::write(dir.join("input/Docs/Café.txt"), content).unwrap();
+    fs::hard_link(dir.join("input/Docs/Café.txt"), dir.join("input/link")).unwrap();
+    symlink("Docs/Café.txt", dir.join("input/alias")).unwrap();
+    let output = Command::new("hdiutil")
+        .current_dir(dir)
+        .args([
+            "create",
+            "-quiet",
+            "-fs",
+            "HFS+",
+            "-volname",
+            "Sample",
+            "-srcfolder",
+            "input",
+            "-layout",
+            "GPTSPUD",
+            "-format",
+            "UDZO",
+            "sample.dmg",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let cat = run(dir, &["cat", "sample.dmg", "/docs/Café.txt"]);
+    assert!(cat.status.success(), "{cat:?}");
+    assert_eq!(cat.stdout, content);
+    let extract = run(dir, &["extract", "sample.dmg", "-o", "out"]);
+    assert!(extract.status.success(), "{extract:?}");
+    let extracted = fs::read_dir(dir.join("out/Docs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(extracted.path()).unwrap(), content);
+    assert_eq!(
+        extracted.metadata().unwrap().ino(),
+        fs::metadata(dir.join("out/link")).unwrap().ino()
+    );
+    assert_eq!(
+        fs::read_link(dir.join("out/alias")).unwrap(),
+        std::path::Path::new("Docs/Café.txt")
+    );
+}

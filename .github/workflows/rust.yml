@@ -76,7 +76,7 @@ jobs:
             async_contract:
               - 'crates/core/{hadris,hadris-io,hadris-storage,hadris-fs,hadris-macros}/**'
               - 'crates/optical/{hadris-iso,hadris-iso-raw,hadris-udf,hadris-udf-raw}/**'
-              - 'crates/block/{hadris-dmg,hadris-part,hadris-fat,hadris-fat-raw,hadris-ntfs,hadris-apfs}/**'
+              - 'crates/block/{hadris-dmg,hadris-hfsplus,hadris-part,hadris-fat,hadris-fat-raw,hadris-ntfs,hadris-apfs}/**'
               - 'crates/archive/hadris-cpio/**'
               - 'Cargo.{toml,lock}'
               - 'rust-toolchain.toml'
@@ -254,7 +254,7 @@ jobs:
       - name: Test local and Send device contracts across formats
         run: >-
           cargo test --locked --all-features
-          -p hadris-storage -p hadris-fat -p hadris-part -p hadris-ntfs -p hadris-dmg
+          -p hadris-storage -p hadris-fat -p hadris-part -p hadris-ntfs -p hadris-dmg -p hadris-hfsplus
           -p hadris-apfs -p hadris-iso -p hadris-udf -p hadris-cpio -p hadris
 
   check-features:
@@ -828,6 +828,8 @@ jobs:
         run: cargo miri test -p hadris-dmg --test read rejects_invalid_trailers_and_plists
       - name: Miri - hadris-part (on-disk layouts, CRC, UTF-16 partition names)
         run: cargo miri test -p hadris-part --lib
+      - name: Miri - HFS+ catalog records
+        run: cargo miri test -p hadris-hfsplus --test read malformed_names_geometry_extents_and_leaf_chains
       - name: Miri - hadris-apfs (layouts and record decoding)
         run: |
           cargo miri test -p hadris-apfs --lib

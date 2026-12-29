@@ -38,6 +38,7 @@ needs.
 | `detect` | Yes | `detect`, `open`, `open_partition`, `detect_partitions` and `AnyFs`; enables `fat`, `part`, `iso`, `udf` and `cpio` |
 | `tracing` | No | Function spans in every enabled format |
 | `unstable-ntfs` | No | The NTFS preview as `hadris::ntfs` |
+| `unstable-hfsplus` | No | The read-only HFS+ and HFSX preview as `hadris::hfsplus`, with mounting through `open` when `detect` is enabled |
 | `unstable-apfs` | No | The read-only APFS preview as `hadris::apfs`, and APFS mounting through `open` with `detect` |
 | `unstable-apfs-encryption` | No | APFS software unlocking; implies `unstable-apfs` |
 
@@ -45,8 +46,8 @@ The platform (`std`, `alloc`) and mode (`sync`, `async`) features are
 forwarded to every enabled crate, and `write` is forwarded to every enabled
 stable format crate.
 Everything an `unstable-*` feature adds is outside semver. The previews
-`hadris-ntfs` and `hadris-apfs` keep 3.x versions but may break in a minor
-release; depend on them directly with `~3.0`.
+`hadris-ntfs`, `hadris-apfs` and `hadris-hfsplus` keep 3.x versions but may break in a minor
+release. Pin each preview to its minor version, for example `~3.1.0` for HFS+.
 
 For allocation-free use, select a format and mode without `std` or `alloc`:
 `["sync", "iso"]` reads ISO images and `["sync", "fat"]` gives the embedded

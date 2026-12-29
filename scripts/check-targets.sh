@@ -34,6 +34,7 @@ with_alloc=(
   "hadris-fs:alloc,sync,async"
   "hadris-fat:alloc,sync,async,write"
   "hadris-part:alloc,sync,async"
+  "hadris-hfsplus:sync,async"
   "hadris-dmg:sync,async,bzip2,xz"
   "hadris-iso:alloc,sync"
   "hadris-iso:write,sync,async"

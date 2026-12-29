@@ -46,6 +46,8 @@ pub fn name(format: ImageFormat) -> String {
         ImageFormat::Mbr => "MBR partition table".into(),
         ImageFormat::Gpt => "GPT partition table".into(),
         ImageFormat::Apfs => "APFS container".into(),
+        ImageFormat::HfsPlus => "HFS+".into(),
+        ImageFormat::HfsX => "HFSX".into(),
         ImageFormat::Ntfs => "NTFS".into(),
         other => format!("{other:?}"),
     }

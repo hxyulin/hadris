@@ -28,6 +28,10 @@ pub enum ImageFormat {
     Ntfs,
     /// An APFS container, potentially holding several volumes.
     Apfs,
+    /// An HFS+ volume.
+    HfsPlus,
+    /// An HFSX volume, possibly case sensitive.
+    HfsX,
 }
 
 /// One format `detect` found, with the error its mount would give when

@@ -462,6 +462,7 @@ dependencies = [
  "hadris-fat",
  "hadris-fat-raw",
  "hadris-fs",
+ "hadris-hfsplus",
  "hadris-io",
  "hadris-iso",
  "hadris-macros",
@@ -728,6 +729,17 @@ dependencies = [
  "tempfile",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "hadris-hfsplus"
+version = "3.1.0"
+dependencies = [
+ "hadris-fs",
+ "hadris-macros",
+ "hadris-storage",
+ "icu_casemap",
+ "icu_normalizer",
 ]
 
 [[package]]

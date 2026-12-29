@@ -82,8 +82,7 @@ impl Trailer {
             return Err(ErrorKind::NotRecognized);
         }
         if be32(bytes, 4) != 4
-            || be32(bytes, 56) != 1
-            || be32(bytes, 60) != 1
+            || !matches!((be32(bytes, 56), be32(bytes, 60)), (0, 0) | (1, 1))
             || be64(bytes, 16) != 0
             || be64(bytes, 48) != 0
         {
