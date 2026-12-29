@@ -1,0 +1,37 @@
+[package]
+name = "hadris-hfsplus"
+version = "3.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Read-only HFS+ and HFSX filesystem driver for Hadris"
+readme = "README.md"
+
+[features]
+default = ["std", "sync"]
+std = ["hadris-fs/std", "hadris-storage/std", "hadris-decmpfs?/lzfse"]
+sync = ["dep:hadris-decmpfs", "hadris-fs/sync", "hadris-storage/sync", "dep:icu_casemap", "dep:icu_normalizer"]
+async = ["dep:hadris-decmpfs", "hadris-fs/async", "hadris-storage/async", "dep:icu_casemap", "dep:icu_normalizer"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+hadris-decmpfs = { workspace = true, optional = true }
+hadris-fs = { workspace = true, features = ["alloc"] }
+hadris-storage = { workspace = true, features = ["alloc"] }
+hadris-macros.workspace = true
+icu_casemap = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+
+[dev-dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+lzfse_rust = { version = "0.2" }
+hadris-fs = { workspace = true, features = ["unstable-contract"] }
+
+[lints]
+workspace = true

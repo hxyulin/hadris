@@ -1,6 +1,6 @@
 # Hadris Partition
 
-MBR, GPT and hybrid MBR partition tables on `hadris-storage` block devices.
+MBR, GPT, hybrid MBR and Apple Partition Maps on `hadris-storage` block devices.
 
 ## Overview
 
@@ -12,6 +12,9 @@ as block devices for a filesystem driver. It works on any
 - **MBR** with extended and logical partitions (EBR chains)
 - **GPT** with CRCs always checked and written, and a fallback to the backup
   copy when the primary is damaged
+- **Apple Partition Map** (read-only) with zero-based slots, including the map
+  partition. A map block must be a multiple of the device block size.
+  A partition name is available when its bytes are valid UTF-8.
 - **Hybrid MBR** that mirrors up to three GPT partitions for BIOS boot
 - **UTF-16 partition names**, edits with bounds and overlap checks, and a
   `DiskLayout` builder for whole-disk images

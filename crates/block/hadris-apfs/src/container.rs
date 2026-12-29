@@ -175,12 +175,7 @@ enum XattrData<'a> {
 }
 
 #[cfg(feature = "compression")]
-struct CompressionFork {
-    table: u64,
-    base: u64,
-    first: u64,
-    end: u64,
-}
+use hadris_decmpfs::Table as CompressionFork;
 
 #[cfg(feature = "alloc")]
 fn descriptor_ring(
@@ -1703,7 +1698,7 @@ where
             let mut decoded = alloc::vec::Vec::new();
             decoded.try_reserve_exact(size).map_err(|_| ErrorKind::LimitExceeded)?;
             decoded.resize(size, 0);
-            codec.decode(&encoded, &mut decoded)?;
+            codec.decode(&encoded, &mut decoded).map_err(|_| decmpfs::invalid())?;
             buf[..len].copy_from_slice(&decoded[offset as usize..offset as usize + len]);
             return Ok(len);
         }
@@ -1722,18 +1717,12 @@ where
             let start = chunk * CHUNK_SIZE as u64;
             let size = (header.size - start).min(CHUNK_SIZE as u64) as usize;
             let mut pair = [0; 8];
-            let step = if layout == Layout::ZlibFork { 8 } else { 4 };
-            self.read_compression_bytes(&data, fork.table + chunk * step, &mut pair).await?;
-            let first = u64::from(crate::types::le_u32(&pair, 0)?);
-            let second = u64::from(crate::types::le_u32(&pair, 4)?);
-            let from = fork.base + first;
-            let to = if layout == Layout::ZlibFork { from + second } else { second };
-            if from < fork.first || to > fork.end || to <= from || to - from > encoded.len() as u64 {
-                return Err(decmpfs::invalid().into());
-            }
-            let raw = &mut encoded[..(to - from) as usize];
-            self.read_compression_bytes(&data, from, raw).await?;
-            codec.decode(raw, &mut decoded[..size])?;
+            let at = fork.entry(chunk).map_err(|_| decmpfs::invalid())?;
+            self.read_compression_bytes(&data, at, &mut pair).await?;
+            let range = fork.range(pair).map_err(|_| decmpfs::invalid())?;
+            let raw = &mut encoded[..(range.end - range.start) as usize];
+            self.read_compression_bytes(&data, range.start, raw).await?;
+            codec.decode(raw, &mut decoded[..size]).map_err(|_| decmpfs::invalid())?;
             let within = (pos - start) as usize;
             let take = (len - written).min(size - within);
             buf[written..written + take].copy_from_slice(&decoded[within..within + take]);
@@ -1751,29 +1740,14 @@ where
         if layout == Layout::OffsetFork {
             let mut first = [0; 4];
             self.read_compression_bytes(data, 0, &mut first).await?;
-            let first = u64::from(u32::from_le_bytes(first));
-            if first < (chunks + 1) * 4 || first > size {
-                return Err(invalid().into());
-            }
-            return Ok(CompressionFork { table: 0, base: 0, first, end: size });
+            return Ok(CompressionFork::offsets(first, chunks, size).map_err(|_| invalid())?);
         }
         let mut header = [0; 16];
         self.read_compression_bytes(data, 0, &mut header).await?;
-        let offset = u64::from(u32::from_be_bytes(crate::types::take(&header, 0)?));
-        let length = u64::from(u32::from_be_bytes(crate::types::take(&header, 8)?));
-        if offset < header.len() as u64 || length < 8 || offset + length > size {
-            return Err(invalid().into());
-        }
+        let resource = hadris_decmpfs::zlib_resource(header, size).map_err(|_| invalid())?;
         let mut head = [0; 8];
-        self.read_compression_bytes(data, offset, &mut head).await?;
-        let base = offset + 4;
-        let end = base + u64::from(u32::from_be_bytes(crate::types::take(&head, 0)?));
-        let table = base + 4;
-        let first = table + chunks * 8;
-        if end > offset + length || first > end || u64::from(crate::types::le_u32(&head, 4)?) != chunks {
-            return Err(invalid().into());
-        }
-        Ok(CompressionFork { table, base, first, end })
+        self.read_compression_bytes(data, resource.start, &mut head).await?;
+        Ok(CompressionFork::zlib(resource, head, chunks).map_err(|_| invalid())?)
     }
 
     /// Returns every extent in a sealed volume's file extent tree, or none

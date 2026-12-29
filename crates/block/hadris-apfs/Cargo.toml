@@ -21,8 +21,8 @@ default = ["std", "sync"]
 std = ["alloc", "hadris-io/std", "hadris-storage/std", "hadris-fs/std", "tracing?/std"]
 alloc = ["hadris-fs/alloc", "hadris-storage/alloc", "dep:crc", "dep:icu_casemap", "dep:icu_normalizer"]
 encryption = ["alloc", "dep:aes", "dep:aes-kw", "dep:xts-mode", "dep:pbkdf2", "dep:sha2", "dep:hmac", "dep:zeroize"]
-compression = ["alloc", "dep:miniz_oxide"]
-lzfse = ["compression", "std", "dep:lzfse_rust"]
+compression = ["alloc", "dep:hadris-decmpfs"]
+lzfse = ["compression", "std", "hadris-decmpfs/lzfse"]
 write = ["alloc"]
 sync = ["hadris-io/sync", "hadris-storage/sync", "hadris-fs/sync"]
 async = ["hadris-io/async", "hadris-storage/async", "hadris-fs/async"]
@@ -44,13 +44,14 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"], opti
 sha2 = { version = "0.11", default-features = false, optional = true }
 hmac = { version = "0.13", default-features = false, optional = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }
-miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"], optional = true }
-lzfse_rust = { version = "0.2", optional = true }
+hadris-decmpfs = { workspace = true, optional = true }
 
 icu_casemap = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
 
 [dev-dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+lzfse_rust = { version = "0.2" }
 hadris-fs = { workspace = true, features = ["unstable-contract"] }
 
 [[test]]

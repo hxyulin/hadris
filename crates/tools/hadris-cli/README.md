@@ -2,7 +2,7 @@
 
 `hadris` creates, inspects, extracts and checks FAT12/16/32, exFAT,
 ISO 9660, UDF, APFS and cpio images, and ISO 9660 and UDF bridge images, with one
-binary.
+binary. The generic read commands also open HFS+ and HFSX volumes.
 
 With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installed,
 download a prebuilt binary:
@@ -34,10 +34,11 @@ cargo build --locked --release -p hadris-cli
 | `hadris fat` | `info`, `stat`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `fragmentation`, `chain` |
 | `hadris iso` | `info`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `mkisofs` |
 | `hadris udf` | `info`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `bridge`, `compare` |
+| `hadris dmg` | `info`, `verify`, `convert` (read-only UDIF input) |
 | `hadris apfs` | `info`, `ls`, `stat`, `cat`, `extract` (experimental, read-only) |
 | `hadris cpio` | `info`, `ls`, `cat`, `extract`, `create` |
 | `hadris detect` | Lists every format an image or device holds |
-| `hadris ls`, `cat`, `extract`, `stat` | Any FAT, exFAT, ISO 9660, UDF or APFS volume an image holds |
+| `hadris ls`, `cat`, `extract`, `stat` | Any FAT, exFAT, ISO 9660, UDF, APFS, HFS+ or HFSX volume an image holds |
 
 `list` is an alias of `ls` and `check` of `verify` in every format. Run
 `hadris <format> <command> --help` for the options of a command.
@@ -56,9 +57,9 @@ hadris extract disk.img -o out --partition 1
 hadris stat disk.img /docs/a.txt
 ```
 
-`--partition <slot>` selects a partition by its slot in the MBR or GPT: the
-GPT entry index, the MBR slot (0 to 3), or 4 and up for MBR logical
-partitions; Linux partition numbers are one higher. The `fat`, `iso` and
+`--partition <slot>` selects a zero-based GPT or Apple Partition Map entry,
+an MBR slot (0 to 3), or a logical MBR partition (4 and up).
+Apple Partition Map slots include the map partition itself. The `fat`, `iso` and
 `udf` commands that read an image also take `--partition`, or `--offset
 <bytes>` for a volume at a byte offset that is a multiple of the block size.
 `hadris fat` finds FAT and exFAT with `hadris detect`'s rules, and
@@ -77,6 +78,50 @@ hadris udf bridge ./root -o bridge.iso -J
 hadris udf compare bridge.iso
 hadris cpio create ./rootfs -o - > initramfs.cpio
 hadris iso extract disc.iso -p /docs -o out
+```
+
+The read commands recognize Apple UDIF disk images by their trailer,
+regardless of filename. `detect` reports the DMG and the formats inside it.
+Partition slots and byte offsets refer to the decoded disk. `dmg info`
+reports its logical size and compression methods. `dmg convert` writes
+the entire decoded disk to a raw image, including the partition table.
+
+```bash
+hadris detect disk.dmg
+hadris dmg info disk.dmg
+hadris dmg verify disk.dmg
+hadris ls disk.dmg
+hadris apfs info disk.dmg --gpt
+hadris extract disk.dmg -o files --partition 0
+hadris dmg convert disk.dmg -o disk.img
+```
+
+The CLI reads single-segment UDIF v4 images with XML block maps, including
+uncompressed, ADC, zlib, bzip2, LZFSE and XZ/LZMA2 images. Encrypted DMG
+wrappers are unsupported. The filesystem inside must be supported to list
+or extract files. HFS+ and HFSX support is read-only.
+Use `hadris ls disk.dmg`, `hadris cat disk.dmg /README` or
+`hadris extract disk.dmg -o files` directly. The reader supports file hard links
+and decodes stored, zlib, LZVN and LZFSE files compressed with `decmpfs`.
+Use `hadris cat disk.dmg /file --resource-fork > fork.bin` for the raw
+resource fork. Extraction writes the logical file contents and skips resource
+forks and extended attributes. The reader does not replay journals.
+
+`hadris dmg verify` checks recorded CRC-32 values for stored data, block
+maps and the master checksum. It does not check signatures.
+
+To run the optional installer test, save these two fixtures in a temporary
+directory outside the checkout. The test checks the DMG, lists its root,
+extracts the app and compares its Info.plist with a direct read. It never
+launches the app.
+
+| File | Installer | SHA-256 |
+|---|---|---|
+| `vlc.dmg` | [VLC 3.0.24 arm64](https://download.videolan.org/pub/videolan/vlc/3.0.24/macosx/vlc-3.0.24-arm64.dmg) | `64a89d93cdd30b0e97131743e246373db82d6826ea882d265d46d74b136da2b7` |
+| `rect.dmg` | [Rectangle 0.93](https://github.com/rxhanson/Rectangle/releases/download/v0.93/Rectangle0.93.dmg) | `848817526f3f7bd41f73cce295582523ff7bb4746ed64723575659574f298a76` |
+
+```sh
+HADRIS_INSTALLER_DIR=/path/to/fixtures cargo test --release -p hadris-cli --test dmg_cli real_app_installers -- --ignored
 ```
 
 UDF `create` and `bridge` accept writable revisions `1.02`, `1.50`, `2.00`

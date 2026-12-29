@@ -1,4 +1,4 @@
-//! MBR, GPT and hybrid partition tables on `hadris-storage` block devices.
+//! MBR, GPT, hybrid and read-only Apple partition tables on `hadris-storage` block devices.
 //!
 //! [`Disk`] holds a partition table and the boot code of block 0. It does no
 //! I/O: the mode modules (`sync`, `async_`) read it from a
@@ -37,6 +37,7 @@
 //!
 //! # Tables
 //!
+//! - [`Apm`] reads Apple Partition Maps in zero-based map order.
 //! - [`Mbr`]: four primary slots and logical partitions in a chain of
 //!   extended boot records.
 //! - [`Gpt`]: GUID partition table. Its fields are private; edits keep it
@@ -152,7 +153,7 @@ pub mod async_ {
 
 #[cfg(feature = "alloc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
-pub use disk::{Disk, PartitionTable, Partitions, Run, Runs};
+pub use disk::{Apm, Disk, PartitionTable, Partitions, Run, Runs};
 pub use error::{Detail, TableError};
 #[cfg(feature = "alloc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]

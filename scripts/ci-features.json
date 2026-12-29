@@ -113,6 +113,56 @@
   ],
   "block": [
     {
+      "crate": "hadris-decmpfs",
+      "tier": "no-std",
+      "features": ""
+    },
+    {
+      "crate": "hadris-decmpfs",
+      "tier": "std",
+      "features": "lzfse"
+    },
+    {
+      "crate": "hadris-hfsplus",
+      "tier": "header",
+      "features": ""
+    },
+    {
+      "crate": "hadris-hfsplus",
+      "tier": "no-std-sync",
+      "features": "sync"
+    },
+    {
+      "crate": "hadris-hfsplus",
+      "tier": "no-std-async",
+      "features": "async"
+    },
+    {
+      "crate": "hadris-dmg",
+      "tier": "trailer",
+      "features": ""
+    },
+    {
+      "crate": "hadris-dmg",
+      "tier": "no-std-sync",
+      "features": "sync"
+    },
+    {
+      "crate": "hadris-dmg",
+      "tier": "no-std-async",
+      "features": "async"
+    },
+    {
+      "crate": "hadris-dmg",
+      "tier": "no-std-compression",
+      "features": "sync,async,bzip2,xz"
+    },
+    {
+      "crate": "hadris-dmg",
+      "tier": "all-modes",
+      "features": "std,sync,async,bzip2,xz,lzfse"
+    },
+    {
       "crate": "hadris-part",
       "tier": "no-std-sync",
       "features": "sync"
@@ -587,6 +637,11 @@
       "crate": "hadris",
       "tier": "all-capabilities",
       "features": "std,alloc,sync,async,write,detect,part,cpio,unstable-ntfs,tracing"
+    },
+    {
+      "crate": "hadris",
+      "tier": "hfsplus-no-std",
+      "features": "sync,async,detect,unstable-hfsplus"
     },
     {
       "crate": "hadris",

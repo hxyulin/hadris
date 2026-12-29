@@ -208,6 +208,14 @@ fn descriptors_without_volumes_are_damaged_not_foreign() {
 
 #[test]
 fn partition_tables_are_listed_but_not_opened() {
+    for (kind, efi, format) in [
+        (0x83, false, ImageFormat::Mbr),
+        (0xEE, true, ImageFormat::Gpt),
+    ] {
+        let mut disk = table(&[kind], efi);
+        disk[..4].copy_from_slice(b"ER\x02\0");
+        assert_eq!(formats(disk, 512), [(format, None)]);
+    }
     assert_eq!(
         formats(table(&[0x83], false), 512),
         [(ImageFormat::Mbr, None)]
@@ -585,6 +593,15 @@ mod asynch {
         }
     }
 
+    #[cfg(feature = "unstable-hfsplus")]
+    #[test]
+    fn hfsplus_open_accepts_non_send_operation_state() {
+        block_on(check_local(
+            PollDevice(device(hfs_fixture::image(), 4096)),
+            ImageFormat::HfsPlus,
+        ));
+    }
+
     #[cfg(feature = "unstable-apfs")]
     #[test]
     fn apfs_open_accepts_non_send_operation_state() {
@@ -699,5 +716,34 @@ fn async_volume_calls_hold_the_driver_future_once() {
             size < driver + driver / 2,
             "{call}: {size}, driver {driver}"
         );
+    }
+}
+
+#[path = "../../../block/hadris-hfsplus/tests/common/mod.rs"]
+mod hfs_fixture;
+
+#[test]
+fn hfsplus_detection_and_preview_mounts() {
+    for (signature, format) in [
+        (b"H+\0\x04", ImageFormat::HfsPlus),
+        (b"HX\0\x05", ImageFormat::HfsX),
+    ] {
+        let mut bytes = hfs_fixture::image();
+        bytes[1024..1028].copy_from_slice(signature);
+        assert_eq!(formats(bytes.clone(), 4096), [(format, None)]);
+        #[cfg(feature = "unstable-hfsplus")]
+        {
+            let fs = open(device(bytes.clone(), 4096), MountOptions::new()).unwrap();
+            assert_eq!(fs.image_format(), format);
+            assert_eq!(fs.into_inner().into_inner(), bytes);
+            bytes[1064..1068].fill(0);
+            assert_eq!(
+                formats(bytes.clone(), 512),
+                [(format, Some(ErrorKind::Corrupt))]
+            );
+            assert_eq!(refusal(bytes).0, ErrorKind::Corrupt);
+        }
+        #[cfg(not(feature = "unstable-hfsplus"))]
+        assert_eq!(refusal(bytes).0, ErrorKind::NotRecognized);
     }
 }

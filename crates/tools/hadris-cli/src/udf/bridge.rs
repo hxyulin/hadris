@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use std::hash::Hasher;
 use std::path::Path;
 
+use crate::dmg::Image;
 use anyhow::{Context, Result};
 use hadris_fs::sync::FileSystem;
 use hadris_fs::{DirCursor, FileType, MountError, MountOptions, NodeId, OpenMode, Resolve};
 use hadris_iso::Namespace;
 use hadris_iso::sync::IsoFs;
-use hadris_storage::host::FileDevice;
 use hadris_udf::sync::UdfFs;
 use hadris_udf::{UdfId, UdfOptions};
 
@@ -57,11 +57,11 @@ enum Node {
 
 /// Compares the ISO 9660 and UDF trees of the bridge image at `path`.
 pub fn compare(path: &Path) -> Result<()> {
-    let mut iso = FileDevice::open(path)?;
+    let mut iso = Image::open(path)?;
     let mut view = IsoFs::mount(&mut iso, MountOptions::new())
         .map_err(MountError::into_error)
         .context("ISO namespace is not readable")?;
-    let mut udf = UdfFs::mount(FileDevice::open(path)?, MountOptions::new())
+    let mut udf = UdfFs::mount(Image::open(path)?, MountOptions::new())
         .map_err(MountError::into_error)
         .context("UDF namespace is not readable")?;
 
@@ -104,7 +104,7 @@ pub fn compare(path: &Path) -> Result<()> {
 /// directories: absent from UDF, empty in the Rock Ridge view because their
 /// children are shown in their real place, and not empty in the primary tree.
 fn relocation_dirs(
-    iso: &mut FileDevice,
+    iso: &mut Image,
     iso_nodes: &BTreeMap<String, Node>,
     udf_nodes: &BTreeMap<String, Node>,
 ) -> Result<Vec<String>> {

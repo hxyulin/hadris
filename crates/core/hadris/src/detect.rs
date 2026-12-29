@@ -20,6 +20,8 @@ pub enum ImageFormat {
     IsoUdfBridge,
     /// A cpio archive.
     Cpio(crate::cpio::Format),
+    /// An Apple Partition Map.
+    Apm,
     /// An MBR partition table.
     Mbr,
     /// A GUID partition table.
@@ -28,6 +30,10 @@ pub enum ImageFormat {
     Ntfs,
     /// An APFS container, potentially holding several volumes.
     Apfs,
+    /// An HFS+ volume.
+    HfsPlus,
+    /// An HFSX volume, possibly case sensitive.
+    HfsX,
 }
 
 /// One format `detect` found, with the error its mount would give when
@@ -94,9 +100,9 @@ impl Detection {
 #[non_exhaustive]
 pub enum Select {
     /// The partition in this table slot, as
-    /// [`Partition::slot`](crate::part::Partition::slot) numbers it: the GPT
-    /// entry index, the MBR slot (0 to 3), or 4 and up for MBR logical
-    /// partitions.
+    /// [`Partition::slot`](crate::part::Partition::slot) numbers it. Apple and
+    /// GPT entries start at zero. MBR primary slots are 0 to 3 and logical
+    /// partitions start at 4.
     Slot(usize),
     /// The GPT partition with this unique partition GUID.
     Guid(crate::part::Guid),

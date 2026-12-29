@@ -6,12 +6,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use hadris::fs::sync::FileSystem;
 use hadris::fs::{FileType, MountError, Resolve};
-use hadris::host::FileDevice;
 use hadris::sync::AnyFs;
 use hadris::{ErrorKind, ImageFormat, Select};
 
 use crate::common::{Device, Locate, format_size};
-use crate::{detect, vfs};
+use crate::{detect, dmg::Image, vfs};
 
 /// The image a generic command reads.
 #[derive(clap::Args)]
@@ -37,6 +36,9 @@ pub struct LsArgs {
 
 #[derive(clap::Args)]
 pub struct CatArgs {
+    /// Print the raw HFS+ or HFSX resource fork
+    #[arg(long)]
+    resource_fork: bool,
     #[command(flatten)]
     source: Source,
     /// File within the filesystem
@@ -73,8 +75,7 @@ fn open(source: &Source) -> Result<AnyFs<Device>> {
     let image = &source.image;
     let options = hadris::host::mount_options().read_only();
     let context = || format!("cannot mount {}", image.display());
-    let dev =
-        FileDevice::open(image).with_context(|| format!("cannot open {}", image.display()))?;
+    let dev = Image::open(image)?;
     if let Some(slot) = source.locate.partition {
         return hadris::sync::open_partition(dev, Select::Slot(slot), options)
             .map_err(MountError::into_error)
@@ -89,9 +90,12 @@ fn open(source: &Source) -> Result<AnyFs<Device>> {
     {
         bail!("{} is a cpio archive; use `hadris cpio`", image.display());
     }
-    let table = found
-        .first()
-        .is_some_and(|c| matches!(c.format(), ImageFormat::Mbr | ImageFormat::Gpt));
+    let table = found.first().is_some_and(|c| {
+        matches!(
+            c.format(),
+            ImageFormat::Apm | ImageFormat::Mbr | ImageFormat::Gpt
+        )
+    });
     if table && dev.offset() == 0 {
         return hadris::sync::open_partition(dev.into_inner(), Select::First, options)
             .map_err(MountError::into_error)
@@ -107,7 +111,29 @@ pub fn ls(args: LsArgs) -> Result<()> {
 }
 
 pub fn cat(args: CatArgs) -> Result<()> {
-    vfs::cat(&mut open(&args.source)?, &args.path)
+    let mut fs = open(&args.source)?;
+    if !args.resource_fork {
+        return vfs::cat(&mut fs, &args.path);
+    }
+    let AnyFs::HfsPlus(fs) = &mut fs else {
+        bail!("--resource-fork requires HFS+ or HFSX");
+    };
+    let node = vfs::resolve(fs, &args.path)?;
+    vfs::with_node(fs, node, |fs, node| {
+        let mut out = std::io::stdout().lock();
+        let mut offset = 0;
+        let mut buf = vec![0; 65536];
+        loop {
+            let n = fs.read_resource_fork(node, offset, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            offset += n as u64;
+        }
+        out.flush()?;
+        Ok(())
+    })
 }
 
 pub fn extract(args: ExtractArgs) -> Result<()> {
@@ -118,7 +144,7 @@ pub fn stat(args: StatArgs) -> Result<()> {
     let mut fs = open(&args.source)?;
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "Format:      {}", detect::name(fs.image_format()))?;
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 765];
     if let Some(label) = fs.label(&mut buf).context("cannot read the label")? {
         writeln!(stdout, "Label:       {label}")?;
     }

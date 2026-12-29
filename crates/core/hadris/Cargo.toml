@@ -13,15 +13,15 @@ keywords = ["filesystem", "disk-image", "fat32", "iso9660", "no-std"]
 categories = ["filesystem", "embedded", "no-std"]
 
 [package.metadata.docs.rs]
-features = ["std", "sync", "async", "write", "detect", "part", "unstable-ntfs", "unstable-apfs", "unstable-apfs-encryption", "tracing"]
+features = ["std", "sync", "async", "write", "detect", "part", "unstable-ntfs", "unstable-apfs", "unstable-apfs-encryption", "unstable-hfsplus", "tracing"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["std", "sync", "write", "fat", "iso", "cpio", "detect"]
-std = ["alloc", "hadris-io/std", "hadris-storage/std", "hadris-fs/std", "hadris-fat?/std", "hadris-part?/std", "hadris-ntfs?/std", "hadris-iso?/std", "hadris-udf?/std", "hadris-cpio?/std", "hadris-apfs?/std"]
+std = ["alloc", "hadris-io/std", "hadris-storage/std", "hadris-fs/std", "hadris-fat?/std", "hadris-part?/std", "hadris-ntfs?/std", "hadris-iso?/std", "hadris-udf?/std", "hadris-cpio?/std", "hadris-hfsplus?/std", "hadris-apfs?/std"]
 alloc = ["hadris-io/alloc", "hadris-storage/alloc", "hadris-fs/alloc", "hadris-fat?/alloc", "hadris-part?/alloc", "hadris-ntfs?/alloc", "hadris-iso?/alloc", "hadris-udf?/alloc", "hadris-cpio?/alloc", "hadris-apfs?/alloc"]
-sync = ["hadris-io/sync", "hadris-storage/sync", "hadris-fs/sync", "hadris-fat?/sync", "hadris-part?/sync", "hadris-ntfs?/sync", "hadris-iso?/sync", "hadris-udf?/sync", "hadris-cpio?/sync", "hadris-apfs?/sync", "hadris-fat-raw?/sync"]
-async = ["hadris-io/async", "hadris-storage/async", "hadris-fs/async", "hadris-fat?/async", "hadris-part?/async", "hadris-ntfs?/async", "hadris-iso?/async", "hadris-udf?/async", "hadris-cpio?/async", "hadris-apfs?/async", "hadris-fat-raw?/async"]
+sync = ["hadris-io/sync", "hadris-storage/sync", "hadris-fs/sync", "hadris-fat?/sync", "hadris-part?/sync", "hadris-ntfs?/sync", "hadris-iso?/sync", "hadris-udf?/sync", "hadris-cpio?/sync", "hadris-hfsplus?/sync", "hadris-apfs?/sync", "hadris-fat-raw?/sync"]
+async = ["hadris-io/async", "hadris-storage/async", "hadris-fs/async", "hadris-fat?/async", "hadris-part?/async", "hadris-ntfs?/async", "hadris-iso?/async", "hadris-udf?/async", "hadris-cpio?/async", "hadris-hfsplus?/async", "hadris-apfs?/async", "hadris-fat-raw?/async"]
 # The FAT, exFAT, ISO 9660, UDF (with the bridge) and cpio writers, and
 # `format` with `detect`.
 write = ["hadris-fat?/write", "hadris-iso?/write", "hadris-udf?/write", "hadris-udf?/bridge", "hadris-cpio?/write"]
@@ -36,12 +36,15 @@ cpio = ["dep:hadris-cpio"]
 detect = ["fat", "part", "iso", "udf", "cpio", "dep:hadris-fat-raw", "dep:hadris-macros"]
 # The NTFS preview. Outside semver: it may change in any release.
 unstable-ntfs = ["dep:hadris-ntfs"]
+# The read-only HFS+ and HFSX preview. Mounts index the catalog in memory.
+unstable-hfsplus = ["dep:hadris-hfsplus", "alloc"]
 # The read-only APFS preview, with `AnyFs::Apfs`, APFS mounting in `open`
 # and `open_apfs` under `detect`. Outside semver: it may change in any release.
 unstable-apfs = ["dep:hadris-apfs"]
 unstable-apfs-encryption = ["unstable-apfs", "hadris-apfs/encryption"]
 
 [dependencies]
+hadris-hfsplus = { workspace = true, optional = true }
 hadris-apfs = { workspace = true, optional = true, default-features = false }
 hadris-io = { workspace = true, default-features = false }
 hadris-storage = { workspace = true, default-features = false }

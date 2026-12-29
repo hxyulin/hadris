@@ -21,6 +21,10 @@ rust-version = "1.89.0"
 cargo-fuzz = true
 
 [dependencies]
+base64 = "0.22"
+miniz_oxide = { version = "0.9", features = ["with-alloc"] }
+hadris-dmg = { path = "../crates/block/hadris-dmg" }
+hadris-hfsplus = { path = "../crates/block/hadris-hfsplus" }
 bytemuck = "1.25.2"
 hadris = { path = "../crates/core/hadris", features = ["std", "sync", "detect", "part", "unstable-apfs", "unstable-apfs-encryption"] }
 hadris-apfs = { path = "../crates/block/hadris-apfs", features = ["std", "sync", "write", "encryption", "compression", "lzfse"] }
@@ -117,6 +121,20 @@ bench = false
 [[bin]]
 name = "detect_open"
 path = "fuzz_targets/detect_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dmg_read"
+path = "fuzz_targets/dmg_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hfsplus_read"
+path = "fuzz_targets/hfsplus_read.rs"
 test = false
 doc = false
 bench = false

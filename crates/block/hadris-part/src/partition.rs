@@ -17,6 +17,8 @@ pub enum GptCopy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TableKind {
+    /// An Apple Partition Map.
+    Apm,
     /// An MBR, possibly with logical partitions.
     Mbr,
     /// A GPT behind a protective MBR.
@@ -29,6 +31,8 @@ pub enum TableKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PartitionKind {
+    /// The raw, NUL-padded Apple partition type.
+    Apm([u8; 32]),
     /// An MBR type code.
     Mbr(MbrType),
     /// A GPT partition type GUID.
@@ -47,7 +51,7 @@ impl From<Guid> for PartitionKind {
     }
 }
 
-/// Flags of a partition that both tables can express, at least in part.
+/// MBR and GPT partition flags. Apple partitions return an empty set.
 ///
 /// An MBR stores only [`BOOTABLE`](Self::BOOTABLE), as the active flag.
 /// A GPT stores all three in attribute bits 2, 0 and 1.
@@ -231,6 +235,31 @@ pub struct Partition {
 }
 
 impl Partition {
+    #[cfg(any(feature = "sync", feature = "async"))]
+    pub(crate) fn from_apm(
+        slot: usize,
+        start: u64,
+        len: u64,
+        block_size: BlockSize,
+        record: &[u8],
+    ) -> Self {
+        let text = record[16..48].split(|&c| c == 0).next().unwrap_or_default();
+        let name = core::str::from_utf8(text)
+            .ok()
+            .and_then(|s| PartitionName::new(s).ok());
+        Self {
+            slot,
+            start,
+            len,
+            block_size,
+            name,
+            kind: PartitionKind::Apm(record[48..80].try_into().expect("fixed-size type")),
+            flags: PartitionFlags::empty(),
+            attributes: 0,
+            unique_guid: None,
+        }
+    }
+
     pub(crate) fn from_mbr(
         index: usize,
         start: u64,
@@ -264,7 +293,7 @@ impl Partition {
         }
     }
 
-    /// The zero-based slot of the entry in its table: the GPT entry index, the
+    /// The zero-based slot of the entry in its table: the APM or GPT entry index, the
     /// MBR slot (0 to 3), or 4 and up for MBR logical partitions in chain
     /// order. Linux partition numbers are one higher. The `Gpt` and `Mbr` edit
     /// methods and [`Disk::partition`](crate::Disk::partition) take this slot.
@@ -313,7 +342,7 @@ impl Partition {
     }
 
     /// All 64 GPT attribute bits, including type-specific bits 48 to 63; 0
-    /// for MBR partitions.
+    /// for MBR and Apple partitions.
     pub const fn attributes(&self) -> u64 {
         self.attributes
     }
@@ -323,7 +352,7 @@ impl Partition {
         self.unique_guid
     }
 
-    /// The partition name, for GPT partitions.
+    /// The GPT partition name or a UTF-8 Apple partition name.
     pub const fn name(&self) -> Option<&PartitionName> {
         self.name.as_ref()
     }

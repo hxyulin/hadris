@@ -19,6 +19,8 @@ use hadris_fat_raw::io::BlockBuf;
 use super::ApfsContainer;
 #[cfg(all(feature = "alloc", feature = "unstable-apfs"))]
 use super::ApfsFs;
+#[cfg(feature = "unstable-hfsplus")]
+use super::HfsPlusFs;
 use super::{BlockDevice, IsoFs, UdfFs, exio, rawio};
 #[cfg(feature = "alloc")]
 use super::{ExFatFs, FatFs, FileSystem, part_open, part_read};
@@ -42,6 +44,8 @@ macro_rules! each {
             AnyFs::Udf($fs) => $e,
             #[cfg(feature = "unstable-apfs")]
             AnyFs::Apfs($fs) => $e,
+            #[cfg(feature = "unstable-hfsplus")]
+            AnyFs::HfsPlus($fs) => $e,
         }
     };
 }
@@ -98,9 +102,11 @@ fn damage<T, E>(result: FsResult<T, E>) -> FsResult<Option<hadris_fs::Error<core
 
 /// Finds what `dev` holds: the ISO 9660 and UDF recognition area from
 /// byte 32768, then the first sector for NTFS, exFAT, FAT, a partition
-/// table, an APFS container or a cpio archive. It reads a few blocks, never writes and does
+/// table, an APFS container or a cpio archive, and the HFS+ or HFSX
+/// volume header at byte 1024. It reads a few blocks, never writes and does
 /// not allocate. An APFS container's damage is checked only with
-/// `unstable-apfs`; without it, APFS is listed from its signature alone.
+/// `unstable-apfs`. HFS+ and HFSX header checks require `unstable-hfsplus`.
+/// Without the corresponding feature, detection uses the signature alone.
 ///
 /// A format whose signature is present is listed with the error its mount
 /// would give when its first structures are damaged, with kind
@@ -154,6 +160,9 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
     if !read_at(dev, &mut buf, 0, &mut sector).await? {
         return Ok(found);
     }
+    let apple_unit = u16::from_be_bytes([sector[2], sector[3]]);
+    let apple_descriptor = &sector[..2] == b"ER" && apple_unit >= 512 && apple_unit.is_power_of_two();
+    let mut map_signature = [0; 2];
     let signed = sector[510..512] == [0x55, 0xAA];
     let Some(mut raw) = BlockBuf::<[u8; MAX_BLOCK]>::new(block) else {
         return Ok(found);
@@ -168,6 +177,11 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
         found.push(ImageFormat::Ntfs, None);
     } else if signed && &sector[3..11] == b"EXFAT   " {
         found.push(ImageFormat::ExFat, damage(exio::read_boot(&mut &mut *dev, &mut raw).await)?);
+    } else if apple_descriptor
+        && read_at(dev, &mut buf, u64::from(apple_unit), &mut map_signature).await?
+        && &map_signature == b"PM"
+    {
+        found.push(ImageFormat::Apm, None);
     } else if let Some(table) = partition_table(&sector) {
         let gpt = match table {
             Table::Mbr => false,
@@ -183,12 +197,27 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
         if table != Table::Gpt {
             found.push(ImageFormat::Mbr, None);
         }
+    } else if apple_descriptor {
+        found.push(ImageFormat::Apm, Some(ErrorKind::Corrupt.into()));
     } else if let Some(kind) = fat_kind(&sector) {
         let geo = rawio::read_geometry(&mut &mut *dev, &mut raw).await;
         let kind = geo.as_ref().map_or(kind, |geo| geo.kind());
         found.push(ImageFormat::Fat(kind), damage(geo)?);
     } else if let Some(format) = cpio_format(&sector) {
         found.push(ImageFormat::Cpio(format), None);
+    } else if read_at(dev, &mut buf, 1024, &mut sector).await? {
+        let format = match &sector[..2] {
+            b"H+" => ImageFormat::HfsPlus,
+            b"HX" => ImageFormat::HfsX,
+            _ => return Ok(found),
+        };
+        #[cfg(feature = "unstable-hfsplus")]
+        let damage = hadris_hfsplus::check_header(
+            &sector, dev.block_count().saturating_mul(block as u64)
+        ).err().map(Into::into);
+        #[cfg(not(feature = "unstable-hfsplus"))]
+        let damage = None;
+        found.push(format, damage);
     }
     Ok(found)
 }
@@ -197,7 +226,8 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
 /// `FileSystem` by delegation; format extras are reached by `match`.
 ///
 /// Preview formats join only behind their `unstable-*` feature, outside
-/// semver: `Apfs` exists only with `unstable-apfs`. NTFS has no variant;
+/// semver. `Apfs` requires `unstable-apfs` and `HfsPlus` requires
+/// `unstable-hfsplus`. NTFS has no variant;
 /// `open` fails on it with `NotRecognized`, and `hadris::ntfs` (with
 /// `unstable-ntfs`) mounts it directly.
 #[cfg(feature = "alloc")]
@@ -219,6 +249,9 @@ pub enum AnyFs<D> {
     #[cfg(feature = "unstable-apfs")]
     #[cfg_attr(docsrs, doc(cfg(feature = "unstable-apfs")))]
     Apfs(ApfsFs<D>),
+    /// A read-only HFS+ or HFSX volume.
+    #[cfg(feature = "unstable-hfsplus")]
+    HfsPlus(HfsPlusFs<D>),
 }
 
 #[cfg(feature = "alloc")]
@@ -248,6 +281,8 @@ impl<D: BlockDevice> AnyFs<D> {
             Self::Udf(_) => ImageFormat::Udf,
             #[cfg(feature = "unstable-apfs")]
             Self::Apfs(_) => ImageFormat::Apfs,
+            #[cfg(feature = "unstable-hfsplus")]
+            Self::HfsPlus(fs) => if fs.is_hfsx() { ImageFormat::HfsX } else { ImageFormat::HfsPlus },
         }
     }
 
@@ -255,11 +290,11 @@ impl<D: BlockDevice> AnyFs<D> {
     /// `out` with the byte runs that hold its data from file offset `from`
     /// on, and returns how many it filled. Call again from the end of the
     /// last run for more; 0 means there are none. Fails with
-    /// [`ErrorKind::Unsupported`] on APFS.
+    /// [`ErrorKind::Unsupported`] on APFS, HFS+ and HFSX.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Unsupported`] for APFS, or the selected driver's
+    /// Returns [`ErrorKind::Unsupported`] for APFS, HFS+ and HFSX, or the selected driver's
     /// node validation, extent decoding and device errors.
     pub async fn extents(&mut self, node: NodeId, from: u64, out: &mut [Extent]) -> FsResult<usize, D::Error> {
         match self {
@@ -269,17 +304,19 @@ impl<D: BlockDevice> AnyFs<D> {
             Self::Udf(fs) => fs.extents(node, from, out).await,
             #[cfg(feature = "unstable-apfs")]
             Self::Apfs(_) => Err(ErrorKind::Unsupported.into()),
+            #[cfg(feature = "unstable-hfsplus")]
+            Self::HfsPlus(_) => Err(ErrorKind::Unsupported.into()),
         }
     }
 
     /// The volume serial number: the boot sector's on FAT and exFAT, and on
     /// UDF the serial the volume set identifier starts with. `None` when the
     /// volume records none. Fails with [`ErrorKind::Unsupported`] on ISO
-    /// 9660 and APFS, which have no serial number.
+    /// 9660, APFS, HFS+ and HFSX.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Unsupported`] for ISO 9660 and APFS.
+    /// Returns [`ErrorKind::Unsupported`] for ISO 9660, APFS, HFS+ and HFSX.
     pub fn volume_serial(&self) -> FsResult<Option<u64>, D::Error> {
         match self {
             Self::Fat(fs) => Ok(fs.info().volume_serial().map(u64::from)),
@@ -288,6 +325,8 @@ impl<D: BlockDevice> AnyFs<D> {
             Self::Iso(_) => Err(ErrorKind::Unsupported.into()),
             #[cfg(feature = "unstable-apfs")]
             Self::Apfs(_) => Err(ErrorKind::Unsupported.into()),
+            #[cfg(feature = "unstable-hfsplus")]
+            Self::HfsPlus(_) => Err(ErrorKind::Unsupported.into()),
         }
     }
 
@@ -295,12 +334,12 @@ impl<D: BlockDevice> AnyFs<D> {
     /// own `set_label`. Fails with the error of the format's label type
     /// when `label` does not fit it, with [`ErrorKind::ReadOnly`] on a
     /// read-only mount, and with [`ErrorKind::Unsupported`] on ISO 9660,
-    /// UDF and APFS.
+    /// UDF, APFS, HFS+ and HFSX.
     ///
     /// # Errors
     ///
     /// Returns label validation errors, [`ErrorKind::ReadOnly`] on a read-only
-    /// mount, or [`ErrorKind::Unsupported`] for ISO 9660, UDF and APFS.
+    /// mount, or [`ErrorKind::Unsupported`] for ISO 9660, UDF, APFS, HFS+ and HFSX.
     /// Filesystem and device errors propagate; a failure may leave partial writes.
     pub async fn set_label(&mut self, label: Option<&str>) -> FsResult<(), D::Error> {
         match self {
@@ -315,6 +354,8 @@ impl<D: BlockDevice> AnyFs<D> {
             Self::Iso(_) | Self::Udf(_) => Err(ErrorKind::Unsupported.into()),
             #[cfg(feature = "unstable-apfs")]
             Self::Apfs(_) => Err(ErrorKind::Unsupported.into()),
+            #[cfg(feature = "unstable-hfsplus")]
+            Self::HfsPlus(_) => Err(ErrorKind::Unsupported.into()),
         }
     }
 }
@@ -331,7 +372,7 @@ impl<D: BlockDevice> AnyFs<D> {
 /// 3.0. With `unstable-apfs`, APFS mounts a container's sole volume, and
 /// containers with multiple volumes require explicit selection with
 /// `open_apfs` instead; without it, an APFS container fails with message
-/// `"apfs"`.
+/// `"apfs"`. HFS+ and HFSX volumes mount read-only with `unstable-hfsplus`.
 /// The [`MountError`] gives `dev` back.
 ///
 /// # Errors
@@ -362,11 +403,18 @@ pub async fn open<D: BlockDevice>(mut dev: D, options: MountOptions) -> Result<A
                 other.get_or_insert("an APFS container needs the unstable-apfs feature");
                 continue;
             }
+            #[cfg(feature = "unstable-hfsplus")]
+            ImageFormat::HfsPlus | ImageFormat::HfsX => HfsPlusFs::mount(dev, options.clone()).await.map(AnyFs::HfsPlus),
+            #[cfg(not(feature = "unstable-hfsplus"))]
+            ImageFormat::HfsPlus | ImageFormat::HfsX => {
+                other.get_or_insert("an HFS+ or HFSX volume needs the unstable-hfsplus feature");
+                continue;
+            }
             ImageFormat::Ntfs => {
                 other.get_or_insert("an NTFS volume, which is not mounted here");
                 continue;
             }
-            ImageFormat::Mbr | ImageFormat::Gpt => {
+            ImageFormat::Apm | ImageFormat::Mbr | ImageFormat::Gpt => {
                 other.get_or_insert("a partition table, not a filesystem");
                 continue;
             }

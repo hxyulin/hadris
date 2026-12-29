@@ -35,6 +35,9 @@ The [migration guide](docs/hadris-3.0.0-migration.md) covers the API and CLI cha
 | UDF | Mastered volumes | Image authoring and ISO/UDF bridges | [hadris-udf](crates/optical/hadris-udf) |
 | CPIO | newc, CRC, odc and old binary archives | Streaming newc, CRC and odc writers | [hadris-cpio](crates/archive/hadris-cpio) |
 | MBR and GPT | Partition tables and recovery copies | Partition tables and whole-disk layouts | [hadris-part](crates/block/hadris-part) |
+| Apple Partition Map | Partition entries and volume selection | Read-only | [hadris-part](crates/block/hadris-part) |
+| DMG | UDIF sectors, compression and CRC-32 verification | Read-only | [hadris-dmg](crates/block/hadris-dmg) |
+| HFS+ and HFSX | Preview reader with resource forks and decmpfs | Read-only | [hadris-hfsplus](crates/block/hadris-hfsplus) |
 | NTFS and APFS | Preview readers | APFS only, experimental behind `write` | [hadris-ntfs](crates/block/hadris-ntfs), [hadris-apfs](crates/block/hadris-apfs) |
 
 ## Quickstart
@@ -64,7 +67,7 @@ hadris iso create ./files -o image.iso --joliet --rock-ridge
 hadris iso extract image.iso -o extracted
 ```
 
-The `hadris` command has `fat`, `iso`, `udf`, `cpio`, `apfs` and `detect`
+The `hadris` command has `fat`, `iso`, `udf`, `cpio`, `apfs`, `dmg` and `detect`
 subcommands, and `ls`, `cat`, `extract` and `stat` for any filesystem it
 detects, on a whole image or one partition. `fat` handles FAT and exFAT;
 `udf bridge` authors hybrid optical images. Image creation refuses an existing output unless `--force` is supplied;
@@ -142,6 +145,8 @@ independent raw-image oracles and external implementations, including mtools,
 dosfstools, xorriso, libarchive, udftools and native OS readers. See the
 [FAT](docs/compliance/hadris-fat.md), [ISO](docs/compliance/hadris-iso.md) and
 [UDF](docs/compliance/hadris-udf.md) profiles for results and coverage boundaries.
+
+The HFS+ and HFSX preview uses `unstable-hfsplus` with `detect`. It can change in a minor release.
 
 NTFS and APFS remain previews: `hadris-ntfs` and `hadris-apfs` carry 3.x
 versions but are outside the 3.x stability promise, and may break in a

@@ -644,3 +644,77 @@ fn a_backup_whose_primary_array_cannot_fit_is_not_used() {
     let err = read(&mut device(image)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Corrupt);
 }
+
+#[test]
+fn apple_map_uses_device_units_and_rejects_bad_ranges() {
+    use hadris_part::sync;
+    use hadris_storage::{BlockIndex, sync::BlockDevice};
+    let mut image = vec![0; 8192];
+    image[..4].copy_from_slice(b"ER\x08\0");
+    let entry = &mut image[2048..2560];
+    entry[..2].copy_from_slice(b"PM");
+    entry[4..8].copy_from_slice(&1u32.to_be_bytes());
+    entry[8..12].copy_from_slice(&2u32.to_be_bytes());
+    entry[12..16].copy_from_slice(&2u32.to_be_bytes());
+    entry[16..20].copy_from_slice(b"Test");
+    entry[48..57].copy_from_slice(b"Apple_HFS");
+    image[4096] = 42;
+    let mut dev = MemDevice::new(image, BlockSize::new(512).unwrap());
+    let disk = sync::read(&mut dev).unwrap();
+    assert_eq!(disk.table().kind(), TableKind::Apm);
+    assert_eq!(&disk.bootstrap()[..4], b"ER\x08\0");
+    let part = disk.partition(0).unwrap();
+    assert_eq!((part.start(), part.len()), (8, 8));
+    assert_eq!(part.name().unwrap().to_string(), "Test");
+    assert!(matches!(part.kind(), PartitionKind::Apm(t) if &t[..9] == b"Apple_HFS"));
+    let mut buf = [0; 512];
+    sync::open(&mut dev, &part)
+        .unwrap()
+        .read_blocks(BlockIndex::new(0), &mut buf)
+        .unwrap();
+    assert_eq!(buf[0], 42);
+    assert_eq!(
+        sync::scan(&mut dev, |p| {
+            assert_eq!(p, part);
+            core::ops::ControlFlow::Continue(())
+        })
+        .unwrap(),
+        TableKind::Apm
+    );
+    assert_eq!(
+        sync::write(&mut dev, &disk).unwrap_err().kind(),
+        ErrorKind::ReadOnly
+    );
+    dev.get_mut()[2048 + 16] = 0xff;
+    assert_eq!(
+        sync::read(&mut dev).unwrap().partition(0).unwrap().name(),
+        None
+    );
+    for at in [0, 4, 8, 12] {
+        dev.get_mut()[2048 + at] ^= 0xff;
+        assert!(sync::read(&mut dev).is_err());
+        dev.get_mut()[2048 + at] ^= 0xff;
+    }
+}
+
+#[test]
+fn apple_descriptor_in_boot_code_preserves_mbr_and_gpt() {
+    for (mut dev, expected) in [
+        (device(ebr_image()), TableKind::Mbr),
+        (gpt_disk(8192), TableKind::Gpt),
+    ] {
+        let parts = read(&mut dev).unwrap().partitions().collect::<Vec<_>>();
+        dev.get_mut()[..4].copy_from_slice(b"ER\x02\0");
+        let disk = read(&mut dev).unwrap();
+        assert_eq!(disk.table().kind(), expected);
+        assert_eq!(disk.partitions().collect::<Vec<_>>(), parts);
+        let mut visited = Vec::new();
+        let kind = scan(&mut dev, |part| {
+            visited.push(part);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(kind, expected);
+        assert_eq!(visited, parts);
+    }
+}

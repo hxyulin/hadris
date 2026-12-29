@@ -6,14 +6,13 @@ use hadris::apfs::VolumeSelector;
 use hadris::apfs::sync::{ApfsFs, Container};
 use hadris::fs::sync::{FileSystem, Volume, read_tree};
 use hadris::fs::{DirCursor, MountOptions, OpenMode, Resolve, host};
-use hadris::io::StdIo;
-use hadris::storage::sync::StreamDevice;
-use hadris::storage::{BlockSize, Partition, ReadOnly};
+use hadris::host::FileDevice;
+use hadris::storage::sync::BlockDevice;
+use hadris::storage::{BlockSize, Partition};
 
-use crate::common::print_warnings;
+use crate::common::{Device, print_warnings};
+use crate::dmg::Image;
 use crate::vfs::{find_entry, is_plain_name, read_open_file};
-
-type Device = Partition<StreamDevice<ReadOnly<StdIo<std::fs::File>>>>;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -87,14 +86,13 @@ fn open_device(args: &ImageArgs) -> Result<Device> {
     if args.sector_size > 4096 || 4096 % args.sector_size != 0 {
         bail!("sector size must divide 4096 and be at most 4096 bytes");
     }
-    let file = std::fs::File::open(&args.image)
+    let file = FileDevice::open_with_block_size(&args.image, block_size)
         .with_context(|| format!("cannot open {}", args.image.display()))?;
-    let len = hadris::storage::host::file_len(&file)?;
-    let mut device = StreamDevice::with_block_count(
-        ReadOnly::new(StdIo::new(file)),
-        block_size,
-        len / u64::from(args.sector_size),
-    );
+    let mut device = Image::from_device(file)?;
+    if device.block_size() != block_size {
+        bail!("DMG images require 512-byte sectors");
+    }
+    let len = device.block_count() * u64::from(args.sector_size);
     if args.gpt || args.partition.is_some() {
         let disk = hadris::part::sync::read(&mut device).context("cannot read partition table")?;
         let mut matches = disk.partitions().filter(|part| match args.partition {

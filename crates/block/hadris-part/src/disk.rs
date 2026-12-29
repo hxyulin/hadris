@@ -13,10 +13,20 @@ use crate::{Gpt, GptCopy, Hybrid, Mbr, MbrType, Partition, TableKind};
 /// The boot code before the disk signature in block 0.
 const BOOT_CODE_LEN: usize = 440;
 
+/// A read-only Apple Partition Map with offsets in device blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Apm {
+    pub(crate) size: BlockSize,
+    pub(crate) blocks: u64,
+    pub(crate) entries: Vec<Partition>,
+}
+
 /// The partition table of a disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PartitionTable {
+    /// A read-only Apple Partition Map.
+    Apm(Apm),
     /// An MBR, possibly with logical partitions.
     Mbr(Mbr),
     /// A GPT behind a protective MBR.
@@ -29,6 +39,7 @@ impl PartitionTable {
     /// Which kind of table this is.
     pub const fn kind(&self) -> TableKind {
         match self {
+            Self::Apm(_) => TableKind::Apm,
             Self::Mbr(_) => TableKind::Mbr,
             Self::Gpt(_) => TableKind::Gpt,
             Self::Hybrid(_) => TableKind::Hybrid,
@@ -38,6 +49,7 @@ impl PartitionTable {
     /// The disk's block size.
     pub const fn block_size(&self) -> BlockSize {
         match self {
+            Self::Apm(map) => map.size,
             Self::Mbr(mbr) => mbr.block_size(),
             Self::Gpt(gpt) => gpt.block_size(),
             Self::Hybrid(hybrid) => hybrid.gpt().block_size(),
@@ -47,16 +59,21 @@ impl PartitionTable {
     /// The number of blocks of the disk.
     pub const fn block_count(&self) -> u64 {
         match self {
+            Self::Apm(map) => map.blocks,
             Self::Mbr(mbr) => mbr.block_count(),
             Self::Gpt(gpt) => gpt.block_count(),
             Self::Hybrid(hybrid) => hybrid.gpt().block_count(),
         }
     }
 
-    /// The partitions: MBR primaries and logicals, or the GPT entries of a
-    /// GPT or hybrid table.
+    /// Entries in table order, including MBR logical partitions. Hybrid tables
+    /// expose their GPT entries.
     pub fn partitions(&self) -> Partitions<'_> {
         match self {
+            Self::Apm(map) => Partitions {
+                inner: Inner::Apm(&map.entries),
+                next: 0,
+            },
             Self::Mbr(mbr) => mbr.partitions(),
             Self::Gpt(gpt) => gpt.partitions(),
             Self::Hybrid(hybrid) => hybrid.partitions(),
@@ -200,6 +217,7 @@ impl Disk {
     }
 
     /// The bytes the table occupies on disk, as runs of whole blocks.
+    /// Read-only Apple partition maps yield no writable runs.
     ///
     /// A corrupt image can read as an MBR whose logical partition no
     /// extended boot record can express; the record fields are then
@@ -220,6 +238,11 @@ impl Disk {
             out
         };
         let (gpt, entries) = match &self.table {
+            PartitionTable::Apm(_) => {
+                return Runs {
+                    inner: runs.into_iter(),
+                };
+            }
             PartitionTable::Mbr(mbr) => {
                 mbr.visit_ebrs(|lba, record| {
                     runs.push(Run::owned(lba, padded(bytemuck::bytes_of(&record))));
@@ -324,6 +347,7 @@ pub struct Partitions<'a> {
 
 #[derive(Debug, Clone)]
 enum Inner<'a> {
+    Apm(&'a [Partition]),
     Mbr(&'a Mbr),
     Gpt(&'a Gpt),
 }
@@ -349,6 +373,7 @@ impl Iterator for Partitions<'_> {
 
     fn next(&mut self) -> Option<Partition> {
         let end = match self.inner {
+            Inner::Apm(entries) => entries.len(),
             Inner::Mbr(mbr) => FIRST_LOGICAL + mbr.logical_count(),
             Inner::Gpt(gpt) => gpt.entry_count(),
         };
@@ -356,6 +381,7 @@ impl Iterator for Partitions<'_> {
             let index = self.next;
             self.next += 1;
             let partition = match self.inner {
+                Inner::Apm(entries) => Some(entries[index]),
                 Inner::Mbr(mbr) => mbr.entry(index).filter(|partition| {
                     index >= FIRST_LOGICAL
                         || !matches!(partition.kind(), crate::PartitionKind::Mbr(k) if k.is_extended())
