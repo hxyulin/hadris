@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(feature = "lzfse")]
 extern crate std;
@@ -254,3 +255,7 @@ mod tests {
         assert_eq!(table.range([16, 0, 0, 0, 24, 0, 0, 0]).unwrap(), 16..24);
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -19,6 +19,18 @@ mod sync {
     use hadris_hfsplus::sync::HfsPlusFs;
 
     #[test]
+    fn maximum_utf8_label() {
+        let label = "界".repeat(255);
+        let bytes = common::labeled(&label);
+        let mut fs = HfsPlusFs::mount(device(&bytes), MountOptions::new()).unwrap();
+        assert_eq!(fs.label(&mut [0; 765]).unwrap(), Some(label.as_str()));
+        assert_eq!(
+            fs.label(&mut [0; 764]).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
+
+    #[test]
     fn fragmented_file_and_links() {
         let bytes = common::image();
         let mut fs = HfsPlusFs::mount(device(&bytes), MountOptions::new()).unwrap();
@@ -118,7 +130,7 @@ fn async_file_read_is_send() {
 #[cfg(feature = "sync")]
 #[test]
 fn compression_and_raw_resource_forks() {
-    use hadris_fs::{ErrorKind, sync::FileSystem};
+    use hadris_fs::{ErrorKind, OpenMode, sync::FileSystem};
     use hadris_hfsplus::sync::HfsPlusFs;
     use miniz_oxide::deflate::compress_to_vec_zlib;
     let raw = b"hello";
@@ -138,6 +150,7 @@ fn compression_and_raw_resource_forks() {
         let mut fs = HfsPlusFs::mount(device(&image), MountOptions::new()).unwrap();
         let file = fs.lookup(fs.root(), Name::new("file")).unwrap();
         assert_eq!(fs.stat(file).unwrap().len(), 5);
+        assert_eq!(fs.stat(file).unwrap().allocated(), 512);
         let mut out = [0; 8];
         assert_eq!(fs.read(file, 1, &mut out).unwrap(), 4);
         assert_eq!(&out[..4], b"ello");
@@ -148,6 +161,14 @@ fn compression_and_raw_resource_forks() {
     let image = common::compressed(99, 123, &[], b"raw");
     let mut fs = HfsPlusFs::mount(device(&image), MountOptions::new()).unwrap();
     let file = fs.lookup(fs.root(), Name::new("file")).unwrap();
+    assert_eq!(
+        fs.open(file, OpenMode::Read).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        fs.open(file, OpenMode::Write).unwrap_err().kind(),
+        ErrorKind::ReadOnly
+    );
     let mut buf = [0; 3];
     assert_eq!(
         fs.read(file, 0, &mut buf).unwrap_err().kind(),

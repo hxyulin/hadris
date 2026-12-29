@@ -22,6 +22,7 @@ enum Command {
     /// Show the logical size and compression methods
     Info { image: PathBuf },
     /// Verify the recorded UDIF CRC-32 checksums
+    #[command(alias = "check")]
     Verify { image: PathBuf },
     /// Decode the whole disk to a raw image, preserving all partitions
     Convert {
@@ -100,10 +101,13 @@ impl Image {
     pub fn from_device(mut dev: FileDevice) -> Result<Self> {
         let meta = dev.get_ref().metadata()?;
         if meta.is_file() && meta.len() >= 512 {
-            let mut magic = [0; 4];
+            let mut header = [0; 12];
             dev.get_mut().seek(SeekFrom::End(-512))?;
-            dev.get_mut().read_exact(&mut magic)?;
-            if &magic == b"koly" {
+            dev.get_mut().read_exact(&mut header)?;
+            if &header[..4] == b"koly"
+                && header[4..8] != [0; 4]
+                && header[8..] == 512u32.to_be_bytes()
+            {
                 let source =
                     FileDevice::with_block_size(dev.into_inner(), BlockSize::new(1).unwrap())?;
                 return hadris_dmg::sync::open(source)

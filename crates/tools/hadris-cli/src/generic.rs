@@ -144,7 +144,7 @@ pub fn stat(args: StatArgs) -> Result<()> {
     let mut fs = open(&args.source)?;
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "Format:      {}", detect::name(fs.image_format()))?;
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 765];
     if let Some(label) = fs.label(&mut buf).context("cannot read the label")? {
         writeln!(stdout, "Label:       {label}")?;
     }

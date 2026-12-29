@@ -696,3 +696,25 @@ fn apple_map_uses_device_units_and_rejects_bad_ranges() {
         dev.get_mut()[2048 + at] ^= 0xff;
     }
 }
+
+#[test]
+fn apple_descriptor_in_boot_code_preserves_mbr_and_gpt() {
+    for (mut dev, expected) in [
+        (device(ebr_image()), TableKind::Mbr),
+        (gpt_disk(8192), TableKind::Gpt),
+    ] {
+        let parts = read(&mut dev).unwrap().partitions().collect::<Vec<_>>();
+        dev.get_mut()[..4].copy_from_slice(b"ER\x02\0");
+        let disk = read(&mut dev).unwrap();
+        assert_eq!(disk.table().kind(), expected);
+        assert_eq!(disk.partitions().collect::<Vec<_>>(), parts);
+        let mut visited = Vec::new();
+        let kind = scan(&mut dev, |part| {
+            visited.push(part);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(kind, expected);
+        assert_eq!(visited, parts);
+    }
+}

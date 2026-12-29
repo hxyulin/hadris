@@ -414,9 +414,14 @@ impl<D: BlockDevice> FileSystem for HfsPlusFs<D> {
         Ok(out)
     }
     async fn open(&mut self, node: NodeId, mode: OpenMode) -> FsResult<(), D::Error> {
-        self.catalog.data(node, false)?;
+        let entry = self.catalog.data(node, false)?;
         match mode {
-            OpenMode::Read => Ok(()),
+            OpenMode::Read => {
+                if entry.compressed {
+                    entry.compression.as_ref().ok_or(ErrorKind::Unsupported)?.encoding()?;
+                }
+                Ok(())
+            }
             OpenMode::Write => Err(ErrorKind::ReadOnly.into()),
             _ => Err(ErrorKind::Unsupported.into()),
         }
@@ -432,7 +437,8 @@ impl<D: BlockDevice> FileSystem for HfsPlusFs<D> {
     ) -> FsResult<usize, D::Error> {
         let entry = self.catalog.data(node, false)?;
         let fork = &entry.data;
-        if let Some(compression) = &entry.compression {
+        if entry.compressed {
+            let compression = entry.compression.as_ref().ok_or(ErrorKind::Unsupported)?;
             return compressed_read(
                 &mut self.dev,
                 &self.catalog.attributes,

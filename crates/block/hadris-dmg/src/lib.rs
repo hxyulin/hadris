@@ -142,6 +142,7 @@ impl Trailer {
 }
 
 #[cfg(feature = "sync")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sync")))]
 pub mod sync {
     //! Blocking disk image access.
     use hadris_storage::sync::BlockDevice;
@@ -152,6 +153,7 @@ pub mod sync {
 }
 
 #[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub mod async_ {
     //! Asynchronous disk image access.
     pub use crate::device::ReadState;
@@ -161,3 +163,7 @@ pub mod async_ {
     }
     include!("open.rs");
 }
+
+#[cfg(all(doctest, feature = "std", feature = "sync"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

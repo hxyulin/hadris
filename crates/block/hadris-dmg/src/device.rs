@@ -16,7 +16,6 @@ pub struct Dmg<D> {
     pub(crate) trailer: Trailer,
     pub(crate) chunks: Vec<Chunk>,
     pub(crate) checks: Vec<(u64, u64, crate::Checksum)>,
-    compressed: Vec<u8>,
     decoded: Vec<u8>,
     pub(crate) cached: Option<usize>,
 }
@@ -32,7 +31,6 @@ impl<D> Dmg<D> {
             trailer,
             chunks: map.chunks,
             checks: map.checks,
-            compressed: Vec::new(),
             decoded: Vec::new(),
             cached: None,
         }
@@ -63,6 +61,7 @@ impl<D: ErrorType> Dmg<D> {
         first: BlockIndex,
         buf: &mut [u8],
         done: &mut usize,
+        compressed: &mut Vec<u8>,
         mut read: impl FnMut(&mut D, BlockIndex, &mut [u8]) -> Poll<Result<(), Error<D::Error>>>,
     ) -> Poll<Result<(), Error<D::Error>>> {
         if *done > buf.len()
@@ -101,17 +100,15 @@ impl<D: ErrorType> Dmg<D> {
                     offset: pos,
                     len,
                 } => {
-                    if self.cached != Some(index) {
-                        self.compressed.resize(len, 0);
-                        ready!(read(
-                            &mut self.source,
-                            BlockIndex::new(pos),
-                            &mut self.compressed
-                        ))?;
+                    // A pending source read must finish even if another read filled the cache.
+                    if !compressed.is_empty() || self.cached != Some(index) {
+                        compressed.resize(len, 0);
+                        ready!(read(&mut self.source, BlockIndex::new(pos), compressed))?;
                         self.cached = None;
                         self.decoded
                             .resize(((chunk.end - chunk.first) * SECTOR) as usize, 0);
-                        codec.decode(&self.compressed, &mut self.decoded)?;
+                        codec.decode(compressed, &mut self.decoded)?;
+                        compressed.clear();
                         self.cached = Some(index);
                     }
                     target.copy_from_slice(
@@ -136,9 +133,13 @@ impl<D: hadris_storage::sync::BlockDevice> hadris_storage::sync::BlockDevice for
     }
 
     fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<D::Error>> {
-        match self.read_with(first, buf, &mut 0, |source, index, bytes| {
-            Poll::Ready(source.read_blocks(index, bytes))
-        }) {
+        match self.read_with(
+            first,
+            buf,
+            &mut 0,
+            &mut Vec::new(),
+            |source, index, bytes| Poll::Ready(source.read_blocks(index, bytes)),
+        ) {
             Poll::Ready(result) => result,
             Poll::Pending => unreachable!("blocking read always completes"),
         }
@@ -150,6 +151,7 @@ impl<D: hadris_storage::sync::BlockDevice> hadris_storage::sync::BlockDevice for
 #[derive(Debug, Default)]
 pub struct ReadState<S> {
     done: usize,
+    compressed: Vec<u8>,
     inner: S,
     pending: bool,
 }
@@ -172,17 +174,24 @@ impl<D: hadris_storage::async_::BlockDevice> hadris_storage::async_::BlockDevice
         first: BlockIndex,
         buf: &mut [u8],
     ) -> Poll<Result<(), Error<D::Error>>> {
-        let result = self.read_with(first, buf, &mut state.done, |source, index, bytes| {
-            state.pending = true;
-            let result = source.poll_read_blocks(&mut state.inner, cx, index, bytes);
-            if result.is_ready() {
-                state.pending = false;
-                state.inner = D::State::default();
-            }
-            result
-        });
+        let result = self.read_with(
+            first,
+            buf,
+            &mut state.done,
+            &mut state.compressed,
+            |source, index, bytes| {
+                state.pending = true;
+                let result = source.poll_read_blocks(&mut state.inner, cx, index, bytes);
+                if result.is_ready() {
+                    state.pending = false;
+                    state.inner = D::State::default();
+                }
+                result
+            },
+        );
         if result.is_ready() {
             state.done = 0;
+            state.compressed.clear();
         }
         result
     }
@@ -192,6 +201,8 @@ impl<D: hadris_storage::async_::BlockDevice> hadris_storage::async_::BlockDevice
         if state.pending {
             self.source.cancel(&mut state.inner);
             state.pending = false;
+            state.inner = D::State::default();
         }
+        state.compressed.clear();
     }
 }

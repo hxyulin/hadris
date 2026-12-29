@@ -108,7 +108,8 @@ pub trait FileSystem {
     async fn statfs(&mut self) -> FsResult<FsStats, Self::DeviceError>;
 
     /// Writes the volume label into `buf` as UTF-8 and returns it, or `None`
-    /// when the volume has none. 384 bytes hold every format's label;
+    /// when the volume has none. 765 bytes hold every supported label, including 255
+    /// three-byte HFS+ characters. Returns
     /// [`ErrorKind::LimitExceeded`] if `buf` is too small.
     ///
     /// # Errors

@@ -212,9 +212,10 @@ impl Catalog {
             Fork::default()
         } else {
             let fork = geo.fork(cnid, 0, &data[88..168], overflow)?;
+            let blocks = u64::from(u32be(data, 100)) + u64::from(u32be(data, 180));
             meta = meta
                 .with_len(fork.len)
-                .with_allocated(u64::from(u32be(data, 100)) * u64::from(geo.size));
+                .with_allocated(blocks * u64::from(geo.size));
             fork
         };
         let node = Node {
@@ -398,9 +399,6 @@ impl Catalog {
             FileType::Symlink => return Err(ErrorKind::Symlink),
             FileType::File => {}
             _ => return Err(Unsupported),
-        }
-        if node.compressed {
-            node.compression.as_ref().ok_or(Unsupported)?.encoding()?;
         }
         Ok(node)
     }

@@ -264,13 +264,23 @@ mod asynchronous {
             index: BlockIndex,
             buf: &mut [u8],
         ) -> Poll<Result<(), Error<Infallible>>> {
+            let split = buf.len() / 2;
             if !*state {
+                let first = self
+                    .inner
+                    .poll_read_blocks(&mut (), cx, index, &mut buf[..split]);
+                assert!(matches!(first, Poll::Ready(Ok(()))));
                 *state = true;
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
             self.reads += 1;
-            self.inner.poll_read_blocks(&mut (), cx, index, buf)
+            self.inner.poll_read_blocks(
+                &mut (),
+                cx,
+                BlockIndex::new(index.get() + split as u64),
+                &mut buf[split..],
+            )
         }
 
         fn cancel(&mut self, state: &mut bool) {
@@ -288,6 +298,49 @@ mod asynchronous {
             }
         }
         panic!("read did not complete");
+    }
+
+    #[test]
+    fn interleaved_compressed_reads_keep_their_own_progress() {
+        let mut payload = compress_to_vec_zlib(&[1; 512], 6);
+        let split = payload.len() as u64;
+        payload.extend(compress_to_vec_zlib(&[2; 512], 6));
+        let end = payload.len() as u64;
+        let file = common::wrap(
+            &payload,
+            2,
+            &[
+                (0x8000_0005, 0, 1, 0, split),
+                (0x8000_0005, 1, 1, split, end - split),
+                (u32::MAX, 2, 0, end, 0),
+            ],
+            |_| {},
+        );
+        for other in [1, 0] {
+            let mut disk = complete(hadris_dmg::async_::open(Delayed {
+                inner: source(&file),
+                reads: 0,
+                cancelled: 0,
+            }))
+            .unwrap();
+            let mut state = Default::default();
+            let mut cx = Context::from_waker(Waker::noop());
+            let first = BlockIndex::new(0);
+            let mut a = [0; 512];
+            let mut b = [0; 512];
+            assert!(
+                disk.poll_read_blocks(&mut state, &mut cx, first, &mut a)
+                    .is_pending()
+            );
+            complete(disk.read_blocks(BlockIndex::new(other), &mut b)).unwrap();
+            assert_eq!(b, [other as u8 + 1; 512]);
+            assert!(matches!(
+                disk.poll_read_blocks(&mut state, &mut cx, first, &mut a),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(a, [1; 512]);
+            assert_eq!(disk.into_inner().reads, 4);
+        }
     }
 
     #[test]

@@ -208,6 +208,14 @@ fn descriptors_without_volumes_are_damaged_not_foreign() {
 
 #[test]
 fn partition_tables_are_listed_but_not_opened() {
+    for (kind, efi, format) in [
+        (0x83, false, ImageFormat::Mbr),
+        (0xEE, true, ImageFormat::Gpt),
+    ] {
+        let mut disk = table(&[kind], efi);
+        disk[..4].copy_from_slice(b"ER\x02\0");
+        assert_eq!(formats(disk, 512), [(format, None)]);
+    }
     assert_eq!(
         formats(table(&[0x83], false), 512),
         [(ImageFormat::Mbr, None)]

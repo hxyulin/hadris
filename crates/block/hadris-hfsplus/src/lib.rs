@@ -6,6 +6,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 extern crate alloc;
 
@@ -53,6 +54,7 @@ pub fn check_header(header: &[u8; 512], bytes: u64) -> Result<bool, ErrorKind> {
 
 /// Blocking filesystem access.
 #[cfg(feature = "sync")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sync")))]
 pub mod sync {
     use hadris_fs::sync::FileSystem;
     use hadris_storage::sync::{BlockDevice, read_bytes};
@@ -65,6 +67,7 @@ pub mod sync {
 
 /// Asynchronous filesystem access for local and Send devices.
 #[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub mod async_ {
     use hadris_fs::async_::FileSystem;
     use hadris_storage::async_::{BlockDevice, read_bytes};
@@ -81,3 +84,7 @@ pub mod async_ {
         shims HfsPlusFs<D: BlockDevice> { read resolve write }
     }
 }
+
+#[cfg(all(doctest, feature = "std", feature = "sync"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

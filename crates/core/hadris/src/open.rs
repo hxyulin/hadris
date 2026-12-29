@@ -161,6 +161,8 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
         return Ok(found);
     }
     let apple_unit = u16::from_be_bytes([sector[2], sector[3]]);
+    let apple_descriptor = &sector[..2] == b"ER" && apple_unit >= 512 && apple_unit.is_power_of_two();
+    let mut map_signature = [0; 2];
     let signed = sector[510..512] == [0x55, 0xAA];
     let Some(mut raw) = BlockBuf::<[u8; MAX_BLOCK]>::new(block) else {
         return Ok(found);
@@ -175,11 +177,11 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
         found.push(ImageFormat::Ntfs, None);
     } else if signed && &sector[3..11] == b"EXFAT   " {
         found.push(ImageFormat::ExFat, damage(exio::read_boot(&mut &mut *dev, &mut raw).await)?);
-    } else if &sector[..2] == b"ER" && apple_unit >= 512 && apple_unit.is_power_of_two() {
-        let mut signature = [0; 2];
-        let at = u64::from(apple_unit);
-        let valid = read_at(dev, &mut buf, at, &mut signature).await? && &signature == b"PM";
-        found.push(ImageFormat::Apm, (!valid).then(|| ErrorKind::Corrupt.into()));
+    } else if apple_descriptor
+        && read_at(dev, &mut buf, u64::from(apple_unit), &mut map_signature).await?
+        && &map_signature == b"PM"
+    {
+        found.push(ImageFormat::Apm, None);
     } else if let Some(table) = partition_table(&sector) {
         let gpt = match table {
             Table::Mbr => false,
@@ -195,6 +197,8 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
         if table != Table::Gpt {
             found.push(ImageFormat::Mbr, None);
         }
+    } else if apple_descriptor {
+        found.push(ImageFormat::Apm, Some(ErrorKind::Corrupt.into()));
     } else if let Some(kind) = fat_kind(&sector) {
         let geo = rawio::read_geometry(&mut &mut *dev, &mut raw).await;
         let kind = geo.as_ref().map_or(kind, |geo| geo.kind());

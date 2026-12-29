@@ -18,6 +18,7 @@ async = ["dep:hadris-decmpfs", "hadris-fs/async", "hadris-storage/async", "dep:i
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 hadris-decmpfs = { workspace = true, optional = true }

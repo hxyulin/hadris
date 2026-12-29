@@ -55,6 +55,10 @@ fn entry(parent: u32, id: u32, name: &str, mode: u16) -> Vec<u8> {
 }
 
 pub fn image() -> Vec<u8> {
+    labeled("Sample")
+}
+
+pub fn labeled(label: &str) -> Vec<u8> {
     let mut disk = vec![0; 128 * 512];
     let volume = &mut disk[1024..1536];
     volume[..4].copy_from_slice(b"H+\0\x04");
@@ -89,7 +93,7 @@ pub fn image() -> Vec<u8> {
     leaf(
         &mut disk[8192..12288],
         &[
-            entry(1, 2, "Sample", 0o40755),
+            entry(1, 2, label, 0o40755),
             link,
             entry(2, 16, "Docs", 0o40755),
             file,

@@ -33,11 +33,6 @@ fn geometry<D: TableSource>(dev: &D) -> Result<(BlockSize, u64), Error<D::Error>
     Ok((size, dev.table_block_count()))
 }
 
-fn apple_descriptor(buf: &[u8]) -> bool {
-    let unit = u16::from_be_bytes([buf[2], buf[3]]);
-    &buf[..2] == b"ER" && unit >= 512 && unit.is_power_of_two()
-}
-
 io_transform! {
 
 trait TableSource: ErrorType {
@@ -88,25 +83,42 @@ impl<D: BlockDevice> TableSource for ImageSectors<'_, D> {
     }
 }
 
+async fn read_apm_start<D: TableSource>(
+    dev: &mut D,
+    buf: &mut [u8],
+    record: &RawMbr,
+) -> Result<Option<u64>, Error<D::Error>> {
+    let unit = u64::from(u16::from_be_bytes([buf[2], buf[3]]));
+    if &buf[..2] != b"ER" || unit < 512 || !unit.is_power_of_two() {
+        return Ok(None);
+    }
+    let stride = unit / u64::from(dev.table_block_size().get());
+    if stride != 0 && stride < dev.table_block_count() {
+        dev.read_block(stride, buf).await?;
+        if &buf[..2] == b"PM" {
+            return Ok(Some(stride));
+        }
+    }
+    if codec::classify(record).is_ok() {
+        return Ok(None);
+    }
+    Err(if stride == 0 { ErrorKind::Unsupported } else { ErrorKind::Corrupt }.into())
+}
+
 async fn scan_apm<D: TableSource>(
     dev: &mut D,
     buf: &mut [u8],
+    stride: u64,
     mut visit: impl FnMut(Partition) -> ControlFlow<()>,
 ) -> Result<(), Error<D::Error>> {
     let size = dev.table_block_size();
-    let unit = u16::from_be_bytes([buf[2], buf[3]]) as u64;
-    if !unit.is_power_of_two() || unit < u64::from(size.get()) {
-        return Err(ErrorKind::Unsupported.into());
-    }
-    let stride = unit / u64::from(size.get());
     let blocks = dev.table_block_count() / stride;
     let mut count = 1;
     let mut slot = 0;
     while slot < count {
-        if slot + 1 >= blocks {
-            return Err(ErrorKind::Corrupt.into());
+        if slot != 0 {
+            dev.read_block((slot + 1) * stride, buf).await?;
         }
-        dev.read_block((slot + 1) * stride, buf).await?;
         let field = |at| {
             u64::from(u32::from_be_bytes(
                 buf[at..at + 4].try_into().expect("APM field"),
@@ -352,9 +364,9 @@ async fn read_table<D: TableSource>(dev: &mut D) -> Result<Disk, Error<D::Error>
     let (size, block_count) = geometry(dev)?;
     let mut buf = alloc::vec![0u8; size.get() as usize];
     let record = read_record(dev, 0, &mut buf).await?;
-    if apple_descriptor(&buf) {
+    if let Some(stride) = read_apm_start(dev, &mut buf, &record).await? {
         let mut entries = alloc::vec::Vec::new();
-        scan_apm(dev, &mut buf, |part| {
+        scan_apm(dev, &mut buf, stride, |part| {
             entries.push(part);
             ControlFlow::Continue(())
         })
@@ -431,8 +443,8 @@ pub async fn scan<D: BlockDevice>(
         .get_mut(..size.get() as usize)
         .ok_or(Detail::BlockSize.error(ErrorKind::Unsupported))?;
     let record = read_record(dev, 0, buf).await?;
-    if apple_descriptor(buf) {
-        scan_apm(dev, buf, f).await?;
+    if let Some(stride) = read_apm_start(dev, buf, &record).await? {
+        scan_apm(dev, buf, stride, f).await?;
         return Ok(TableKind::Apm);
     }
     let kind = codec::classify(&record)?;

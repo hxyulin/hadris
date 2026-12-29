@@ -12,8 +12,8 @@ Each published package owns its version and may be released independently.
 
 - **hadris-part** reads Apple Partition Maps. Generic filesystem commands
   can select their partitions by zero-based slot.
-- **hadris-cli** adds `dmg verify` for UDIF CRC-32 checks and
-  `cat --resource-fork` for raw HFS+ and HFSX resource forks.
+- **hadris-cli** adds `dmg verify` (alias `dmg check`) for UDIF CRC-32 checks
+  and `cat --resource-fork` for raw HFS+ and HFSX resource forks.
 - **hadris-hfsplus** reads resource forks and decodes stored, zlib, LZVN
   and LZFSE files using the same decoders as APFS.
 - **hadris-hfsplus** reads HFS+ and HFSX volumes, including fragmented

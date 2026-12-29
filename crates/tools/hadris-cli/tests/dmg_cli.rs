@@ -129,6 +129,19 @@ fn invalid_input_does_not_replace_the_output() {
 mod hfsplus;
 
 #[test]
+fn long_volume_label_and_incidental_trailer_signature() {
+    let tmp = tempfile::tempdir().unwrap();
+    let label = "界".repeat(255);
+    let mut raw = hfsplus::labeled(&label);
+    raw.extend(b"koly");
+    raw.extend([0; 508]);
+    fs::write(tmp.path().join("volume"), raw).unwrap();
+    let stat = run(tmp.path(), &["stat", "volume"]);
+    assert!(stat.status.success(), "{stat:?}");
+    assert!(String::from_utf8(stat.stdout).unwrap().contains(&label));
+}
+
+#[test]
 fn raw_and_compressed_hfsplus() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -195,6 +208,8 @@ fn macos_hfsplus_dmg() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let check = run(dir, &["dmg", "check", "sample.dmg"]);
+    assert!(check.status.success(), "{check:?}");
     let cat = run(dir, &["cat", "sample.dmg", "/docs/Café.txt"]);
     assert!(cat.status.success(), "{cat:?}");
     assert_eq!(cat.stdout, content);
