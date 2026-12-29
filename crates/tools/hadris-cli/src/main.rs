@@ -5,6 +5,7 @@ mod apfs;
 mod common;
 mod cpio;
 mod detect;
+mod dmg;
 mod fat;
 mod generic;
 mod iso;
@@ -17,9 +18,7 @@ use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "hadris", author, version)]
-#[command(
-    about = "Create, inspect, extract and check FAT, exFAT, ISO 9660, UDF, APFS and cpio images"
-)]
+#[command(about = "Work with FAT, exFAT, ISO 9660, UDF, APFS, DMG and cpio images")]
 struct Cli {
     #[command(subcommand)]
     command: Format,
@@ -27,6 +26,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Format {
+    /// Inspect and decode Apple UDIF disk images (read-only)
+    Dmg(dmg::Args),
     /// FAT12, FAT16, FAT32 and exFAT images
     Fat(fat::Args),
     /// Experimental read-only APFS containers and volumes
@@ -54,6 +55,7 @@ fn main() {
     reset_sigpipe();
     let result = match Cli::parse().command {
         Format::Apfs(args) => apfs::run(args),
+        Format::Dmg(args) => dmg::run(args),
         Format::Fat(args) => fat::run(args),
         Format::Iso(args) => iso::run(args),
         Format::Udf(args) => udf::run(args),

@@ -6,13 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each published package owns its version and may be released independently.
 
-## [hadris-dmg 3.1.0] - Unreleased
+## [3.1.0] - Unreleased
 
 ### Added
 
 - **hadris-dmg** opens single-segment UDIF disk images as read-only block
-  devices with synchronous and asynchronous access to raw, zero-filled and
-  zlib-compressed sectors.
+  devices. Both I/O modes read raw, zero-filled, ADC, zlib, bzip2, LZFSE
+  and XZ/LZMA2 chunks.
+- **hadris-cli** recognizes DMG containers in `detect` and filesystem read
+  commands. `dmg info` reports disk size and compression. `dmg convert`
+  writes the decoded disk to a raw image.
 
 ## [3.0.0] - 2026-12-26
 

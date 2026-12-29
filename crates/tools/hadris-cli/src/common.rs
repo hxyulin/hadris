@@ -15,6 +15,7 @@ use hadris_storage::host::FileDevice;
 use hadris_storage::sync::BlockDevice;
 use hadris_udf::UdfRevision;
 
+use crate::dmg::Image;
 use crate::output::Output;
 
 /// Where a `create` command writes its image or archive.
@@ -72,7 +73,7 @@ impl std::fmt::Display for Negative {
 impl std::error::Error for Negative {}
 
 /// The window of an image file a read command mounts.
-pub type Device = Partition<FileDevice>;
+pub type Device = Partition<Image>;
 
 /// Where in an image or disk the volume a command reads starts.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -89,15 +90,14 @@ pub struct Locate {
 impl Locate {
     /// Opens `image` read-only and selects the volume's window of it.
     pub fn open(&self, image: &Path) -> Result<Device> {
-        let dev =
-            FileDevice::open(image).with_context(|| format!("cannot open {}", image.display()))?;
+        let dev = Image::open(image)?;
         self.select(dev)
             .with_context(|| format!("cannot locate the volume in {}", image.display()))
     }
 
     /// The window of `dev` the flags select: a partition, the bytes from an
     /// offset, or the whole device.
-    pub fn select(&self, mut dev: FileDevice) -> Result<Device> {
+    pub fn select(&self, mut dev: Image) -> Result<Device> {
         if let Some(slot) = self.partition {
             let disk = hadris::part::sync::read(&mut dev).context("cannot read partition table")?;
             let entry = disk

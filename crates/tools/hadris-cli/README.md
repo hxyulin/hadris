@@ -34,6 +34,7 @@ cargo build --locked --release -p hadris-cli
 | `hadris fat` | `info`, `stat`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `fragmentation`, `chain` |
 | `hadris iso` | `info`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `mkisofs` |
 | `hadris udf` | `info`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `bridge`, `compare` |
+| `hadris dmg` | `info`, `convert` (read-only UDIF input) |
 | `hadris apfs` | `info`, `ls`, `stat`, `cat`, `extract` (experimental, read-only) |
 | `hadris cpio` | `info`, `ls`, `cat`, `extract`, `create` |
 | `hadris detect` | Lists every format an image or device holds |
@@ -78,6 +79,26 @@ hadris udf compare bridge.iso
 hadris cpio create ./rootfs -o - > initramfs.cpio
 hadris iso extract disc.iso -p /docs -o out
 ```
+
+The read commands recognize Apple UDIF disk images by their trailer,
+regardless of filename. `detect` reports the DMG and the formats inside it.
+Partition slots and byte offsets refer to the decoded disk. `dmg info`
+reports its logical size and compression methods. `dmg convert` writes
+the entire decoded disk to a raw image, including the partition table.
+
+```bash
+hadris detect disk.dmg
+hadris dmg info disk.dmg
+hadris ls disk.dmg
+hadris apfs info disk.dmg --gpt
+hadris extract disk.dmg -o files --partition 0
+hadris dmg convert disk.dmg -o disk.img
+```
+
+The CLI reads single-segment UDIF v4 images with XML block maps, including
+uncompressed, ADC, zlib, bzip2, LZFSE and XZ/LZMA2 images. Encrypted DMG
+wrappers are unsupported. The filesystem inside must be supported to list
+or extract files. An HFS+ image can still be converted to a raw disk.
 
 UDF `create` and `bridge` accept writable revisions `1.02`, `1.50`, `2.00`
 and `2.01`. Revisions `2.50` and `2.60` require metadata partitions and are

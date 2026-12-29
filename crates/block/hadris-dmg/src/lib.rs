@@ -3,6 +3,8 @@
 //! Open a device with one-byte blocks through `sync::open` or `async_::open`.
 //! The resulting device exposes 512-byte sectors, including any partition map.
 //! Both modes need an allocator and work without `std`.
+//! ADC and zlib are always available with either mode. Default features
+//! also enable `bzip2`, `xz` (LZMA2) and `lzfse`. Only `lzfse` requires `std`.
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "std", feature = "sync"))]
@@ -28,6 +30,8 @@ extern crate alloc;
 
 use hadris_io::ErrorKind;
 
+#[cfg(any(feature = "sync", feature = "async"))]
+mod codec;
 #[cfg(any(feature = "sync", feature = "async"))]
 mod device;
 #[cfg(any(feature = "sync", feature = "async"))]

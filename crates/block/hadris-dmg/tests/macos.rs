@@ -32,7 +32,13 @@ fn apple_partitioned_images() {
         "UDIF",
         "source.dmg",
     ]);
-    for format in ["UDRO", "UDZO"] {
+    for format in ["UDRO", "UDCO", "UDZO", "UDBZ", "ULFO", "ULMO"] {
+        match format {
+            "UDBZ" if !cfg!(feature = "bzip2") => continue,
+            "ULFO" if !cfg!(feature = "lzfse") => continue,
+            "ULMO" if !cfg!(feature = "xz") => continue,
+            _ => {}
+        }
         let file = format!("{format}.dmg");
         run(&["convert", "source.dmg", "-format", format, "-o", &file]);
         let source =

@@ -1,59 +1,31 @@
 #![cfg(any(feature = "sync", feature = "async"))]
 
+mod common;
+
+#[cfg(all(feature = "sync", any(feature = "bzip2", feature = "xz")))]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hadris_io::ErrorKind;
 use hadris_storage::{BlockIndex, BlockSize, MemDevice};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 fn fixture(edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
-    let mut file = vec![0xa5; 17];
-    file.extend([1; 512]);
-    let compressed = compress_to_vec_zlib(&[3; 1024], 6);
-    file.extend(&compressed);
-    let mut map = Vec::from(*b"mish");
-    map.extend(1u32.to_be_bytes());
-    map.extend(0u64.to_be_bytes());
-    map.extend(4u64.to_be_bytes());
-    map.extend(10u64.to_be_bytes());
-    map.resize(200, 0);
-    map.extend(4u32.to_be_bytes());
-    for (kind, start, count, pos, len) in [
-        (1u32, 0u64, 1u64, 0u64, 512u64),
-        (2, 1, 1, 512, 0),
-        (0x8000_0005, 2, 2, 512, compressed.len() as u64),
-        (u32::MAX, 4, 0, 512 + compressed.len() as u64, 0),
-    ] {
-        map.extend(kind.to_be_bytes());
-        map.extend(0u32.to_be_bytes());
-        for n in [start, count, pos, len] {
-            map.extend(n.to_be_bytes());
-        }
-    }
-    edit(&mut map);
-    let data = STANDARD.encode(map);
-    let xml = format!(
-        r#"<plist version="1.0"><dict><key>resource-fork</key><dict>
-        <key>blkx</key><array><dict><key>Data</key><data>
-        {data}
-        </data></dict></array></dict></dict></plist>"#
-    );
-    let mut trailer = [0; 512];
-    trailer[..4].copy_from_slice(b"koly");
-    for (i, n) in [(4, 4u32), (8, 512), (56, 1), (60, 1)] {
-        trailer[i..i + 4].copy_from_slice(&n.to_be_bytes());
-    }
-    for (i, n) in [
-        (24, 7u64),
-        (32, file.len() as u64 - 7),
-        (216, file.len() as u64),
-        (224, xml.len() as u64),
-        (492, 4),
-    ] {
-        trailer[i..i + 8].copy_from_slice(&n.to_be_bytes());
-    }
-    file.extend(xml.bytes());
-    file.extend(trailer);
-    file
+    with_codec(5, &compress_to_vec_zlib(&[3; 1024], 6), edit)
+}
+
+fn with_codec(id: u32, compressed: &[u8], edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let mut payload = vec![1; 512];
+    payload.extend_from_slice(compressed);
+    common::wrap(
+        &payload,
+        4,
+        &[
+            (1u32, 0u64, 1u64, 0u64, 512u64),
+            (2, 1, 1, 512, 0),
+            (0x8000_0000 | id, 2, 2, 512, compressed.len() as u64),
+            (u32::MAX, 4, 0, 512 + compressed.len() as u64, 0),
+        ],
+        edit,
+    )
 }
 
 fn source(bytes: &[u8]) -> MemDevice<&[u8]> {
@@ -71,6 +43,66 @@ mod sync {
     use super::*;
     use hadris_dmg::sync::open;
     use hadris_storage::sync::BlockDevice;
+
+    fn check_codec(id: u32, name: &str, compressed: &[u8]) {
+        let file = with_codec(id, compressed, |_| {});
+        let mut disk = open(source(&file)).unwrap();
+        assert_eq!(disk.compression_methods().collect::<Vec<_>>(), [name]);
+        let mut buf = [0xff; 2048];
+        disk.read_blocks(BlockIndex::new(0), &mut buf).unwrap();
+        check_bytes(&buf);
+        let truncated = with_codec(id, &compressed[..compressed.len() - 1], |_| {});
+        let mut disk = open(source(&truncated)).unwrap();
+        assert_eq!(
+            disk.read_blocks(BlockIndex::new(2), &mut buf[..512])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn adc_literals_and_overlapping_matches() {
+        let mut encoded = vec![0x80, 3, 0x3c, 0];
+        for _ in 0..15 {
+            encoded.extend([0x7f, 0, 0]);
+        }
+        check_codec(4, "ADC", &encoded);
+        for invalid in [&[0, 0][..], &[0x81, 3], &[0x40, 1], &[0x80, 3, 0x40, 0, 1]] {
+            let file = with_codec(4, invalid, |_| {});
+            let mut disk = open(source(&file)).unwrap();
+            assert_eq!(
+                disk.read_blocks(BlockIndex::new(2), &mut [0; 512])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Corrupt
+            );
+        }
+    }
+
+    #[cfg(feature = "bzip2")]
+    #[test]
+    fn bzip2_chunk() {
+        let encoded = STANDARD
+            .decode("QlpoOTFBWSZTWeRz1pwAAARAAMgAAAggADDMBVNqYig8XckU4UJDkc9acA==")
+            .unwrap();
+        check_codec(6, "bzip2", &encoded);
+    }
+
+    #[cfg(feature = "lzfse")]
+    #[test]
+    fn lzfse_chunk() {
+        let mut encoded = Vec::new();
+        lzfse_rust::encode_bytes(&[3; 1024], &mut encoded).unwrap();
+        check_codec(7, "LZFSE", &encoded);
+    }
+
+    #[cfg(feature = "xz")]
+    #[test]
+    fn xz_chunk() {
+        let encoded = STANDARD.decode("/Td6WFoAAAD/EtlBAgAhARYAAAB0L+Wj4AP/AAtdAAHv+7/+o7De4HIAAAAAAR+ACAAAAO78h0WoAAr8AgAAAAAAWVo=").unwrap();
+        check_codec(8, "XZ/LZMA2", &encoded);
+    }
 
     #[test]
     fn random_reads_cross_raw_zero_and_zlib_runs() {
@@ -134,11 +166,20 @@ mod sync {
                 "byte {i}"
             );
         }
-        let bytes = fixture(|map| map[287] = 6);
-        assert_eq!(
-            open(source(&bytes)).unwrap_err().kind(),
-            ErrorKind::Unsupported
-        );
+        for (id, enabled) in [
+            (6, cfg!(feature = "bzip2")),
+            (7, cfg!(feature = "lzfse")),
+            (8, cfg!(feature = "xz")),
+            (9, false),
+        ] {
+            if !enabled {
+                let bytes = with_codec(id, &[0], |_| {});
+                assert_eq!(
+                    open(source(&bytes)).unwrap_err().kind(),
+                    ErrorKind::Unsupported
+                );
+            }
+        }
     }
 
     #[test]

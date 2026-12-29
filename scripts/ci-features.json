@@ -129,8 +129,13 @@
     },
     {
       "crate": "hadris-dmg",
+      "tier": "no-std-compression",
+      "features": "sync,async,bzip2,xz"
+    },
+    {
+      "crate": "hadris-dmg",
       "tier": "all-modes",
-      "features": "std,sync,async"
+      "features": "std,sync,async,bzip2,xz,lzfse"
     },
     {
       "crate": "hadris-part",

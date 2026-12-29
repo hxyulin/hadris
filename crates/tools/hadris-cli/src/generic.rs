@@ -6,12 +6,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use hadris::fs::sync::FileSystem;
 use hadris::fs::{FileType, MountError, Resolve};
-use hadris::host::FileDevice;
 use hadris::sync::AnyFs;
 use hadris::{ErrorKind, ImageFormat, Select};
 
 use crate::common::{Device, Locate, format_size};
-use crate::{detect, vfs};
+use crate::{detect, dmg::Image, vfs};
 
 /// The image a generic command reads.
 #[derive(clap::Args)]
@@ -73,8 +72,7 @@ fn open(source: &Source) -> Result<AnyFs<Device>> {
     let image = &source.image;
     let options = hadris::host::mount_options().read_only();
     let context = || format!("cannot mount {}", image.display());
-    let dev =
-        FileDevice::open(image).with_context(|| format!("cannot open {}", image.display()))?;
+    let dev = Image::open(image)?;
     if let Some(slot) = source.locate.partition {
         return hadris::sync::open_partition(dev, Select::Slot(slot), options)
             .map_err(MountError::into_error)

@@ -10,6 +10,7 @@ use hadris_storage::host::FileDevice;
 use hadris_udf::PartitionKind;
 
 use crate::common::Locate;
+use crate::dmg::Image;
 use crate::udf::commands::Udf;
 
 use super::read_space;
@@ -21,7 +22,7 @@ pub(in super::super) fn inspect(path: &Path) -> Result<(Udf, Option<u64>)> {
     } else {
         None
     };
-    let device = Locate::default().select(FileDevice::new(file)?)?;
+    let device = Locate::default().select(Image::from_device(FileDevice::new(file)?)?)?;
     let readable_bytes = device.len();
     let udf = Udf::mount(device, MountOptions::new()).with_context(|| {
         format!("cannot mount UDF using the device extent of {readable_bytes} bytes")
@@ -29,7 +30,10 @@ pub(in super::super) fn inspect(path: &Path) -> Result<(Udf, Option<u64>)> {
     let Some(media) = media else {
         return Ok((udf, None));
     };
-    let file = udf.device().get_ref().get_ref();
+    let Image::Plain(device) = udf.device().get_ref() else {
+        return Ok((udf, None));
+    };
+    let file = device.get_ref();
     let mut backing = udf
         .info()
         .partitions()

@@ -50,6 +50,7 @@ hadris-common = { version = "~3.0.0", path = "crates/core/hadris-common", defaul
 hadris-storage = { version = "3.0.0", path = "crates/core/hadris-storage", default-features = false }
 hadris-fat = { version = "3.0.0", path = "crates/block/hadris-fat", default-features = false }
 hadris-fat-raw = { version = "0.3.3", path = "crates/block/hadris-fat-raw", default-features = false }
+hadris-dmg = { version = "~3.1.0", path = "crates/block/hadris-dmg", default-features = false }
 hadris-part = { version = "3.0.0", path = "crates/block/hadris-part", default-features = false }
 hadris-iso-raw = { version = "0.3.0", path = "crates/optical/hadris-iso-raw", default-features = false }
 hadris-iso = { version = "3.0.0", path = "crates/optical/hadris-iso", default-features = false }

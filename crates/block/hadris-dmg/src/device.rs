@@ -1,20 +1,15 @@
-use alloc::vec::Vec;
-use core::task::{Poll, ready};
-use hadris_io::{Error, ErrorKind, ErrorType, Location};
-use hadris_storage::{BlockIndex, BlockSize};
-use miniz_oxide::inflate::{
-    TINFLStatus,
-    core::{DecompressorOxide, decompress, inflate_flags},
-};
-
 use crate::{
     SECTOR, Trailer,
     map::{Chunk, Source},
 };
+use alloc::vec::Vec;
+use core::task::{Poll, ready};
+use hadris_io::{Error, ErrorKind, ErrorType, Location};
+use hadris_storage::{BlockIndex, BlockSize};
 
 const SIZE: BlockSize = BlockSize::new(512).expect("512 is a power of two");
 
-/// A read-only disk backed by a UDIF image. Caches one decoded zlib chunk.
+/// A read-only disk backed by a UDIF image. Caches one decoded chunk.
 #[derive(Debug)]
 pub struct Dmg<D> {
     source: D,
@@ -51,23 +46,12 @@ impl<D> Dmg<D> {
         self.source
     }
 
-    fn inflate(&mut self, index: usize, size: usize) -> Result<(), ErrorKind> {
-        self.cached = None;
-        self.decoded.resize(size, 0);
-        let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
-            | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-        let result = decompress(
-            &mut DecompressorOxide::new(),
-            &self.compressed,
-            &mut self.decoded,
-            0,
-            flags,
-        );
-        if result != (TINFLStatus::Done, self.compressed.len(), size) {
-            return Err(ErrorKind::Corrupt);
-        }
-        self.cached = Some(index);
-        Ok(())
+    /// Compression methods in disk order, one per compressed chunk.
+    pub fn compression_methods(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.chunks.iter().filter_map(|chunk| match chunk.source {
+            Source::Compressed { codec, .. } => Some(codec.name()),
+            _ => None,
+        })
     }
 }
 
@@ -110,7 +94,11 @@ impl<D: ErrorType> Dmg<D> {
                     BlockIndex::new(pos + offset),
                     target
                 ))?,
-                Source::Zlib { offset: pos, len } => {
+                Source::Compressed {
+                    codec,
+                    offset: pos,
+                    len,
+                } => {
                     if self.cached != Some(index) {
                         self.compressed.resize(len, 0);
                         ready!(read(
@@ -118,7 +106,11 @@ impl<D: ErrorType> Dmg<D> {
                             BlockIndex::new(pos),
                             &mut self.compressed
                         ))?;
-                        self.inflate(index, ((chunk.end - chunk.first) * SECTOR) as usize)?;
+                        self.cached = None;
+                        self.decoded
+                            .resize(((chunk.end - chunk.first) * SECTOR) as usize, 0);
+                        codec.decode(&self.compressed, &mut self.decoded)?;
+                        self.cached = Some(index);
                     }
                     target.copy_from_slice(
                         &self.decoded[offset as usize..offset as usize + target.len()],

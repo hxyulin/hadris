@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use hadris::ImageFormat;
-use hadris::host::FileDevice;
 
 use crate::common::Negative;
+use crate::dmg::Image;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -17,11 +17,12 @@ pub struct Args {
 /// Prints each format `hadris::sync::detect` finds, most specific first,
 /// with the damage a mount would report. Fails when nothing is recognized.
 pub fn run(args: Args) -> Result<()> {
-    let mut dev = FileDevice::open(&args.image)
-        .with_context(|| format!("cannot open {}", args.image.display()))?;
+    let mut dev = Image::open(&args.image)?;
     let found = hadris::sync::detect(&mut dev)
         .with_context(|| format!("cannot read {}", args.image.display()))?;
-    if found.first().is_none() {
+    if matches!(dev, Image::Dmg(_)) {
+        println!("DMG (UDIF)");
+    } else if found.first().is_none() {
         return Err(Negative(format!("no known format in {}", args.image.display())).into());
     }
     for candidate in found.iter() {

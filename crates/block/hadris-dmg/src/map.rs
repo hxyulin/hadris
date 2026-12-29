@@ -3,20 +3,23 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hadris_io::ErrorKind::{self, Corrupt, LimitExceeded, Unsupported};
 use roxmltree::{Document, Node, ParsingOptions};
 
-use crate::{SECTOR, Trailer, be32, be64};
+use crate::{SECTOR, Trailer, be32, be64, codec::Codec};
 
 const MAX_CHUNK: u64 = 16 << 20;
 const HEADER: usize = 204;
 const RUN: usize = 40;
 const END: u32 = u32::MAX;
 const COMMENT: u32 = 0x7fff_fffe;
-const ZLIB: u32 = 0x8000_0005;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Source {
     Zero,
     Raw(u64),
-    Zlib { offset: u64, len: usize },
+    Compressed {
+        codec: Codec,
+        offset: u64,
+        len: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -148,17 +151,21 @@ fn append_map(data: &[u8], trailer: Trailer, chunks: &mut Vec<Chunk>) -> Result<
         let source = match kind {
             0 | 2 if len == 0 => Source::Zero,
             1 if len == sectors * SECTOR => Source::Raw(offset),
-            ZLIB if len != 0 => {
+            0..=2 | END => return Err(Corrupt),
+            _ => {
+                let codec = Codec::from_kind(kind)?;
+                if len == 0 {
+                    return Err(Corrupt);
+                }
                 if len > MAX_CHUNK || sectors * SECTOR > MAX_CHUNK {
                     return Err(LimitExceeded);
                 }
-                Source::Zlib {
+                Source::Compressed {
+                    codec,
                     offset,
                     len: len as usize,
                 }
             }
-            0..=2 | ZLIB | END => return Err(Corrupt),
-            _ => return Err(Unsupported),
         };
         chunks.push(Chunk {
             first: first + start,

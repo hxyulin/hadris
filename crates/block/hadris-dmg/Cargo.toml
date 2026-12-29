@@ -11,7 +11,10 @@ homepage.workspace = true
 description = "Read-only Apple UDIF disk images for Hadris"
 
 [features]
-default = ["std", "sync"]
+default = ["std", "sync", "bzip2", "lzfse", "xz"]
+bzip2 = ["dep:bzip2-turbo-rs"]
+lzfse = ["std", "dep:lzfse_rust"]
+xz = ["dep:lzma-rust2"]
 std = ["hadris-io/std", "hadris-storage/std"]
 sync = ["hadris-io/sync", "hadris-storage/sync"]
 async = ["hadris-io/async", "hadris-storage/async"]
@@ -21,6 +24,9 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+bzip2-turbo-rs = { version = "0.1.1", default-features = false, optional = true }
+lzfse_rust = { version = "0.2", optional = true }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["xz"], optional = true }
 hadris-io.workspace = true
 hadris-storage = { workspace = true, features = ["alloc"] }
 hadris-macros.workspace = true
