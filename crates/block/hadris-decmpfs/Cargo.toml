@@ -1,0 +1,21 @@
+[package]
+name = "hadris-decmpfs"
+version = "3.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Internal decmpfs decoders for Hadris HFS+ and APFS"
+readme = "README.md"
+
+[features]
+lzfse = ["dep:lzfse_rust"]
+
+[dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+lzfse_rust = { version = "0.2", optional = true }
+
+[lints]
+workspace = true

@@ -45,6 +45,7 @@ fn apple_partitioned_images() {
             FileDevice::open_with_block_size(dir.path().join(file), BlockSize::new(1).unwrap())
                 .unwrap();
         let mut disk = hadris_dmg::sync::open(source).unwrap();
+        hadris_dmg::sync::verify(&mut disk).unwrap();
         let table = hadris_part::sync::read(&mut disk).unwrap();
         let apfs = table
             .partitions()

@@ -480,6 +480,7 @@ dependencies = [
  "aes",
  "aes-kw",
  "crc",
+ "hadris-decmpfs",
  "hadris-fs",
  "hadris-io",
  "hadris-macros",
@@ -549,11 +550,20 @@ name = "hadris-cpio-raw"
 version = "0.2.0"
 
 [[package]]
+name = "hadris-decmpfs"
+version = "3.1.0"
+dependencies = [
+ "lzfse_rust",
+ "miniz_oxide",
+]
+
+[[package]]
 name = "hadris-dmg"
 version = "3.1.0"
 dependencies = [
  "base64",
  "bzip2-turbo-rs",
+ "crc",
  "hadris-apfs",
  "hadris-io",
  "hadris-macros",
@@ -735,11 +745,14 @@ dependencies = [
 name = "hadris-hfsplus"
 version = "3.1.0"
 dependencies = [
+ "hadris-decmpfs",
  "hadris-fs",
  "hadris-macros",
  "hadris-storage",
  "icu_casemap",
  "icu_normalizer",
+ "lzfse_rust",
+ "miniz_oxide",
 ]
 
 [[package]]

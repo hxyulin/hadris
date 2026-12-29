@@ -59,9 +59,28 @@ fn be64(data: &[u8], offset: usize) -> u64 {
     )
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Checksum {
+    None,
+    Crc32(u32),
+    Unknown,
+}
+
+impl Checksum {
+    fn parse(bytes: &[u8], at: usize) -> Self {
+        match (be32(bytes, at), be32(bytes, at + 4)) {
+            (0, 0) => Self::None,
+            (2, 32) => Self::Crc32(be32(bytes, at + 8)),
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Geometry and metadata offsets of a single-segment UDIF v4 disk image.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Trailer {
+    data_crc: Checksum,
+    master_crc: Checksum,
     sectors: u64,
     data_offset: u64,
     data_len: u64,
@@ -89,6 +108,8 @@ impl Trailer {
             return Err(ErrorKind::Unsupported);
         }
         let trailer = Self {
+            data_crc: Checksum::parse(bytes, 80),
+            master_crc: Checksum::parse(bytes, 352),
             sectors: be64(bytes, 492),
             data_offset: be64(bytes, 24),
             data_len: be64(bytes, 32),

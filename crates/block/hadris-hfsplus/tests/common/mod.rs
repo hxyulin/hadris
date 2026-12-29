@@ -97,3 +97,46 @@ pub fn image() -> Vec<u8> {
     );
     disk
 }
+
+#[allow(dead_code)]
+pub fn compressed(method: u32, len: u64, inline: &[u8], resource: &[u8]) -> Vec<u8> {
+    let mut disk = image();
+    let mut file = entry(2, 17, "file", 0o100644);
+    let fields = &mut file[16..];
+    fields[41] = 0x20;
+    fork(
+        &mut fields[168..],
+        resource.len() as u64,
+        resource.len().div_ceil(512) as u32,
+        96,
+    );
+    disk[96 * 512..96 * 512 + resource.len()].copy_from_slice(resource);
+    header(&mut disk[4096..], 4096, 2);
+    leaf(
+        &mut disk[8192..12288],
+        &[entry(1, 2, "Sample", 0o40755), file],
+    );
+    fork(&mut disk[1024 + 352..], 8192, 16, 64);
+    header(&mut disk[64 * 512..], 4096, 1);
+    let mut attr = vec![0; 14];
+    let name = "com.apple.decmpfs";
+    put32(&mut attr, 4, 17);
+    put16(&mut attr, 12, name.len() as u16);
+    for c in name.encode_utf16() {
+        attr.extend(c.to_be_bytes());
+    }
+    let start = attr.len();
+    put16(&mut attr, 0, (start - 2) as u16);
+    attr.resize(start + 16, 0);
+    put32(&mut attr, start, 0x10);
+    put32(&mut attr, start + 12, (inline.len() + 16) as u32);
+    attr.extend(b"fpmc");
+    attr.extend(method.to_le_bytes());
+    attr.extend(len.to_le_bytes());
+    attr.extend(inline);
+    if attr.len() % 2 != 0 {
+        attr.push(0);
+    }
+    leaf(&mut disk[72 * 512..80 * 512], &[attr]);
+    disk
+}

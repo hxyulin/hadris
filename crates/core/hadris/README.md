@@ -22,7 +22,7 @@ needs.
   `hadris::cpio`: the native API of each format crate, one feature each.
 - `sync::detect`, `sync::open`, `sync::open_partition` and `AnyFs` (and
   their `async_` twins), with `detect`: every format a device holds, and
-  mounting of the first filesystem or of one MBR or GPT partition.
+  mounting of the first filesystem or of one partition in an MBR, GPT or Apple Partition Map.
 - `hadris::host` (`std`): host files and directories as devices and trees.
 
 ## Features

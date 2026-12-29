@@ -21,6 +21,8 @@ pub struct Args {
 enum Command {
     /// Show the logical size and compression methods
     Info { image: PathBuf },
+    /// Verify the recorded UDIF CRC-32 checksums
+    Verify { image: PathBuf },
     /// Decode the whole disk to a raw image, preserving all partitions
     Convert {
         image: PathBuf,
@@ -31,12 +33,18 @@ enum Command {
 
 pub fn run(args: Args) -> Result<()> {
     let path = match &args.command {
-        Command::Info { image } | Command::Convert { image, .. } => image,
+        Command::Info { image } | Command::Verify { image } | Command::Convert { image, .. } => {
+            image
+        }
     };
     let Image::Dmg(mut disk) = Image::open(path)? else {
         bail!("{} is not a UDIF disk image", path.display());
     };
     match args.command {
+        Command::Verify { .. } => {
+            hadris_dmg::sync::verify(&mut disk)?;
+            println!("Verified DMG checksums");
+        }
         Command::Info { .. } => {
             let methods: BTreeSet<_> = disk.compression_methods().collect();
             let compression = if methods.is_empty() {

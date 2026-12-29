@@ -35,7 +35,9 @@ The [migration guide](docs/hadris-3.0.0-migration.md) covers the API and CLI cha
 | UDF | Mastered volumes | Image authoring and ISO/UDF bridges | [hadris-udf](crates/optical/hadris-udf) |
 | CPIO | newc, CRC, odc and old binary archives | Streaming newc, CRC and odc writers | [hadris-cpio](crates/archive/hadris-cpio) |
 | MBR and GPT | Partition tables and recovery copies | Partition tables and whole-disk layouts | [hadris-part](crates/block/hadris-part) |
-| HFS+ and HFSX | Preview reader for raw volumes and DMGs | Read-only | [hadris-hfsplus](crates/block/hadris-hfsplus), [hadris-dmg](crates/block/hadris-dmg) |
+| Apple Partition Map | Partition entries and volume selection | Read-only | [hadris-part](crates/block/hadris-part) |
+| DMG | UDIF sectors, compression and CRC-32 verification | Read-only | [hadris-dmg](crates/block/hadris-dmg) |
+| HFS+ and HFSX | Preview reader with resource forks and decmpfs | Read-only | [hadris-hfsplus](crates/block/hadris-hfsplus) |
 | NTFS and APFS | Preview readers | APFS only, experimental behind `write` | [hadris-ntfs](crates/block/hadris-ntfs), [hadris-apfs](crates/block/hadris-apfs) |
 
 ## Quickstart

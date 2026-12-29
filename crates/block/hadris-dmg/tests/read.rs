@@ -320,3 +320,62 @@ mod asynchronous {
         assert_eq!(source.reads, 5);
     }
 }
+
+#[cfg(feature = "sync")]
+#[test]
+fn verifies_stored_decoded_and_master_crc() {
+    use hadris_dmg::sync::{open, verify};
+    let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+    let mut plain = [0; 1024];
+    plain[..512].fill(42);
+    let decoded = crc.checksum(&plain);
+    let mut bytes = common::wrap(
+        &plain[..512],
+        3,
+        &[
+            (1, 0, 1, 0, 512),
+            (0, 1, 1, 512, 0),
+            (2, 2, 1, 512, 0),
+            (u32::MAX, 3, 0, 512, 0),
+        ],
+        |map| {
+            map[67] = 2;
+            map[71] = 32;
+            map[72..76].copy_from_slice(&decoded.to_be_bytes());
+        },
+    );
+    let start = bytes.len() - 512;
+    let stored = crc.checksum(&bytes[7..17 + 512]);
+    let master = crc.checksum(&decoded.to_be_bytes());
+    for (at, value) in [(start + 80, stored), (start + 352, master)] {
+        bytes[at + 3] = 2;
+        bytes[at + 7] = 32;
+        bytes[at + 8..at + 12].copy_from_slice(&value.to_be_bytes());
+    }
+    let check = |bytes: &[u8]| verify(&mut open(source(bytes)).unwrap());
+    check(&bytes).unwrap();
+    #[cfg(feature = "async")]
+    {
+        use core::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut disk = open(source(&bytes)).unwrap();
+        let mut verify = pin!(hadris_dmg::async_::verify(&mut disk));
+        assert!(matches!(verify.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+    for at in [start + 88, start + 360, 17] {
+        bytes[at] ^= 1;
+        assert_eq!(check(&bytes).unwrap_err().kind(), ErrorKind::Corrupt);
+        bytes[at] ^= 1;
+    }
+    bytes[start + 80..start + 92].fill(0);
+    check(&bytes).unwrap();
+    bytes[17] ^= 1;
+    assert_eq!(check(&bytes).unwrap_err().kind(), ErrorKind::Corrupt);
+    assert_eq!(
+        check(&fixture(|_| {})).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+}

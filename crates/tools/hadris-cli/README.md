@@ -34,7 +34,7 @@ cargo build --locked --release -p hadris-cli
 | `hadris fat` | `info`, `stat`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `fragmentation`, `chain` |
 | `hadris iso` | `info`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `mkisofs` |
 | `hadris udf` | `info`, `ls`, `tree`, `cat`, `extract`, `create`, `verify`, `bridge`, `compare` |
-| `hadris dmg` | `info`, `convert` (read-only UDIF input) |
+| `hadris dmg` | `info`, `verify`, `convert` (read-only UDIF input) |
 | `hadris apfs` | `info`, `ls`, `stat`, `cat`, `extract` (experimental, read-only) |
 | `hadris cpio` | `info`, `ls`, `cat`, `extract`, `create` |
 | `hadris detect` | Lists every format an image or device holds |
@@ -57,9 +57,9 @@ hadris extract disk.img -o out --partition 1
 hadris stat disk.img /docs/a.txt
 ```
 
-`--partition <slot>` selects a partition by its slot in the MBR or GPT: the
-GPT entry index, the MBR slot (0 to 3), or 4 and up for MBR logical
-partitions; Linux partition numbers are one higher. The `fat`, `iso` and
+`--partition <slot>` selects a zero-based GPT or Apple Partition Map entry,
+an MBR slot (0 to 3), or a logical MBR partition (4 and up).
+Apple Partition Map slots include the map partition itself. The `fat`, `iso` and
 `udf` commands that read an image also take `--partition`, or `--offset
 <bytes>` for a volume at a byte offset that is a multiple of the block size.
 `hadris fat` finds FAT and exFAT with `hadris detect`'s rules, and
@@ -89,6 +89,7 @@ the entire decoded disk to a raw image, including the partition table.
 ```bash
 hadris detect disk.dmg
 hadris dmg info disk.dmg
+hadris dmg verify disk.dmg
 hadris ls disk.dmg
 hadris apfs info disk.dmg --gpt
 hadris extract disk.dmg -o files --partition 0
@@ -100,9 +101,28 @@ uncompressed, ADC, zlib, bzip2, LZFSE and XZ/LZMA2 images. Encrypted DMG
 wrappers are unsupported. The filesystem inside must be supported to list
 or extract files. HFS+ and HFSX support is read-only.
 Use `hadris ls disk.dmg`, `hadris cat disk.dmg /README` or
-`hadris extract disk.dmg -o files` directly. The reader supports data forks
-and file hard links. It skips resource forks and extended attributes.
-It cannot decode files compressed with `decmpfs` or replay a journal.
+`hadris extract disk.dmg -o files` directly. The reader supports file hard links
+and decodes stored, zlib, LZVN and LZFSE files compressed with `decmpfs`.
+Use `hadris cat disk.dmg /file --resource-fork > fork.bin` for the raw
+resource fork. Extraction writes the logical file contents and skips resource
+forks and extended attributes. The reader does not replay journals.
+
+`hadris dmg verify` checks recorded CRC-32 values for stored data, block
+maps and the master checksum. It does not check signatures.
+
+To run the optional installer test, save these two fixtures in a temporary
+directory outside the checkout. The test checks the DMG, lists its root,
+extracts the app and compares its Info.plist with a direct read. It never
+launches the app.
+
+| File | Installer | SHA-256 |
+|---|---|---|
+| `vlc.dmg` | [VLC 3.0.24 arm64](https://download.videolan.org/pub/videolan/vlc/3.0.24/macosx/vlc-3.0.24-arm64.dmg) | `64a89d93cdd30b0e97131743e246373db82d6826ea882d265d46d74b136da2b7` |
+| `rect.dmg` | [Rectangle 0.93](https://github.com/rxhanson/Rectangle/releases/download/v0.93/Rectangle0.93.dmg) | `848817526f3f7bd41f73cce295582523ff7bb4746ed64723575659574f298a76` |
+
+```sh
+HADRIS_INSTALLER_DIR=/path/to/fixtures cargo test --release -p hadris-cli --test dmg_cli real_app_installers -- --ignored
+```
 
 UDF `create` and `bridge` accept writable revisions `1.02`, `1.50`, `2.00`
 and `2.01`. Revisions `2.50` and `2.60` require metadata partitions and are

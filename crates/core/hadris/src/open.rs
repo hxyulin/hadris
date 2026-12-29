@@ -160,6 +160,7 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
     if !read_at(dev, &mut buf, 0, &mut sector).await? {
         return Ok(found);
     }
+    let apple_unit = u16::from_be_bytes([sector[2], sector[3]]);
     let signed = sector[510..512] == [0x55, 0xAA];
     let Some(mut raw) = BlockBuf::<[u8; MAX_BLOCK]>::new(block) else {
         return Ok(found);
@@ -174,6 +175,11 @@ pub async fn detect<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<Detection,
         found.push(ImageFormat::Ntfs, None);
     } else if signed && &sector[3..11] == b"EXFAT   " {
         found.push(ImageFormat::ExFat, damage(exio::read_boot(&mut &mut *dev, &mut raw).await)?);
+    } else if &sector[..2] == b"ER" && apple_unit >= 512 && apple_unit.is_power_of_two() {
+        let mut signature = [0; 2];
+        let at = u64::from(apple_unit);
+        let valid = read_at(dev, &mut buf, at, &mut signature).await? && &signature == b"PM";
+        found.push(ImageFormat::Apm, (!valid).then(|| ErrorKind::Corrupt.into()));
     } else if let Some(table) = partition_table(&sector) {
         let gpt = match table {
             Table::Mbr => false,
@@ -404,7 +410,7 @@ pub async fn open<D: BlockDevice>(mut dev: D, options: MountOptions) -> Result<A
                 other.get_or_insert("an NTFS volume, which is not mounted here");
                 continue;
             }
-            ImageFormat::Mbr | ImageFormat::Gpt => {
+            ImageFormat::Apm | ImageFormat::Mbr | ImageFormat::Gpt => {
                 other.get_or_insert("a partition table, not a filesystem");
                 continue;
             }

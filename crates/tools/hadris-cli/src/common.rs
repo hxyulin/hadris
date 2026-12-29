@@ -78,7 +78,7 @@ pub type Device = Partition<Image>;
 /// Where in an image or disk the volume a command reads starts.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct Locate {
-    /// Partition table slot of the volume: the GPT entry index, the MBR slot
+    /// Zero-based Apple or GPT entry index, MBR primary slot
     /// (0 to 3), or 4 and up for MBR logical partitions
     #[arg(long, conflicts_with = "offset")]
     pub partition: Option<usize>,

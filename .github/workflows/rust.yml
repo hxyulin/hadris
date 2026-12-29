@@ -76,7 +76,7 @@ jobs:
             async_contract:
               - 'crates/core/{hadris,hadris-io,hadris-storage,hadris-fs,hadris-macros}/**'
               - 'crates/optical/{hadris-iso,hadris-iso-raw,hadris-udf,hadris-udf-raw}/**'
-              - 'crates/block/{hadris-dmg,hadris-hfsplus,hadris-part,hadris-fat,hadris-fat-raw,hadris-ntfs,hadris-apfs}/**'
+              - 'crates/block/{hadris-decmpfs,hadris-dmg,hadris-hfsplus,hadris-part,hadris-fat,hadris-fat-raw,hadris-ntfs,hadris-apfs}/**'
               - 'crates/archive/hadris-cpio/**'
               - 'Cargo.{toml,lock}'
               - 'rust-toolchain.toml'
@@ -827,7 +827,9 @@ jobs:
       - name: Miri - hadris-dmg (UDIF metadata)
         run: cargo miri test -p hadris-dmg --test read rejects_invalid_trailers_and_plists
       - name: Miri - hadris-part (on-disk layouts, CRC, UTF-16 partition names)
-        run: cargo miri test -p hadris-part --lib
+        run: |
+          cargo miri test -p hadris-part --lib
+          cargo miri test -p hadris-part --test read apple_map_uses_device_units_and_rejects_bad_ranges
       - name: Miri - HFS+ catalog records
         run: cargo miri test -p hadris-hfsplus --test read malformed_names_geometry_extents_and_leaf_chains
       - name: Miri - hadris-apfs (layouts and record decoding)

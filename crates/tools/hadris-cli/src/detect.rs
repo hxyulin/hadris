@@ -43,6 +43,7 @@ pub fn name(format: ImageFormat) -> String {
         ImageFormat::Udf => "UDF".into(),
         ImageFormat::IsoUdfBridge => "ISO 9660 and UDF bridge".into(),
         ImageFormat::Cpio(format) => format!("cpio ({format:?})"),
+        ImageFormat::Apm => "Apple Partition Map".into(),
         ImageFormat::Mbr => "MBR partition table".into(),
         ImageFormat::Gpt => "GPT partition table".into(),
         ImageFormat::Apfs => "APFS container".into(),

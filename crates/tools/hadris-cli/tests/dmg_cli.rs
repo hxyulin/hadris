@@ -215,3 +215,56 @@ fn macos_hfsplus_dmg() {
         std::path::Path::new("Docs/Café.txt")
     );
 }
+
+#[test]
+fn apple_map_with_compressed_file_and_resource_fork() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let volume = hfsplus::compressed(1, 5, b"hello", b"resource");
+    let mut disk = vec![0; 1024];
+    disk[..4].copy_from_slice(b"ER\x02\0");
+    disk[512..514].copy_from_slice(b"PM");
+    disk[516..520].copy_from_slice(&1u32.to_be_bytes());
+    disk[520..524].copy_from_slice(&2u32.to_be_bytes());
+    disk[524..528].copy_from_slice(&((volume.len() / 512) as u32).to_be_bytes());
+    disk[560..569].copy_from_slice(b"Apple_HFS");
+    disk.extend(volume);
+    fs::write(dir.join("disk"), image(&disk)).unwrap();
+    let detect = run(dir, &["detect", "disk"]);
+    assert_eq!(detect.stdout, b"DMG (UDIF)\nApple Partition Map\n");
+    let data = run(dir, &["cat", "disk", "/file", "--partition", "0"]);
+    assert!(data.status.success(), "{data:?}");
+    assert_eq!(data.stdout, b"hello");
+    let fork = run(dir, &["cat", "disk", "/file", "--resource-fork"]);
+    assert!(fork.status.success(), "{fork:?}");
+    assert_eq!(fork.stdout, b"resource");
+    assert!(!run(dir, &["dmg", "verify", "disk"]).status.success());
+}
+
+#[test]
+#[ignore = "requires the installer fixtures listed in the CLI README"]
+fn real_app_installers() {
+    let fixtures = std::path::PathBuf::from(std::env::var_os("HADRIS_INSTALLER_DIR").unwrap())
+        .canonicalize()
+        .unwrap();
+    for (image, app) in [("vlc.dmg", "VLC"), ("rect.dmg", "Rectangle")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = fixtures.join(image);
+        let path = file.to_str().unwrap();
+        let success = |args: &[&str]| {
+            let out = run(tmp.path(), args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            out.stdout
+        };
+        success(&["dmg", "verify", path]);
+        let bundle = format!("{app}.app");
+        let listing = String::from_utf8(success(&["ls", path])).unwrap();
+        assert!(listing.lines().any(|s| s == format!("{bundle}/")));
+        let info = success(&["cat", path, &format!("/{bundle}/Contents/Info.plist")]);
+        assert!(!info.is_empty());
+        success(&["extract", path, "-p", &format!("/{bundle}"), "-o", "out"]);
+        let contents = tmp.path().join("out").join(&bundle).join("Contents");
+        assert_eq!(fs::read(contents.join("Info.plist")).unwrap(), info);
+        assert!(contents.join("MacOS").join(app).metadata().unwrap().len() > 0);
+    }
+}

@@ -10,7 +10,7 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 use crate::{u16be, u32be};
 
 pub(crate) const ROOT: NodeId = NodeId::new(2).unwrap();
-pub(crate) type Overflow = BTreeMap<(u32, u32), [u8; 64]>;
+pub(crate) type Overflow = BTreeMap<(u32, u8, u32), [u8; 64]>;
 
 #[derive(Debug, Default)]
 pub(crate) struct Fork {
@@ -33,7 +33,13 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
-    pub fn fork(self, id: u32, bytes: &[u8], overflow: &Overflow) -> Result<Fork, ErrorKind> {
+    pub fn fork(
+        self,
+        id: u32,
+        kind: u8,
+        bytes: &[u8],
+        overflow: &Overflow,
+    ) -> Result<Fork, ErrorKind> {
         let len = u64::from_be_bytes(bytes[..8].try_into().map_err(|_| Corrupt)?);
         let blocks = u32be(bytes, 12);
         let size = u64::from(self.size);
@@ -67,7 +73,7 @@ impl Geometry {
             if used == before {
                 return Err(Corrupt);
             }
-            descriptors = overflow.get(&(id, used)).ok_or(Corrupt)?;
+            descriptors = overflow.get(&(id, kind, used)).ok_or(Corrupt)?;
         }
         Ok(Fork { len, spans })
     }
@@ -77,8 +83,8 @@ pub(crate) fn overflow_record(map: &mut Overflow, record: &[u8]) -> Result<(), E
     if record.len() != 76 || u16be(record, 0) != 10 {
         return Err(Corrupt);
     }
-    if record[2] == 0 {
-        let key = (u32be(record, 4), u32be(record, 8));
+    if matches!(record[2], 0 | 0xff) {
+        let key = (u32be(record, 4), record[2], u32be(record, 8));
         if map
             .insert(key, record[12..].try_into().map_err(|_| Corrupt)?)
             .is_some()
@@ -118,7 +124,22 @@ pub(crate) struct Node {
     pub parent: NodeId,
     pub meta: Metadata,
     pub data: Fork,
+    pub resource: Fork,
     pub compressed: bool,
+    pub compression: Option<Compression>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Compression {
+    pub method: u32,
+    pub offset: u64,
+    pub len: usize,
+}
+
+impl Compression {
+    pub fn encoding(&self) -> Result<(hadris_decmpfs::Codec, hadris_decmpfs::Layout), ErrorKind> {
+        hadris_decmpfs::encoding(self.method, cfg!(feature = "std")).ok_or(Unsupported)
+    }
 }
 
 #[derive(Debug)]
@@ -133,6 +154,7 @@ pub(crate) struct Catalog {
     nodes: BTreeMap<NodeId, Node>,
     children: BTreeMap<NodeId, Vec<Entry>>,
     private: Option<NodeId>,
+    pub attributes: Fork,
     pub sensitive: bool,
     pub label: String,
 }
@@ -189,7 +211,7 @@ impl Catalog {
         let fork = if folder {
             Fork::default()
         } else {
-            let fork = geo.fork(cnid, &data[88..168], overflow)?;
+            let fork = geo.fork(cnid, 0, &data[88..168], overflow)?;
             meta = meta
                 .with_len(fork.len)
                 .with_allocated(u64::from(u32be(data, 100)) * u64::from(geo.size));
@@ -199,7 +221,13 @@ impl Catalog {
             parent,
             meta,
             data: fork,
-            compressed: data[41] & 0x20 != 0,
+            resource: if folder {
+                Fork::default()
+            } else {
+                geo.fork(cnid, 0xff, &data[168..248], overflow)?
+            },
+            compressed: kind.is_file() && data[41] & 0x20 != 0,
+            compression: None,
         };
         if self.nodes.insert(id, node).is_some() {
             return Err(Corrupt);
@@ -228,6 +256,56 @@ impl Catalog {
             .entry(parent)
             .or_default()
             .push(Entry { id, name, link });
+        Ok(())
+    }
+
+    pub fn needs_attributes(&self) -> bool {
+        self.nodes.values().any(|node| node.compressed)
+    }
+
+    pub fn attribute(&mut self, record: &[u8], at: u64) -> Result<(), ErrorKind> {
+        if record.len() < 14 {
+            return Err(Corrupt);
+        }
+        let end = 2 + usize::from(u16be(record, 0));
+        if end != 14 + 2 * usize::from(u16be(record, 12)) || end + 4 > record.len() {
+            return Err(Corrupt);
+        }
+        let Some(id) = NodeId::new(u64::from(u32be(record, 4))) else {
+            return Ok(());
+        };
+        let Some(node) = self.nodes.get_mut(&id).filter(|n| n.compressed) else {
+            return Ok(());
+        };
+        if !record[14..end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .eq("com.apple.decmpfs".encode_utf16())
+        {
+            return Ok(());
+        }
+        let value = &record[end..];
+        if u32be(value, 0) != 0x10 {
+            return Ok(());
+        }
+        if value.len() < 32 || u32be(record, 8) != 0 || node.compression.is_some() {
+            return Err(Corrupt);
+        }
+        let n = u32be(value, 12) as usize;
+        if n < 16 || n > value.len() - 16 || &value[16..20] != b"fpmc" {
+            return Err(Corrupt);
+        }
+        let method = u32::from_le_bytes(value[20..24].try_into().map_err(|_| Corrupt)?);
+        let size = u64::from_le_bytes(value[24..32].try_into().map_err(|_| Corrupt)?);
+        node.meta = node.meta.with_len(size);
+        node.compression = Some(Compression {
+            method,
+            offset: at + end as u64 + 32,
+            len: n - 16,
+        });
         Ok(())
     }
 
@@ -311,7 +389,7 @@ impl Catalog {
         Ok(found.id)
     }
 
-    pub fn data(&self, id: NodeId, link: bool) -> Result<&Fork, ErrorKind> {
+    pub fn data(&self, id: NodeId, link: bool) -> Result<&Node, ErrorKind> {
         let node = self.node(id)?;
         match node.meta.file_type() {
             FileType::Symlink if link => {}
@@ -322,8 +400,8 @@ impl Catalog {
             _ => return Err(Unsupported),
         }
         if node.compressed {
-            return Err(Unsupported);
+            node.compression.as_ref().ok_or(Unsupported)?.encoding()?;
         }
-        Ok(&node.data)
+        Ok(node)
     }
 }

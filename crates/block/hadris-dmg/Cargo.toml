@@ -24,6 +24,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+crc.workspace = true
 bzip2-turbo-rs = { version = "0.1.1", default-features = false, optional = true }
 lzfse_rust = { version = "0.2", optional = true }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["xz"], optional = true }

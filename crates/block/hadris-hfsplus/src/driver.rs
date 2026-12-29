@@ -52,7 +52,7 @@ async fn scan<D: BlockDevice>(
     dev: &mut D,
     fork: &Fork,
     catalog: bool,
-    mut visit: impl FnMut(&[u8]) -> Result<(), ErrorKind>,
+    mut visit: impl FnMut(&[u8], u64) -> Result<(), ErrorKind>,
 ) -> FsResult<u8, D::Error> {
     let mut header = [0; 52];
     read_fork(dev, fork, 0, &mut header).await?;
@@ -101,7 +101,10 @@ async fn scan<D: BlockDevice>(
             if end <= start || end > limit || end % 2 != 0 {
                 return Err(Corrupt.into());
             }
-            visit(&buf[start..end])?;
+            visit(
+                &buf[start..end],
+                u64::from(next) * size as u64 + start as u64,
+            )?;
             start = end;
         }
         previous = next;
@@ -111,6 +114,74 @@ async fn scan<D: BlockDevice>(
         return Err(Corrupt.into());
     }
     Ok(compare)
+}
+
+async fn compressed_read<D: BlockDevice>(
+    dev: &mut D,
+    attrs: &Fork,
+    resource: &Fork,
+    compression: &crate::catalog::Compression,
+    size: u64,
+    offset: u64,
+    out: &mut [u8],
+) -> FsResult<usize, D::Error> {
+    use hadris_decmpfs::{CHUNK_SIZE, Layout, Table};
+    let (codec, layout) = compression.encoding()?;
+    let len = size.saturating_sub(offset).min(out.len() as u64) as usize;
+    if len == 0 {
+        return Ok(0);
+    }
+    if layout == Layout::Attribute {
+        if size > 4 << 20 {
+            return Err(LimitExceeded.into());
+        }
+        let mut encoded = vec![0; compression.len];
+        read_fork(dev, attrs, compression.offset, &mut encoded).await?;
+        let mut decoded = vec![0; size as usize];
+        codec.decode(&encoded, &mut decoded).map_err(|_| Corrupt)?;
+        out[..len].copy_from_slice(&decoded[offset as usize..offset as usize + len]);
+        return Ok(len);
+    }
+    let chunks = size.div_ceil(CHUNK_SIZE as u64);
+    let table = if layout == Layout::ZlibFork {
+        let mut header = [0; 16];
+        read_fork(dev, resource, 0, &mut header).await?;
+        let range = hadris_decmpfs::zlib_resource(header, resource.len).map_err(|_| Corrupt)?;
+        let mut head = [0; 8];
+        read_fork(dev, resource, range.start, &mut head).await?;
+        Table::zlib(range, head, chunks)
+    } else {
+        let mut first = [0; 4];
+        read_fork(dev, resource, 0, &mut first).await?;
+        Table::offsets(first, chunks, resource.len)
+    }
+    .map_err(|_| Corrupt)?;
+    let mut encoded = vec![0; CHUNK_SIZE + 1];
+    let mut decoded = vec![0; CHUNK_SIZE];
+    let mut done = 0;
+    while done < len {
+        let pos = offset + done as u64;
+        let index = pos / CHUNK_SIZE as u64;
+        let start = index * CHUNK_SIZE as u64;
+        let n = (size - start).min(CHUNK_SIZE as u64) as usize;
+        let mut pair = [0; 8];
+        read_fork(
+            dev,
+            resource,
+            table.entry(index).map_err(|_| Corrupt)?,
+            &mut pair,
+        )
+        .await?;
+        let range = table.range(pair).map_err(|_| Corrupt)?;
+        let raw = &mut encoded[..(range.end - range.start) as usize];
+        read_fork(dev, resource, range.start, raw).await?;
+        codec.decode(raw, &mut decoded[..n]).map_err(|_| Corrupt)?;
+        let within = (pos - start) as usize;
+        let take = (n - within).min(len - done);
+        out[done..done + take].copy_from_slice(&decoded[within..within + take]);
+        done += take;
+    }
+    Ok(len)
 }
 
 async fn load<D: BlockDevice>(dev: &mut D) -> FsResult<(Catalog, FsStats, bool), D::Error> {
@@ -135,13 +206,16 @@ async fn load<D: BlockDevice>(dev: &mut D) -> FsResult<(Catalog, FsStats, bool),
     )
     .with_file_count(u64::from(u32be(&header, 32)) + u64::from(u32be(&header, 36)));
     let mut overflow = Overflow::new();
-    let extents = geo.fork(3, &header[192..272], &overflow)?;
+    let extents = geo.fork(3, 0, &header[192..272], &overflow)?;
     if extents.len != 0 {
-        scan(dev, &extents, false, |r| overflow_record(&mut overflow, r)).await?;
+        scan(dev, &extents, false, |r, _| {
+            overflow_record(&mut overflow, r)
+        })
+        .await?;
     }
-    let fork = geo.fork(4, &header[272..352], &overflow)?;
+    let fork = geo.fork(4, 0, &header[272..352], &overflow)?;
     let mut catalog = Catalog::default();
-    let compare = scan(dev, &fork, true, |record| {
+    let compare = scan(dev, &fork, true, |record, _| {
         catalog.insert(record, geo, &overflow)
     })
     .await?;
@@ -151,6 +225,13 @@ async fn load<D: BlockDevice>(dev: &mut D) -> FsResult<(Catalog, FsStats, bool),
             0xcf => false,
             _ => return Err(ErrorKind::Unsupported.into()),
         };
+    }
+    if catalog.needs_attributes() {
+        let attrs = geo.fork(8, 0, &header[352..432], &overflow)?;
+        if attrs.len != 0 {
+            scan(dev, &attrs, false, |r, at| catalog.attribute(r, at)).await?;
+            catalog.attributes = attrs;
+        }
     }
     catalog.finish()?;
     Ok((catalog, stats, hfsx))
@@ -175,6 +256,46 @@ impl<D: BlockDevice> HfsPlusFs<D> {
             }),
             Err(err) => Err(MountError::new(err, dev)),
         }
+    }
+
+    /// Returns the raw resource fork length, including any decmpfs payload.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unknown nodes and directories.
+    pub fn resource_fork_len(&self, node: NodeId) -> FsResult<u64, D::Error> {
+        let entry = self.catalog.node(node)?;
+        if entry.meta.file_type().is_dir() {
+            return Err(ErrorKind::IsADirectory.into());
+        }
+        Ok(entry.resource.len)
+    }
+
+    /// Reads bytes from a raw resource fork, returning zero at EOF.
+    ///
+    /// # Errors
+    ///
+    /// Propagates node, extent and device errors.
+    pub async fn read_resource_fork(
+        &mut self,
+        node: NodeId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> FsResult<usize, D::Error> {
+        let len = self
+            .resource_fork_len(node)?
+            .saturating_sub(offset)
+            .min(buf.len() as u64) as usize;
+        if len != 0 {
+            read_fork(
+                &mut self.dev,
+                &self.catalog.node(node)?.resource,
+                offset,
+                &mut buf[..len],
+            )
+            .await?;
+        }
+        Ok(len)
     }
 
     /// Whether the volume uses HFSX. Its catalog determines case sensitivity.
@@ -250,7 +371,7 @@ impl<D: BlockDevice> FileSystem for HfsPlusFs<D> {
     }
     async fn stat(&mut self, node: NodeId) -> FsResult<Metadata, D::Error> {
         let n = self.catalog.node(node)?;
-        if n.compressed {
+        if n.compressed && n.compression.is_none() {
             return Err(ErrorKind::Unsupported.into());
         }
         Ok(n.meta)
@@ -272,7 +393,7 @@ impl<D: BlockDevice> FileSystem for HfsPlusFs<D> {
             DirCursor::from_raw(index as u64 + 1),
         )
         .map_err(|_| Corrupt)?;
-        Ok(Some(if node.compressed {
+        Ok(Some(if node.compressed && node.compression.is_none() {
             item
         } else {
             item.with_complete_metadata()
@@ -283,7 +404,7 @@ impl<D: BlockDevice> FileSystem for HfsPlusFs<D> {
         node: NodeId,
         buf: &'b mut [u8],
     ) -> FsResult<&'b [u8], D::Error> {
-        let fork = self.catalog.data(node, true)?;
+        let fork = &self.catalog.data(node, true)?.data;
         let len = usize::try_from(fork.len).map_err(|_| LimitExceeded)?;
         let out = buf.get_mut(..len).ok_or(LimitExceeded)?;
         read_fork(&mut self.dev, fork, 0, out).await?;
@@ -309,7 +430,20 @@ impl<D: BlockDevice> FileSystem for HfsPlusFs<D> {
         offset: u64,
         buf: &mut [u8],
     ) -> FsResult<usize, D::Error> {
-        let fork = self.catalog.data(node, false)?;
+        let entry = self.catalog.data(node, false)?;
+        let fork = &entry.data;
+        if let Some(compression) = &entry.compression {
+            return compressed_read(
+                &mut self.dev,
+                &self.catalog.attributes,
+                &entry.resource,
+                compression,
+                entry.meta.len(),
+                offset,
+                buf,
+            )
+            .await;
+        }
         let len = fork.len.saturating_sub(offset).min(buf.len() as u64) as usize;
         if len != 0 {
             read_fork(&mut self.dev, fork, offset, &mut buf[..len]).await?;

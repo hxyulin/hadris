@@ -26,7 +26,14 @@ image. Both modes require an allocator. The default features are `std`,
 The reader limits the XML property list, each compressed chunk and each
 inflated chunk to 16 MiB apiece. XZ decoder memory is limited to 32 MiB
 per block. Opening an image with a disabled codec returns `Unsupported`.
-It does not verify UDIF disk checksums or signatures. Encrypted images,
+
+Call `sync::verify(&mut disk)` or `async_::verify(&mut disk).await` to check
+the recorded CRC-32 values for stored data, decoded block maps and the master
+checksum. Verification reads the covered data and reports missing coverage
+or unsupported checksum types. Opening a disk alone skips this work.
+These checks do not authenticate the image or its publisher.
+
+Encrypted images,
 split images, legacy resource forks and other compression methods are
 outside this preview. The filesystem inside the image needs its own reader.
 

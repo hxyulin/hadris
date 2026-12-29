@@ -14,6 +14,7 @@ const COMMENT: u32 = 0x7fff_fffe;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Source {
     Zero,
+    Skip,
     Raw(u64),
     Compressed {
         codec: Codec,
@@ -54,7 +55,13 @@ fn value<'a, 'input>(
     found.ok_or(Corrupt)
 }
 
-pub(crate) fn parse(plist: &[u8], trailer: Trailer) -> Result<Vec<Chunk>, ErrorKind> {
+#[derive(Debug)]
+pub(crate) struct BlockMap {
+    pub chunks: Vec<Chunk>,
+    pub checks: Vec<(u64, u64, crate::Checksum)>,
+}
+
+pub(crate) fn parse(plist: &[u8], trailer: Trailer) -> Result<BlockMap, ErrorKind> {
     let text = core::str::from_utf8(plist).map_err(|_| Corrupt)?;
     if text.contains("<!ENTITY") {
         return Err(Unsupported);
@@ -79,6 +86,7 @@ pub(crate) fn parse(plist: &[u8], trailer: Trailer) -> Result<Vec<Chunk>, ErrorK
     )?;
     let maps = value(fork, "blkx", "array")?;
     let mut chunks = Vec::new();
+    let mut checks = Vec::new();
     for dict in maps.children().filter(Node::is_element) {
         let data = value(dict, "Data", "data")?;
         let encoded: Vec<_> = data
@@ -89,6 +97,11 @@ pub(crate) fn parse(plist: &[u8], trailer: Trailer) -> Result<Vec<Chunk>, ErrorK
             .collect();
         let bytes = STANDARD.decode(encoded).map_err(|_| Corrupt)?;
         append_map(&bytes, trailer, &mut chunks)?;
+        checks.push((
+            be64(&bytes, 8),
+            be64(&bytes, 16),
+            crate::Checksum::parse(&bytes, 64),
+        ));
     }
     chunks.sort_unstable_by_key(|chunk| chunk.first);
     let mut next = 0;
@@ -101,7 +114,7 @@ pub(crate) fn parse(plist: &[u8], trailer: Trailer) -> Result<Vec<Chunk>, ErrorK
     if next != trailer.sectors {
         return Err(Corrupt);
     }
-    Ok(chunks)
+    Ok(BlockMap { chunks, checks })
 }
 
 fn append_map(data: &[u8], trailer: Trailer, chunks: &mut Vec<Chunk>) -> Result<(), ErrorKind> {
@@ -149,7 +162,8 @@ fn append_map(data: &[u8], trailer: Trailer, chunks: &mut Vec<Chunk>) -> Result<
             .ok_or(Corrupt)?;
         let offset = trailer.data_offset + pos;
         let source = match kind {
-            0 | 2 if len == 0 => Source::Zero,
+            0 if len == 0 => Source::Zero,
+            2 if len == 0 => Source::Skip,
             1 if len == sectors * SECTOR => Source::Raw(offset),
             0..=2 | END => return Err(Corrupt),
             _ => {

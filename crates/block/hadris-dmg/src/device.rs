@@ -12,12 +12,13 @@ const SIZE: BlockSize = BlockSize::new(512).expect("512 is a power of two");
 /// A read-only disk backed by a UDIF image. Caches one decoded chunk.
 #[derive(Debug)]
 pub struct Dmg<D> {
-    source: D,
-    trailer: Trailer,
-    chunks: Vec<Chunk>,
+    pub(crate) source: D,
+    pub(crate) trailer: Trailer,
+    pub(crate) chunks: Vec<Chunk>,
+    pub(crate) checks: Vec<(u64, u64, crate::Checksum)>,
     compressed: Vec<u8>,
     decoded: Vec<u8>,
-    cached: Option<usize>,
+    pub(crate) cached: Option<usize>,
 }
 
 impl<D: ErrorType> ErrorType for Dmg<D> {
@@ -25,11 +26,12 @@ impl<D: ErrorType> ErrorType for Dmg<D> {
 }
 
 impl<D> Dmg<D> {
-    pub(crate) fn new(source: D, trailer: Trailer, chunks: Vec<Chunk>) -> Self {
+    pub(crate) fn new(source: D, trailer: Trailer, map: crate::map::BlockMap) -> Self {
         Self {
             source,
             trailer,
-            chunks,
+            chunks: map.chunks,
+            checks: map.checks,
             compressed: Vec::new(),
             decoded: Vec::new(),
             cached: None,
@@ -88,7 +90,7 @@ impl<D: ErrorType> Dmg<D> {
             let len = available.min((buf.len() - *done) as u64) as usize;
             let target = &mut buf[*done..*done + len];
             match chunk.source {
-                Source::Zero => target.fill(0),
+                Source::Zero | Source::Skip => target.fill(0),
                 Source::Raw(pos) => ready!(read(
                     &mut self.source,
                     BlockIndex::new(pos + offset),

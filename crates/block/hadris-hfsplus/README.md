@@ -23,10 +23,15 @@ decomposition and, on case-insensitive catalogs, Unicode simple case
 folding. This can differ from Apple's historical comparison tables.
 Ambiguous fallback matches return `Unsupported`.
 
+Use `resource_fork_len` and `read_resource_fork` for the raw resource fork.
+Normal file reads decode `com.apple.decmpfs` data stored inline or in a
+resource fork. Stored and zlib methods work with either I/O mode. LZVN and
+LZFSE require `std`. Inline data can expand to at most 4 MiB. Resource fork
+reads decode only the 64 KiB chunks covering the requested range.
+
 Use clean, unmounted volumes. The reader does not replay journals, repair
-damage, or read classic HFS wrappers, resource forks, extended attributes,
-directory hard links or compressed file contents (`decmpfs`). The image
-container may still use any compression method supported by `hadris-dmg`.
+damage, read classic HFS wrappers or directory hard links, or provide
+general extended attribute access.
 
 The disk layout follows Apple's [HFS Plus Volume Format](https://developer.apple.com/library/archive/technotes/tn/tn1150.html).
 Run `cargo test -p hadris-hfsplus --all-features` for portable tests.

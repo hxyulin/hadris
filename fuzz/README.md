@@ -18,6 +18,8 @@ and upload crash inputs. `Cargo.lock` is committed so those builds are reproduci
 | `iso_read`  | `IsoFs::mount` + `Session::open` + `Volume::read_link` / `read_tree` + recursive read | volume descriptors, El Torito and hybrid boot tables, directory records, RRIP (including file-backed symlinks), multi-extent reads |
 | `udf_read`  | `UdfFs::mount` + node API walk + `read_tree` | anchor/VDS/FSD, physical/VAT/sparable/metadata partitions, File Entry, allocation descriptors, FIDs |
 | `apfs_read` | `Container` + `ApfsFs::mount` / `mount_snapshot` / `mount_with_password` / `mount_writable` | container/volume superblocks, B-trees, decmpfs (stored/zlib/LZVN/LZFSE), snapshots, keybags/encryption, bounded writable mutations |
+| `dmg_read` | `sync::open` and sector reads | Round-trip generated zlib UDIF data and compare cached sector reads with the source |
+| `hfsplus_read` | `HfsPlusFs::mount`, `read`, `read_resource_fork` | Compare partial reads of a generated decmpfs file and its raw resource fork with the original bytes |
 | `detect_open`| `hadris::sync::detect`, `detect_partitions`, `open`, `open_partition`, `open_apfs` | umbrella format detection, partition probing, and `AnyFs` mounting across block sizes |
 | `fat_ops`   | `format` + fuzz-driven create/write/delete/rename/write-at/set-len ops on `FatFs` | FAT write path vs a shadow model, `check` after sync, verified after remount |
 | `exfat_ops` | `format` + the same op stream on `ExFatFs` with 512-byte clusters | exFAT write path, directory growth and entry sets across clusters vs a shadow model, `check` after sync, verified after remount |
@@ -47,7 +49,7 @@ cargo +nightly fuzz run cpio_read -- -runs=0           # replay corpus only, the
 Replay every corpus after pulling or before a release:
 
 ```bash
-for t in cpio_read fat_read exfat_read ntfs_read part_read iso_read udf_read apfs_read detect_open fat_ops exfat_ops; do
+for t in cpio_read fat_read exfat_read ntfs_read part_read iso_read udf_read apfs_read dmg_read hfsplus_read detect_open fat_ops exfat_ops; do
   cargo +nightly fuzz run "$t" -- -runs=0
 done
 ```
@@ -96,6 +98,7 @@ These seeds are committed as well, and `gen-seeds.sh` does not rewrite them:
   the same tree with a symlink, written by `hadris iso create` and cut after its
   last non-zero sector; plus `seed-boot-hybrid.iso` (El Torito + hybrid MBR)
   and `seed-file-backed-symlink.iso` (Rock Ridge file-backed symlink).
+- `corpus/dmg_read/` and `corpus/hfsplus_read/` hold payloads for valid generated images.
 - `corpus/apfs_read/seed-*`: 1-byte selector seeds exercising the plain
   writable, compressed (`decmpfs`/zlib/LZVN/LZFSE) + snapshot, and encrypted
   keybag APFS templates.

@@ -113,6 +113,16 @@
   ],
   "block": [
     {
+      "crate": "hadris-decmpfs",
+      "tier": "no-std",
+      "features": ""
+    },
+    {
+      "crate": "hadris-decmpfs",
+      "tier": "std",
+      "features": "lzfse"
+    },
+    {
       "crate": "hadris-hfsplus",
       "tier": "header",
       "features": ""
