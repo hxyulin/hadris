@@ -541,10 +541,7 @@ fn is_windows_special(name: &str) -> bool {
 }
 
 pub fn is_plain_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if name.contains(['\\', '\0'])
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-    {
+    if name.contains(['\\', '\0']) {
         return false;
     }
     #[cfg(windows)]
@@ -612,10 +609,11 @@ mod tests {
     fn plain_name_rejects_traversal_drive_prefixes_and_windows_specials() {
         assert!(is_plain_name("docs"));
         assert!(is_plain_name("guide.txt"));
-        for bad in [
-            "", ".", "..", "a/b", "/etc", "a\\b", "a\0b", "C:", "C:evil", "c:sub",
-        ] {
+        for bad in ["", ".", "..", "a/b", "/etc", "a\\b", "a\0b"] {
             assert!(!is_plain_name(bad), "{bad:?}");
+        }
+        for drive in ["C:", "C:evil", "c:sub"] {
+            assert_eq!(is_plain_name(drive), !cfg!(windows), "{drive:?}");
         }
         for special in [
             "CON", "con.txt", "NUL", "AUX ", "PRN", "COM1", "LPT3", "CONIN$", "CONOUT$",

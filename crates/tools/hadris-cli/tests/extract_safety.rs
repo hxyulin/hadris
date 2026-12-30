@@ -244,7 +244,7 @@ fn iso_extract_selected_dir_refuses_existing_symlink_and_preserves_host_dir_mode
 }
 
 #[test]
-fn iso_extract_rejects_drive_prefixed_selected_directory() {
+fn iso_extract_refuses_a_drive_prefixed_directory_only_on_windows() {
     let temp = tempfile::tempdir().unwrap();
     let image = temp.path().join("drive.iso");
     let mut tree = Tree::new();
@@ -262,8 +262,13 @@ fn iso_extract_rejects_drive_prefixed_selected_directory() {
         "-p",
         "/C:evil",
     ]);
-    assert!(!res.status.success(), "{res:?}");
-    assert!(!out.exists() || std::fs::read_dir(&out).unwrap().count() == 0);
+    if cfg!(windows) {
+        assert!(!res.status.success(), "{res:?}");
+        assert!(!out.exists() || std::fs::read_dir(&out).unwrap().count() == 0);
+        return;
+    }
+    assert!(res.status.success(), "{res:?}");
+    assert_eq!(std::fs::read(out.join("C:evil/file.txt")).unwrap(), b"bad");
 }
 
 #[cfg(unix)]
@@ -356,7 +361,7 @@ fn apfs_extract_selected_dir_refuses_symlink_strips_special_bits_and_rejects_dri
 }
 
 #[test]
-fn apfs_extract_rejects_drive_prefixed_selected_directory() {
+fn apfs_extract_refuses_a_drive_prefixed_directory_only_on_windows() {
     let temp = tempfile::tempdir().unwrap();
     let image = temp.path().join("dirs.apfs");
     write_apfs_with_dirs(&image);
@@ -370,6 +375,11 @@ fn apfs_extract_rejects_drive_prefixed_selected_directory() {
         "-o",
         out_evil.to_str().unwrap(),
     ]);
-    assert!(!res.status.success(), "{res:?}");
-    assert!(!out_evil.exists() || std::fs::read_dir(&out_evil).unwrap().count() == 0);
+    if cfg!(windows) {
+        assert!(!res.status.success(), "{res:?}");
+        assert!(!out_evil.exists() || std::fs::read_dir(&out_evil).unwrap().count() == 0);
+        return;
+    }
+    assert!(res.status.success(), "{res:?}");
+    assert!(out_evil.join("C:evil/x.txt").is_file());
 }

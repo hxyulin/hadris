@@ -322,11 +322,6 @@ pub(crate) fn check_stream_position<E>(offset: u64, actual: u64) -> Result<(), E
     Ok(())
 }
 
-#[cfg(any(feature = "sync", feature = "async"))]
-pub(crate) fn unsupported_stream_flush<E>() -> Error<E> {
-    Error::new(ErrorKind::Unsupported, "stream has no durability barrier")
-}
-
 #[cfg_attr(not(any(feature = "sync", feature = "async")), allow(dead_code))]
 pub(crate) fn past_end<E>(offset: u64) -> Error<E> {
     Error::new(

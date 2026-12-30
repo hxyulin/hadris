@@ -985,6 +985,10 @@ impl<D: BlockDevice> ExFatFs<D> {
         if node != ROOT {
             let (id, _) = self.any_node(node).await?;
             if let Some(id) = id {
+                // Writing this set would overwrite the record of an interrupted one.
+                if self.nodes.get_dirty(id).is_some() && !self.read_only {
+                    self.recover().await?;
+                }
                 self.flush_node(id).await?;
             }
         }

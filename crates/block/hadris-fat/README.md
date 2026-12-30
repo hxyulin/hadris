@@ -97,6 +97,8 @@ but retains dirty-marker ordering and explicit flushes. Set it with
 Publish a buffered image only after a successful `sync` or `unmount`. The tree
 writers `write` and `exfat::write` always buffer, since a new image has nothing
 to protect until it is complete.
+Both policies need a device whose `flush` is durable. A plain writable
+`StreamDevice` is not; wrap its stream in `SyncOnFlush`.
 
 A live mount recovers interrupted writes and dropped futures on the next
 writing call or `sync`. A reset loses that recovery state. Interrupted

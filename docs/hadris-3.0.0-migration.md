@@ -342,6 +342,9 @@ For host images, replace the stream passed to `FatVolume::open` with a
 
 Bytes in memory: `MemDevice::new(bytes, BlockSize::new(512).unwrap())`. Any
 other stream: `StreamDevice::new(StdIo::new(stream), BlockSize::new(512).unwrap())?`.
+Flushing such a device flushes the stream but does not sync a file. Wrap a
+writable stream in `sync::SyncOnFlush` to add a durability barrier, or use
+`FileDevice`, which has one.
 
 Fallible `StreamDevice` constructors in both modes return
 `StreamDeviceError<T, T::Error>`. Call `into_parts()` on the failure to

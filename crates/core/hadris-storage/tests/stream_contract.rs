@@ -53,10 +53,10 @@ fn misplaced_seek_fails_before_read_or_write() {
 }
 
 #[test]
-fn flushing_buffers_alone_cannot_report_durability() {
+fn a_plain_stream_flushes_its_buffers_without_a_barrier() {
     let size = BlockSize::new(4).unwrap();
     let mut device = StreamDevice::with_block_count(Stream::default(), size, 2);
-    assert_eq!(device.flush().unwrap_err().kind(), ErrorKind::Unsupported);
+    device.flush().unwrap();
     assert!(device.get_ref().flushed);
 }
 

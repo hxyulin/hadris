@@ -379,10 +379,7 @@ fn explicit_blocking_bridge_grows_only_when_requested() {
         .0
         .unwrap();
     assert_eq!(growable.block_count(), 3);
-    assert_eq!(
-        run(growable.flush()).0.unwrap_err().kind(),
-        ErrorKind::Unsupported
-    );
+    run(growable.flush()).0.unwrap();
     let cursor = hadris_io::StdIo::new(std::io::Cursor::new(vec![0; 8]));
     let read_only = hadris_storage::ReadOnly::new(cursor);
     let mut device = run(StreamDevice::new(

@@ -441,3 +441,55 @@ fn allocated_contiguous_overlap_is_rejected_even_after_cancelled_validation() {
         }
     }
 }
+
+#[test]
+fn closing_another_file_after_a_cancelled_rename_keeps_the_volume_consistent() {
+    use hadris_fs::{Name, OpenMode, RenameMode};
+    for (replace, fsync) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut fs = common::small(4 << 20, 512);
+        let root = fs.root();
+        let gap = "gap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        common::write(&mut fs, root, gap, b"x");
+        common::write(&mut fs, root, "source.bin", b"source");
+        common::write(&mut fs, root, "other.bin", b"o");
+        if replace {
+            common::write(&mut fs, root, "dest.bin", b"target");
+        }
+        fs.unlink(root, Name::new(gap)).unwrap();
+        let image = fs.unmount().unwrap().into_inner();
+        let mut finished = false;
+        for polls in 0..300 {
+            let dev = cancel::YieldDev(common::device(image.clone(), 512));
+            let mut fs = common::block_on(ExFatFs::mount(dev, MountOptions::new())).unwrap();
+            let root = fs.root();
+            finished = common::block_on(async {
+                let other = fs.lookup(root, Name::new("other.bin")).await.unwrap();
+                fs.open(other, OpenMode::Write).await.unwrap();
+                fs.write(other, 1, b"more").await.unwrap();
+                let (source, dest) = (Name::new("source.bin"), Name::new("dest.bin"));
+                let rename = fs.rename(root, source, root, dest, RenameMode::Replace);
+                let finished = cancel::run_for(rename, polls).map(Result::unwrap).is_some();
+                if fsync {
+                    fs.fsync(other).await.unwrap();
+                }
+                fs.close(other).await.unwrap();
+                fs.sync().await.unwrap();
+                assert_eq!(fs.stat(other).await.unwrap().len(), 5);
+                let source = fs.lookup(root, source).await.is_ok();
+                let dest = fs.lookup(root, dest).await.is_ok();
+                assert!(if replace { dest } else { source != dest }, "{polls}");
+                finished
+            });
+            let mut dev = common::block_on(fs.unmount()).unwrap().0;
+            let findings = common::check_dev(&mut dev, 4096).1;
+            assert!(
+                findings.is_empty(),
+                "{replace} {fsync} {polls}: {findings:?}"
+            );
+            if finished {
+                break;
+            }
+        }
+        assert!(finished);
+    }
+}

@@ -2,12 +2,14 @@
 
 #![cfg(all(feature = "sync", feature = "std"))]
 
+#[cfg(windows)]
+use hadris_fs::ErrorKind;
 use hadris_fs::host;
 #[cfg(unix)]
 use hadris_fs::host::{OnError, Symlinks, TreeOptions};
 #[cfg(unix)]
 use hadris_fs::sync::ContentReader;
-use hadris_fs::{Content, ErrorKind, Node, Tree};
+use hadris_fs::{Content, Node, Tree};
 #[cfg(unix)]
 use hadris_fs::{DateTime, Permissions, SetAttr};
 
@@ -116,6 +118,21 @@ fn write_tree_preserves_preexisting_directory_permissions_and_times() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn write_tree_keeps_names_that_only_look_like_drive_prefixes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut tree = Tree::new();
+    for name in ["dosdevices/c:", "a:b.txt"] {
+        tree.insert(name, Node::file(Content::bytes(b"x"))).unwrap();
+    }
+    host::write_tree(scratch.path(), &tree).unwrap();
+    for name in ["dosdevices/c:", "a:b.txt"] {
+        assert_eq!(std::fs::read(scratch.path().join(name)).unwrap(), b"x");
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn write_tree_rejects_drive_prefixed_names() {
     let scratch = tempfile::tempdir().unwrap();

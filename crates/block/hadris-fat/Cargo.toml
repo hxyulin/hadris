@@ -171,5 +171,9 @@ required-features = ["std", "sync", "write"]
 name = "unified_async"
 required-features = ["std", "sync", "async", "write"]
 
+[[test]]
+name = "stream_device"
+required-features = ["std", "sync", "write"]
+
 [lints]
 workspace = true

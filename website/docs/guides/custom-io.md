@@ -206,7 +206,9 @@ let volume = hadris::fat::sync::FatFs::mount(disk, hadris::fs::MountOptions::new
 A byte stream implementing the `hadris-io` traits becomes a block device
 through `hadris::storage::sync::StreamDevice`, and
 `hadris::storage::host::FileDevice`, `Vec<u8>` and
-`hadris::storage::MemDevice` are block devices already.
+`hadris::storage::MemDevice` are block devices already. Flushing a
+`StreamDevice` only flushes the stream; wrap the stream in
+`hadris::storage::sync::SyncOnFlush` if its writes must survive a power cut.
 
 ## Device requirements
 
@@ -219,8 +221,9 @@ implements `write_blocks`; it may still refuse a write with `ReadOnly`, for
 example when its media become write-protected, and drivers then stop
 writing. A request past the end fails with
 kind `InvalidInput`.
-`flush` must make earlier writes durable, because `sync` and `fsync`
-rely on it.
+`flush` should make earlier writes durable, because `sync`, `fsync` and the
+write order that protects against power cuts rely on it. A device that only
+buffers, such as a plain `StreamDevice`, gives none of those guarantees.
 
 Keep the device's block size and the filesystem's logical sector size
 distinct: the drivers read whole device blocks and take their own sector

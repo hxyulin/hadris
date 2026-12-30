@@ -65,7 +65,8 @@ pub trait BlockDevice: ErrorType {
     }
     /// Advances durability of earlier writes.
     /// Volatile memory devices have nothing to persist. Persistent devices
-    /// must return [`ErrorKind::Unsupported`] if they cannot guarantee durability.
+    /// should return [`ErrorKind::Unsupported`] if they cannot guarantee durability,
+    /// or document it, as `StreamDevice` does.
     fn poll_flush(
         &mut self,
         _: &mut Self::State,

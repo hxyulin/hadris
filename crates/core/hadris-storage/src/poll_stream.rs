@@ -59,16 +59,13 @@ pub trait Stream: ErrorType {
     }
     /// Makes earlier writes durable.
     ///
-    /// The default succeeds for read-only streams and returns [`ErrorKind::Unsupported`]
-    /// for writable streams. Override it to provide a durability barrier.
+    /// The default succeeds without doing anything. Writable streams should
+    /// override it to provide a durability barrier.
     fn poll_flush(
         &mut self,
         _: &mut Self::State,
         _: &mut Context<'_>,
     ) -> Poll<Result<(), Error<Self::Error>>> {
-        if self.writable() {
-            return Poll::Ready(Err(crate::device::unsupported_stream_flush()));
-        }
         Poll::Ready(Ok(()))
     }
     /// Stops an interrupted operation, including a hook that panicked before
@@ -79,7 +76,7 @@ pub trait Stream: ErrorType {
 /// Explicit bridge that runs synchronous stream operations during polling.
 /// This adapter blocks its executor while the underlying call runs.
 /// Wrap a writable stream in [`crate::sync::SyncOnFlush`] to supply a durability
-/// barrier. Otherwise flushing a writable stream returns [`ErrorKind::Unsupported`].
+/// barrier. Otherwise flushing drains buffered output and is not durable.
 #[cfg(feature = "sync")]
 #[derive(Debug)]
 pub struct BlockingStream<T>(T, bool);

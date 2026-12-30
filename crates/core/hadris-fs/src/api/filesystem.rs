@@ -38,8 +38,8 @@ io_transform! {
 ///   [`ErrorKind::Symlink`] for a symlink, and with
 ///   [`ErrorKind::ReadOnly`] for [`OpenMode::Write`] on a read-only mount.
 ///   After that the caller's open mode is trusted.
-/// - `close` publishes the node's size and times. `fsync` makes one node
-///   durable and flushes the device. `sync` writes every piece of cached
+/// - `close` publishes the node's size and times. `fsync` writes one
+///   node's pending changes and flushes the device. `sync` writes every piece of cached
 ///   metadata and flushes the device. On a read-only mount both succeed
 ///   when there is nothing to write, and fail with [`ErrorKind::ReadOnly`]
 ///   when changes the mount refused to write are still pending.
@@ -250,6 +250,9 @@ pub trait FileSystem {
     /// Makes one node durable: writes its pending data and metadata, then
     /// flushes the device. The default calls [`sync`](Self::sync).
     ///
+    /// The changes survive a power cut only if the device's `flush` is durable.
+    /// A plain writable `StreamDevice` only flushes its stream.
+    ///
     /// # Errors
     ///
     /// Returns an error if pending changes cannot be written or the device
@@ -338,6 +341,8 @@ pub trait FileSystem {
     /// Writes every piece of cached metadata and flushes the device. The
     /// default succeeds when [`Capabilities::writable`] is false, since there
     /// is nothing to write.
+    ///
+    /// As for [`fsync`](Self::fsync), durability depends on the device's `flush`.
     ///
     /// # Errors
     ///
