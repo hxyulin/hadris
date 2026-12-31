@@ -21,7 +21,7 @@ rust-version = "1.89.0"
 cargo-fuzz = true
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 miniz_oxide = { version = "0.9", features = ["with-alloc"] }
 hadris-dmg = { path = "../crates/block/hadris-dmg" }
 hadris-hfsplus = { path = "../crates/block/hadris-hfsplus" }
