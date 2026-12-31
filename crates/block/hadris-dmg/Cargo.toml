@@ -31,7 +31,7 @@ lzma-rust2 = { version = "0.27", default-features = false, features = ["xz"], op
 hadris-io.workspace = true
 hadris-storage = { workspace = true, features = ["alloc"] }
 hadris-macros.workspace = true
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 roxmltree = { version = "0.21.3", default-features = false }
 miniz_oxide = { version = "0.9", default-features = false }
 
