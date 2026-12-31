@@ -48,7 +48,7 @@ tempfile.workspace = true
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 hadris-apfs = { workspace = true, features = ["std", "sync"] }
 tempfile.workspace = true
